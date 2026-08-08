@@ -481,6 +481,137 @@ test("prompt rejects when its response times out", async () => {
   await assert.rejects(acceptance, /Timed out waiting for child Pi RPC prompt response/u);
 });
 
+const closeTimers = (): {
+  timers: Array<{ callback: () => void; delay: number; cleared: boolean }>;
+  dependencies: ConstructorParameters<typeof PiRpcSessionRunner>[0];
+} => {
+  const timers: Array<{ callback: () => void; delay: number; cleared: boolean }> = [];
+  return {
+    timers,
+    dependencies: {
+      setTimer(callback, delay) {
+        const timer = { callback, delay, cleared: false };
+        timers.push(timer);
+        return timer;
+      },
+      clearTimer(timer) {
+        (timer as { cleared: boolean }).cleared = true;
+      },
+    },
+  };
+};
+
+const activeCloseTimer = (timers: Array<{ callback: () => void; delay: number; cleared: boolean }>) => {
+  const timer = [...timers].reverse().find((candidate) => !candidate.cleared);
+  assert.ok(timer, "close must schedule a fallback timer");
+  return timer;
+};
+
+test("graceful close requests internal shutdown and resolves after a clean exit", async () => {
+  const child = new FakeChildProcess();
+  const { timers, dependencies } = closeTimers();
+  const session = await openReadySession(child, dependencies);
+
+  const closing = session.close();
+  void closing.catch(() => {});
+  assert.equal(child.stdin.writes.length, 2, "close must write an RPC shutdown command");
+  const command = JSON.parse(child.stdin.writes[1] ?? "") as { id: string; type: string; message: string };
+  assert.deepEqual(command, {
+    id: command.id,
+    type: "prompt",
+    message: "/simple-subagent-shutdown",
+  });
+
+  child.stdout.emit("data", Buffer.from(`${JSON.stringify({
+    id: command.id,
+    type: "response",
+    command: "prompt",
+    success: true,
+  })}\n`));
+  await Promise.resolve();
+  assert.equal(child.signals.length, 0);
+  assert.equal(activeCloseTimer(timers).delay, 5_000);
+
+  child.close(0);
+  await closing;
+  assert.deepEqual(await session.closed, {
+    exitCode: 0,
+    expected: true,
+    stderr: "",
+  });
+});
+
+test("graceful close sends TERM when internal shutdown does not exit", async () => {
+  const child = new FakeChildProcess();
+  const { timers, dependencies } = closeTimers();
+  const session = await openReadySession(child, dependencies);
+
+  const closing = session.close();
+  void closing.catch(() => {});
+  assert.equal(child.stdin.writes.length, 2, "close must write an RPC shutdown command");
+  const command = JSON.parse(child.stdin.writes[1] ?? "") as { id: string };
+  child.stdout.emit("data", Buffer.from(`${JSON.stringify({
+    id: command.id,
+    type: "response",
+    command: "prompt",
+    success: true,
+  })}\n`));
+  await Promise.resolve();
+
+  activeCloseTimer(timers).callback();
+  assert.deepEqual(child.signals, ["SIGTERM"]);
+  child.close(143, "SIGTERM");
+  await closing;
+});
+
+test("graceful close sends KILL after TERM does not exit", async () => {
+  const child = new FakeChildProcess();
+  const { timers, dependencies } = closeTimers();
+  const session = await openReadySession(child, dependencies);
+
+  const closing = session.close();
+  void closing.catch(() => {});
+  assert.equal(child.stdin.writes.length, 2, "close must write an RPC shutdown command");
+  const command = JSON.parse(child.stdin.writes[1] ?? "") as { id: string };
+  child.stdout.emit("data", Buffer.from(`${JSON.stringify({
+    id: command.id,
+    type: "response",
+    command: "prompt",
+    success: true,
+  })}\n`));
+  await Promise.resolve();
+
+  activeCloseTimer(timers).callback();
+  activeCloseTimer(timers).callback();
+  assert.deepEqual(child.signals, ["SIGTERM", "SIGKILL"]);
+  child.close(null, "SIGKILL");
+  await closing;
+});
+
+test("graceful close is idempotent for concurrent calls", async () => {
+  const child = new FakeChildProcess();
+  const { dependencies } = closeTimers();
+  const session = await openReadySession(child, dependencies);
+
+  const first = session.close();
+  const second = session.close();
+  void first.catch(() => {});
+  void second.catch(() => {});
+  assert.strictEqual(second, first);
+  assert.equal(child.stdin.writes.length, 2);
+
+  const command = JSON.parse(child.stdin.writes[1] ?? "") as { id: string };
+  child.stdout.emit("data", Buffer.from(`${JSON.stringify({
+    id: command.id,
+    type: "response",
+    command: "prompt",
+    success: true,
+  })}\n`));
+  child.close();
+  await first;
+  assert.deepEqual(child.signals, []);
+});
+
 test("settles readiness when private prompt cleanup fails", async (t) => {
   const child = new FakeChildProcess();
   const runner = new PiRpcSessionRunner({

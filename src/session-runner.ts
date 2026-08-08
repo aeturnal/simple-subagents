@@ -9,6 +9,8 @@ import { getChildLaunchToolAllowlist } from "./profile-capabilities.js";
 import type { AccessMode, AgentProfile, ReportKind, TextTruncation, UsageStats } from "./types.js";
 
 const SESSION_READINESS_TIMEOUT_MS = 10_000;
+const SESSION_CLOSE_GRACE_MS = 5_000;
+const CHILD_SHUTDOWN_COMMAND = "simple-subagent-shutdown";
 let nextCommandId = 0;
 
 type ChildCommand = "prompt" | "steer" | "abort";
@@ -138,8 +140,6 @@ const writePrompt = (profile: AgentProfile): { dir: string; path: string } | und
   }
 };
 
-const unsupported = (operation: string): Promise<never> => Promise.reject(new Error(`${operation} is not implemented yet`));
-
 export class PiRpcSessionRunner implements SessionRunner {
   private readonly spawnProcess: (command: string, args: readonly string[], options: SessionSpawnOptions) => SpawnedSessionProcess;
   private readonly setTimer: (callback: () => void, delay: number) => unknown;
@@ -223,13 +223,77 @@ export class PiRpcSessionRunner implements SessionRunner {
   }
 
   private session(child: SpawnedSessionProcess): RunningSubagentSession {
+    let exited = false;
+    let closeTimer: unknown;
+    let closePromise: Promise<void> | undefined;
+    let resolveClosed: (exit: SessionExit) => void = () => {};
+    let rejectClosed: (error: Error) => void = () => {};
+    const closed = new Promise<SessionExit>((resolve, reject) => {
+      resolveClosed = resolve;
+      rejectClosed = reject;
+    });
+    const clearCloseTimer = () => {
+      if (closeTimer === undefined) return;
+      this.clearTimer(closeTimer);
+      closeTimer = undefined;
+    };
+    const failClose = (error: Error) => {
+      if (exited) return;
+      exited = true;
+      clearCloseTimer();
+      rejectClosed(error);
+    };
+    const sendSignal = (signal: NodeJS.Signals): boolean => {
+      try {
+        if (child.kill(signal)) return true;
+      } catch {
+        // The failure below tells the close caller that exit can no longer be confirmed.
+      }
+      failClose(new Error(`Failed to send ${signal} to child Pi RPC process`));
+      return false;
+    };
+    const schedule = (callback: () => void) => {
+      if (exited) return;
+      clearCloseTimer();
+      closeTimer = this.setTimer(callback, SESSION_CLOSE_GRACE_MS);
+    };
+    const onClose = (code: number | null, signal: NodeJS.Signals | null) => {
+      if (exited) return;
+      exited = true;
+      clearCloseTimer();
+      resolveClosed({
+        exitCode: code ?? 1,
+        ...(signal ? { signal } : {}),
+        expected: closePromise !== undefined,
+        stderr: "",
+      });
+    };
+    const sendKill = () => {
+      if (exited || !sendSignal("SIGKILL")) return;
+      schedule(() => failClose(new Error("Child Pi RPC process did not exit after SIGKILL")));
+    };
+    const sendTerm = () => {
+      if (exited || !sendSignal("SIGTERM")) return;
+      schedule(sendKill);
+    };
+    const close = (): Promise<void> => {
+      if (closePromise) return closePromise;
+      closePromise = closed.then(() => {});
+      void this.sendCommand(child, "prompt", `/${CHILD_SHUTDOWN_COMMAND}`).then(
+        () => schedule(sendTerm),
+        () => schedule(sendTerm),
+      );
+      return closePromise;
+    };
+
+    child.on("close", onClose);
     return {
       prompt: (message) => this.sendCommand(child, "prompt", message),
       steer: (message) => this.sendCommand(child, "steer", message),
       abort: () => this.sendCommand(child, "abort"),
-      close: () => unsupported("close"),
+      close,
       subscribe: () => () => {},
-      closed: new Promise<SessionExit>(() => {}),
+      closed,
     };
   }
 
