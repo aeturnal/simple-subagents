@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { getLaunchToolAllowlist } from "../src/profile-capabilities.ts";
+import { getChildLaunchToolAllowlist, getLaunchToolAllowlist } from "../src/profile-capabilities.ts";
 import type { AgentProfile } from "../src/types.ts";
 
 const profile = (overrides: Partial<AgentProfile> = {}): AgentProfile => ({
@@ -28,4 +28,12 @@ test("named profiles intersect, deduplicate, and emit in fixed allowlist order",
 test("named profiles without requested tools expose empty launch allowlists", () => {
   assert.deepEqual(getLaunchToolAllowlist(profile({ tools: undefined }), "read-only"), []);
   assert.deepEqual(getLaunchToolAllowlist(profile({ tools: undefined }), "write"), []);
+});
+
+test("child launch allowlists add only the controlled reporting tool", () => {
+  const named = profile({ tools: ["write", "read", "bash"] });
+
+  assert.deepEqual(getChildLaunchToolAllowlist(named, "read-only"), ["read", "subagent_report"]);
+  assert.deepEqual(getChildLaunchToolAllowlist(named, "write"), ["read", "bash", "write", "subagent_report"]);
+  assert.deepEqual(getChildLaunchToolAllowlist(profile({ name: "generic", source: "builtin" }), "read-only"), ["read", "grep", "find", "ls", "subagent_report"]);
 });

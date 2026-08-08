@@ -1,0 +1,151 @@
+import assert from "node:assert/strict";
+import { EventEmitter } from "node:events";
+import { existsSync, readFileSync } from "node:fs";
+import test from "node:test";
+import { resolveLaunchOptions } from "../src/launch-options.ts";
+import { getChildLaunchToolAllowlist } from "../src/profile-capabilities.ts";
+import { PiRpcSessionRunner, type SessionOpenOptions } from "../src/session-runner.ts";
+import type { AgentProfile } from "../src/types.ts";
+
+class FakeChildProcess extends EventEmitter {
+  command?: string;
+  args: string[] = [];
+  spawnOptions?: unknown;
+  readonly stdin = {
+    writes: [] as string[],
+    write: (chunk: string): boolean => {
+      this.stdin.writes.push(chunk);
+      return true;
+    },
+  };
+  readonly stdout = new EventEmitter();
+  readonly stderr = new EventEmitter();
+  readonly stderrText: string[] = [];
+  readonly signals: NodeJS.Signals[] = [];
+  readonly exits: Array<{ code: number | null; signal?: NodeJS.Signals }> = [];
+
+  constructor() {
+    super();
+    this.stderr.on("data", (data: Buffer) => this.stderrText.push(data.toString("utf8")));
+  }
+
+  kill(signal: NodeJS.Signals): boolean {
+    this.signals.push(signal);
+    return true;
+  }
+
+  close(code: number | null = 0, signal?: NodeJS.Signals): void {
+    this.exits.push({ code, ...(signal ? { signal } : {}) });
+    this.emit("close", code, signal);
+  }
+}
+
+const profile = (overrides: Partial<AgentProfile> = {}): AgentProfile => ({
+  name: "reviewer",
+  description: "Reviews code",
+  systemPrompt: "Review carefully.",
+  source: "user",
+  tools: ["read", "bash", "edit"],
+  ...overrides,
+});
+
+const argumentValue = (args: string[], name: string): string | undefined => {
+  const index = args.indexOf(name);
+  return index < 0 ? undefined : args[index + 1];
+};
+
+const openOptions = (overrides: Partial<SessionOpenOptions> = {}): SessionOpenOptions => {
+  const selectedProfile = overrides.profile ?? profile();
+  return {
+    cwd: overrides.cwd ?? "/workspace",
+    profile: selectedProfile,
+    accessMode: overrides.accessMode ?? "write",
+    launchOptions: overrides.launchOptions ?? resolveLaunchOptions(
+      { task: "Review the repository", agent: selectedProfile.name, writeAccess: true },
+      selectedProfile,
+      { parentModel: "openai-codex/gpt-5.6-terra", thinkingLevel: "high" },
+    ),
+  };
+};
+
+test("opens an isolated RPC child only after get_state readiness succeeds", async () => {
+  const child = new FakeChildProcess();
+  const runner = new PiRpcSessionRunner({
+    spawnProcess(command, args, spawnOptions) {
+      child.command = command;
+      child.args = [...args];
+      child.spawnOptions = spawnOptions;
+      return child;
+    },
+  });
+
+  let opened = false;
+  const opening = runner.open(openOptions()).then((session) => {
+    opened = true;
+    return session;
+  });
+
+  assert.equal(child.command, process.execPath);
+  assert.deepEqual(child.args.slice(0, 7), [
+    process.argv[1],
+    "--mode",
+    "rpc",
+    "--no-session",
+    "--no-extensions",
+    "--extension",
+    child.args[6],
+  ]);
+  assert.match(child.args[6] ?? "", /src[/\\]child-extension\.ts$/u);
+  assert.equal(child.args.includes("-p"), false);
+  assert.equal(child.args.includes("--no-tools"), false);
+  assert.equal(argumentValue(child.args, "--model"), "openai-codex/gpt-5.6-terra");
+  assert.equal(argumentValue(child.args, "--thinking"), "high");
+  assert.equal(argumentValue(child.args, "--tools"), getChildLaunchToolAllowlist(profile(), "write").join(","));
+  assert.deepEqual(child.spawnOptions, {
+    cwd: "/workspace",
+    shell: false,
+    stdio: ["pipe", "pipe", "pipe"],
+  });
+
+  const promptPath = argumentValue(child.args, "--append-system-prompt");
+  assert.ok(promptPath);
+  assert.equal(readFileSync(promptPath, "utf8"), "Review carefully.");
+  assert.equal(existsSync(promptPath), true);
+  assert.equal(opened, false);
+
+  const readinessCommand = JSON.parse(child.stdin.writes[0] ?? "") as { id?: string; type?: string };
+  assert.equal(readinessCommand.type, "get_state");
+  assert.ok(readinessCommand.id);
+  child.stdout.emit("data", Buffer.from(`${JSON.stringify({
+    id: readinessCommand.id,
+    type: "response",
+    command: "get_state",
+    success: true,
+    data: { isStreaming: false },
+  })}\n`));
+
+  await opening;
+  assert.equal(opened, true);
+  assert.equal(existsSync(promptPath), false);
+});
+
+test("rejects opening when get_state readiness times out", async () => {
+  const child = new FakeChildProcess();
+  let timeout: (() => void) | undefined;
+  let timeoutDelay: number | undefined;
+  const runner = new PiRpcSessionRunner({
+    spawnProcess: () => child,
+    setTimer(callback, delay) {
+      timeout = callback;
+      timeoutDelay = delay;
+      return "readiness-timeout";
+    },
+    clearTimer() {},
+  });
+
+  const opening = runner.open(openOptions({ profile: profile({ systemPrompt: "" }) }));
+  assert.ok(timeoutDelay && timeoutDelay > 0);
+  timeout?.();
+
+  await assert.rejects(opening, /Timed out waiting for child Pi RPC readiness/u);
+});

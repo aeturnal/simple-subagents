@@ -10,3 +10,7 @@ export function getLaunchToolAllowlist(profile: AgentProfile, accessMode: Access
   const requested = new Set(profile.tools ?? []);
   return permitted.filter((tool) => requested.has(tool));
 }
+
+export function getChildLaunchToolAllowlist(profile: AgentProfile, accessMode: AccessMode): string[] {
+  return [...getLaunchToolAllowlist(profile, accessMode), "subagent_report"];
+}
