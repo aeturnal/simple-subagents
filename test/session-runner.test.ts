@@ -215,6 +215,107 @@ test("prompt sends the message and resolves after its successful response", asyn
   await acceptance;
 });
 
+test("steer sends its message and resolves only after its successful response without settling the session", async () => {
+  const child = new FakeChildProcess();
+  const session = await openReadySession(child);
+  const events: unknown[] = [];
+  session.subscribe((event) => events.push(event));
+
+  let resolved = false;
+  const steering = session.steer("Focus on the test failure").then(() => {
+    resolved = true;
+  });
+  void steering.catch(() => {});
+  assert.ok(child.stdin.writes[1], "steer must write an RPC command");
+  const command = JSON.parse(child.stdin.writes[1]) as { id: string };
+  assert.deepEqual(command, {
+    id: command.id,
+    type: "steer",
+    message: "Focus on the test failure",
+  });
+
+  await Promise.resolve();
+  assert.equal(resolved, false);
+  child.stdout.emit("data", Buffer.from(`${JSON.stringify({
+    id: command.id,
+    type: "response",
+    command: "steer",
+    success: true,
+  })}\n`));
+
+  await steering;
+  assert.deepEqual(events, []);
+  assert.deepEqual(child.signals, []);
+  assert.deepEqual(child.exits, []);
+});
+
+test("abort sends its command and resolves only after its successful response without settling the session", async () => {
+  const child = new FakeChildProcess();
+  const session = await openReadySession(child);
+  const events: unknown[] = [];
+  session.subscribe((event) => events.push(event));
+
+  let resolved = false;
+  const aborting = session.abort().then(() => {
+    resolved = true;
+  });
+  void aborting.catch(() => {});
+  assert.ok(child.stdin.writes[1], "abort must write an RPC command");
+  const command = JSON.parse(child.stdin.writes[1]) as { id: string };
+  assert.deepEqual(command, {
+    id: command.id,
+    type: "abort",
+  });
+
+  await Promise.resolve();
+  assert.equal(resolved, false);
+  child.stdout.emit("data", Buffer.from(`${JSON.stringify({
+    id: command.id,
+    type: "response",
+    command: "abort",
+    success: true,
+  })}\n`));
+
+  await aborting;
+  assert.deepEqual(events, []);
+  assert.deepEqual(child.signals, []);
+  assert.deepEqual(child.exits, []);
+});
+
+test("rejected steer and abort leave the child process open", async () => {
+  const child = new FakeChildProcess();
+  const session = await openReadySession(child);
+
+  const steering = session.steer("Stop reviewing the previous change");
+  void steering.catch(() => {});
+  assert.ok(child.stdin.writes[1], "steer must write an RPC command");
+  const steerCommand = JSON.parse(child.stdin.writes[1]) as { id: string };
+  child.stdout.emit("data", Buffer.from(`${JSON.stringify({
+    id: steerCommand.id,
+    type: "response",
+    command: "steer",
+    success: false,
+    error: "Child is not streaming",
+  })}\n`));
+  await assert.rejects(steering, /Child is not streaming/u);
+
+  const aborting = session.abort();
+  void aborting.catch(() => {});
+  assert.ok(child.stdin.writes[2], "abort must write an RPC command");
+  const abortCommand = JSON.parse(child.stdin.writes[2]) as { id: string };
+  child.stdout.emit("data", Buffer.from(`${JSON.stringify({
+    id: abortCommand.id,
+    type: "response",
+    command: "abort",
+    success: false,
+    error: "Child has no active turn",
+  })}\n`));
+  await assert.rejects(aborting, /Child has no active turn/u);
+
+  assert.deepEqual(child.signals, []);
+  assert.deepEqual(child.exits, []);
+});
+
 test("prompt ignores responses for a different command ID", async () => {
   const child = new FakeChildProcess();
   const session = await openReadySession(child);

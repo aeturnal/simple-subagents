@@ -11,8 +11,10 @@ import type { AccessMode, AgentProfile, ReportKind, TextTruncation, UsageStats }
 const SESSION_READINESS_TIMEOUT_MS = 10_000;
 let nextCommandId = 0;
 
+type ChildCommand = "prompt" | "steer" | "abort";
+
 interface PendingCommand {
-  command: "prompt";
+  command: ChildCommand;
   timer: unknown;
   resolve: () => void;
   reject: (error: Error) => void;
@@ -222,24 +224,24 @@ export class PiRpcSessionRunner implements SessionRunner {
 
   private session(child: SpawnedSessionProcess): RunningSubagentSession {
     return {
-      prompt: (message) => this.sendPrompt(child, message),
-      steer: () => unsupported("steer"),
-      abort: () => unsupported("abort"),
+      prompt: (message) => this.sendCommand(child, "prompt", message),
+      steer: (message) => this.sendCommand(child, "steer", message),
+      abort: () => this.sendCommand(child, "abort"),
       close: () => unsupported("close"),
       subscribe: () => () => {},
       closed: new Promise<SessionExit>(() => {}),
     };
   }
 
-  private sendPrompt(child: SpawnedSessionProcess, message: string): Promise<void> {
-    const id = `prompt-${++nextCommandId}`;
+  private sendCommand(child: SpawnedSessionProcess, command: ChildCommand, message?: string): Promise<void> {
+    const id = `${command}-${++nextCommandId}`;
     return new Promise<void>((resolve, reject) => {
       const timer = this.setTimer(() => {
         if (!this.pendingCommands.delete(id)) return;
-        reject(new Error("Timed out waiting for child Pi RPC prompt response"));
+        reject(new Error(`Timed out waiting for child Pi RPC ${command} response`));
       }, SESSION_READINESS_TIMEOUT_MS);
-      this.pendingCommands.set(id, { command: "prompt", timer, resolve, reject });
-      child.stdin.write(`${JSON.stringify({ id, type: "prompt", message })}\n`);
+      this.pendingCommands.set(id, { command, timer, resolve, reject });
+      child.stdin.write(`${JSON.stringify({ id, type: command, ...(message === undefined ? {} : { message }) })}\n`);
     });
   }
 
@@ -269,7 +271,7 @@ export class PiRpcSessionRunner implements SessionRunner {
     this.pendingCommands.delete(response.id);
     this.clearTimer(pending.timer);
     if (response.success) pending.resolve();
-    else pending.reject(new Error(typeof response.error === "string" ? response.error : "Child Pi RPC prompt was rejected"));
+    else pending.reject(new Error(typeof response.error === "string" ? response.error : `Child Pi RPC ${pending.command} was rejected`));
   }
 }
 
