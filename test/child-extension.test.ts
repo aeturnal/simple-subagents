@@ -23,6 +23,7 @@ test("child extension exposes only the controlled report tool and shutdown comma
   const report = pi.tools.get("subagent_report");
   assert.ok(report);
   assert.equal(Check(report.parameters, { kind: "progress", message: "working" }), true);
+  assert.equal(Check(report.parameters, { kind: "progress", message: "x".repeat(REPORT_MAX_BYTES + 1) }), false);
   assert.equal(Check(report.parameters, { kind: "progress", message: "working", extra: true }), false);
 });
 
@@ -59,10 +60,10 @@ test("report text is bounded without splitting UTF-8 characters", async () => {
     "call",
     { kind: "progress", message: "😀".repeat(1_025) },
   );
-  const text = result.content[0]?.text;
+  const boundedMessage = "😀".repeat(1_024);
 
-  assert.equal(Buffer.byteLength(text, "utf8"), REPORT_MAX_BYTES);
-  assert.equal(text, "😀".repeat(1_024));
+  assert.equal(Buffer.byteLength(result.content[0]?.text, "utf8"), REPORT_MAX_BYTES);
+  assert.deepEqual(result.details, { kind: "progress", message: boundedMessage });
 });
 
 test("internal shutdown command requests child shutdown", async () => {
