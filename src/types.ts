@@ -7,6 +7,8 @@ export interface SimpleSubagentsConfig {
 
 export type JobState = "queued" | "running" | "completed" | "failed" | "cancelled" | "collected" | "discarded";
 export type AccessMode = "read-only" | "write";
+export type ReportKind = "progress" | "help_request";
+export const REPORT_MAX_BYTES = 4 * 1024;
 
 export const THINKING_LEVELS = ["off", "minimal", "low", "medium", "high", "xhigh", "max"] as const;
 export type ThinkingLevel = (typeof THINKING_LEVELS)[number];
