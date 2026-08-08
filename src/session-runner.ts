@@ -104,11 +104,23 @@ const getPiInvocation = (args: string[], fileExists: (path: string) => boolean):
 const writePrompt = (profile: AgentProfile): { dir: string; path: string } | undefined => {
   if (!profile.systemPrompt.trim()) return undefined;
 
-  const dir = mkdtempSync(join(tmpdir(), "simple-subagents-"));
-  const safeName = profile.name.replace(/[^\w.-]+/g, "_");
-  const path = join(dir, `prompt-${safeName}.md`);
-  writeFileSync(path, profile.systemPrompt, { encoding: "utf8", mode: 0o600 });
-  return { dir, path };
+  let dir: string | undefined;
+  try {
+    dir = mkdtempSync(join(tmpdir(), "simple-subagents-"));
+    const safeName = profile.name.replace(/[^\w.-]+/g, "_");
+    const path = join(dir, `prompt-${safeName}.md`);
+    writeFileSync(path, profile.systemPrompt, { encoding: "utf8", mode: 0o600 });
+    return { dir, path };
+  } catch (error) {
+    if (dir) {
+      try {
+        rmSync(dir, { recursive: true, force: true });
+      } catch {
+        // Preserve the prompt creation error without exposing prompt data.
+      }
+    }
+    throw error;
+  }
 };
 
 const unsupported = (operation: string): Promise<never> => Promise.reject(new Error(`${operation} is not implemented yet`));
@@ -135,20 +147,31 @@ export class PiRpcSessionRunner implements SessionRunner {
     const tools = getChildLaunchToolAllowlist(options.profile, options.accessMode);
     args.push("--tools", tools.join(","));
 
-    const prompt = writePrompt(options.profile);
-    if (prompt) args.push("--append-system-prompt", prompt.path);
-
     return new Promise<RunningSubagentSession>((resolve, reject) => {
+      let child: SpawnedSessionProcess | undefined;
+      let prompt: { dir: string; path: string } | undefined;
       let timer: unknown;
       let settled = false;
       const parser = new JsonLineParser();
       const cleanupPrompt = () => {
-        if (prompt) rmSync(prompt.dir, { recursive: true, force: true });
+        if (!prompt) return;
+        try {
+          rmSync(prompt.dir, { recursive: true, force: true });
+        } catch {
+          // Cleanup must not prevent readiness from settling.
+        }
       };
       const settle = (error?: Error) => {
         if (settled) return;
         settled = true;
         this.clearTimer(timer);
+        if (error && child) {
+          try {
+            child.kill("SIGTERM");
+          } catch {
+            // A failed cleanup signal must not prevent rejection.
+          }
+        }
         cleanupPrompt();
         if (error) reject(error);
         else resolve(this.unsupportedSession());
@@ -161,8 +184,11 @@ export class PiRpcSessionRunner implements SessionRunner {
       };
 
       try {
+        prompt = writePrompt(options.profile);
+        if (prompt) args.push("--append-system-prompt", prompt.path);
+
         const invocation = getPiInvocation(args, this.fileExists);
-        const child = this.spawnProcess(invocation.command, invocation.args, {
+        child = this.spawnProcess(invocation.command, invocation.args, {
           cwd: options.cwd,
           shell: false,
           stdio: ["pipe", "pipe", "pipe"],

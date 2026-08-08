@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
-import { existsSync, readFileSync } from "node:fs";
+import fs, { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
+import { dirname, join } from "node:path";
 import test from "node:test";
 import { resolveLaunchOptions } from "../src/launch-options.ts";
 import { getChildLaunchToolAllowlist } from "../src/profile-capabilities.ts";
@@ -148,4 +150,63 @@ test("rejects opening when get_state readiness times out", async () => {
   timeout?.();
 
   await assert.rejects(opening, /Timed out waiting for child Pi RPC readiness/u);
+  assert.deepEqual(child.signals, ["SIGTERM"]);
+});
+
+test("rejects asynchronously and removes partial prompt data when prompt creation fails", async (t) => {
+  const promptDirectory = mkdtempSync(join(process.cwd(), ".test-prompt-"));
+  t.mock.method(fs, "mkdtempSync", () => promptDirectory);
+  t.mock.method(fs, "writeFileSync", () => {
+    throw new Error("prompt write failed");
+  });
+  syncBuiltinESMExports();
+
+  let opening: Promise<unknown> | undefined;
+  try {
+    assert.doesNotThrow(() => {
+      opening = new PiRpcSessionRunner().open(openOptions());
+    });
+    assert.ok(opening);
+    await assert.rejects(opening, /prompt write failed/u);
+    assert.equal(existsSync(promptDirectory), false);
+  } finally {
+    t.mock.restoreAll();
+    syncBuiltinESMExports();
+    rmSync(promptDirectory, { recursive: true, force: true });
+  }
+});
+
+test("settles readiness when private prompt cleanup fails", async (t) => {
+  const child = new FakeChildProcess();
+  const runner = new PiRpcSessionRunner({
+    spawnProcess(_command, args) {
+      child.args = [...args];
+      return child;
+    },
+  });
+  const originalRmSync = fs.rmSync;
+  t.mock.method(fs, "rmSync", () => {
+    throw new Error("prompt cleanup failed");
+  });
+  syncBuiltinESMExports();
+
+  let promptPath: string | undefined;
+  try {
+    const opening = runner.open(openOptions());
+    promptPath = argumentValue(child.args, "--append-system-prompt");
+    assert.ok(promptPath);
+    assert.doesNotThrow(() => {
+      child.stdout.emit("data", Buffer.from(`${JSON.stringify({
+        id: "readiness",
+        type: "response",
+        command: "get_state",
+        success: true,
+      })}\n`));
+    });
+    await opening;
+  } finally {
+    t.mock.restoreAll();
+    syncBuiltinESMExports();
+    if (promptPath) originalRmSync(dirname(promptPath), { recursive: true, force: true });
+  }
 });
