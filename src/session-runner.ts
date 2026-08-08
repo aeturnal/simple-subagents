@@ -1,5 +1,6 @@
 import { spawn } from "node:child_process";
 import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { StringDecoder } from "node:string_decoder";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -15,6 +16,11 @@ interface PendingCommand {
   timer: unknown;
   resolve: () => void;
   reject: (error: Error) => void;
+}
+
+interface StdoutParserState {
+  decoder: StringDecoder;
+  buffer: string;
 }
 
 export interface SessionOpenOptions {
@@ -138,7 +144,6 @@ export class PiRpcSessionRunner implements SessionRunner {
   private readonly clearTimer: (timer: unknown) => void;
   private readonly fileExists: (path: string) => boolean;
   private readonly pendingCommands = new Map<string, PendingCommand>();
-  private stdoutBuffer = "";
 
   constructor(dependencies: PiRpcSessionRunnerDependencies = {}) {
     this.spawnProcess = dependencies.spawnProcess ?? defaultSpawnProcess;
@@ -161,6 +166,7 @@ export class PiRpcSessionRunner implements SessionRunner {
       let prompt: { dir: string; path: string } | undefined;
       let timer: unknown;
       let settled = false;
+      const stdoutParser: StdoutParserState = { decoder: new StringDecoder("utf8"), buffer: "" };
       const cleanupPrompt = () => {
         if (!prompt) return;
         try {
@@ -186,7 +192,7 @@ export class PiRpcSessionRunner implements SessionRunner {
         else reject(new Error("Child Pi RPC process was not started"));
       };
       const onStdout = (data: Buffer) => {
-        for (const response of this.parseStdout(data)) {
+        for (const response of this.parseStdout(stdoutParser, data)) {
           if (!settled && isSuccessfulStateResponse(response)) {
             settle();
             continue;
@@ -237,10 +243,10 @@ export class PiRpcSessionRunner implements SessionRunner {
     });
   }
 
-  private parseStdout(data: Buffer): unknown[] {
-    this.stdoutBuffer += data.toString("utf8");
-    const lines = this.stdoutBuffer.split("\n");
-    this.stdoutBuffer = lines.pop() ?? "";
+  private parseStdout(parser: StdoutParserState, data: Buffer): unknown[] {
+    parser.buffer += parser.decoder.write(data);
+    const lines = parser.buffer.split("\n");
+    parser.buffer = lines.pop() ?? "";
     const responses: unknown[] = [];
     for (const line of lines) {
       if (!line.trim()) continue;

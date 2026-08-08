@@ -290,6 +290,76 @@ test("prompt processes split stdout chunks containing multiple response lines", 
   await Promise.all([first, second]);
 });
 
+test("prompt keeps independently opened child response streams separate", async () => {
+  const firstChild = new FakeChildProcess();
+  const secondChild = new FakeChildProcess();
+  const children = [firstChild, secondChild];
+  const runner = new PiRpcSessionRunner({
+    spawnProcess: () => {
+      const child = children.shift();
+      assert.ok(child, "runner must not open more children than supplied");
+      return child;
+    },
+    setTimer: () => "test-timer",
+    clearTimer() {},
+  });
+
+  const firstOpening = runner.open(openOptions({ profile: profile({ systemPrompt: "" }) }));
+  firstChild.stdout.emit("data", Buffer.from('{"id":"readiness","type":"response","command":"get_state","success":true}\n'));
+  const firstSession = await firstOpening;
+  const secondOpening = runner.open(openOptions({ profile: profile({ systemPrompt: "" }) }));
+  secondChild.stdout.emit("data", Buffer.from('{"id":"readiness","type":"response","command":"get_state","success":true}\n'));
+  const secondSession = await secondOpening;
+
+  let firstAccepted = false;
+  let secondAccepted = false;
+  const firstAcceptance = firstSession.prompt("First prompt").then(() => {
+    firstAccepted = true;
+  });
+  const secondAcceptance = secondSession.prompt("Second prompt").then(() => {
+    secondAccepted = true;
+  });
+  void firstAcceptance.catch(() => {});
+  void secondAcceptance.catch(() => {});
+  const firstCommand = JSON.parse(firstChild.stdin.writes[1] ?? "") as { id: string };
+  const secondCommand = JSON.parse(secondChild.stdin.writes[1] ?? "") as { id: string };
+  const firstResponse = `${JSON.stringify({ id: firstCommand.id, type: "response", command: "prompt", success: true })}\n`;
+
+  firstChild.stdout.emit("data", Buffer.from(firstResponse.slice(0, -2)));
+  secondChild.stdout.emit("data", Buffer.from(`${JSON.stringify({ id: secondCommand.id, type: "response", command: "prompt", success: true })}\n`));
+  await Promise.resolve();
+  assert.equal(secondAccepted, true);
+
+  firstChild.stdout.emit("data", Buffer.from(firstResponse.slice(-2)));
+  await Promise.all([firstAcceptance, secondAcceptance]);
+  assert.equal(firstAccepted, true);
+});
+
+test("prompt preserves a multibyte response message split across stdout chunks", async () => {
+  const child = new FakeChildProcess();
+  const session = await openReadySession(child);
+  const acceptance = session.prompt("Review this change");
+  const command = JSON.parse(child.stdin.writes[1] ?? "") as { id: string };
+  const error = "Prompt rejected: café";
+  const response = Buffer.from(`${JSON.stringify({
+    id: command.id,
+    type: "response",
+    command: "prompt",
+    success: false,
+    error,
+  })}\n`);
+  const splitAt = response.indexOf(Buffer.from("é", "utf8")) + 1;
+  assert.ok(splitAt > 1, "response must split within the UTF-8 bytes for é");
+
+  child.stdout.emit("data", response.subarray(0, splitAt));
+  child.stdout.emit("data", response.subarray(splitAt));
+
+  await assert.rejects(acceptance, (reason: Error) => {
+    assert.equal(reason.message, error);
+    return true;
+  });
+});
+
 test("prompt rejects when its response times out", async () => {
   const child = new FakeChildProcess();
   const timers: Array<{ callback: () => void; delay: number }> = [];
