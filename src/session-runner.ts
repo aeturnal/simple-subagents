@@ -3,12 +3,19 @@ import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { JsonLineParser } from "./json-stream.js";
 import type { LaunchOptions } from "./launch-options.js";
 import { getChildLaunchToolAllowlist } from "./profile-capabilities.js";
 import type { AccessMode, AgentProfile, ReportKind, TextTruncation, UsageStats } from "./types.js";
 
 const SESSION_READINESS_TIMEOUT_MS = 10_000;
+let nextCommandId = 0;
+
+interface PendingCommand {
+  command: "prompt";
+  timer: unknown;
+  resolve: () => void;
+  reject: (error: Error) => void;
+}
 
 export interface SessionOpenOptions {
   cwd: string;
@@ -130,6 +137,8 @@ export class PiRpcSessionRunner implements SessionRunner {
   private readonly setTimer: (callback: () => void, delay: number) => unknown;
   private readonly clearTimer: (timer: unknown) => void;
   private readonly fileExists: (path: string) => boolean;
+  private readonly pendingCommands = new Map<string, PendingCommand>();
+  private stdoutBuffer = "";
 
   constructor(dependencies: PiRpcSessionRunnerDependencies = {}) {
     this.spawnProcess = dependencies.spawnProcess ?? defaultSpawnProcess;
@@ -152,7 +161,6 @@ export class PiRpcSessionRunner implements SessionRunner {
       let prompt: { dir: string; path: string } | undefined;
       let timer: unknown;
       let settled = false;
-      const parser = new JsonLineParser();
       const cleanupPrompt = () => {
         if (!prompt) return;
         try {
@@ -174,12 +182,16 @@ export class PiRpcSessionRunner implements SessionRunner {
         }
         cleanupPrompt();
         if (error) reject(error);
-        else resolve(this.unsupportedSession());
+        else if (child) resolve(this.session(child));
+        else reject(new Error("Child Pi RPC process was not started"));
       };
       const onStdout = (data: Buffer) => {
-        for (const response of parser.push(data)) {
-          if (!isSuccessfulStateResponse(response)) continue;
-          settle();
+        for (const response of this.parseStdout(data)) {
+          if (!settled && isSuccessfulStateResponse(response)) {
+            settle();
+            continue;
+          }
+          this.handleCommandResponse(response);
         }
       };
 
@@ -202,15 +214,56 @@ export class PiRpcSessionRunner implements SessionRunner {
     });
   }
 
-  private unsupportedSession(): RunningSubagentSession {
+  private session(child: SpawnedSessionProcess): RunningSubagentSession {
     return {
-      prompt: () => unsupported("prompt"),
+      prompt: (message) => this.sendPrompt(child, message),
       steer: () => unsupported("steer"),
       abort: () => unsupported("abort"),
       close: () => unsupported("close"),
       subscribe: () => () => {},
       closed: new Promise<SessionExit>(() => {}),
     };
+  }
+
+  private sendPrompt(child: SpawnedSessionProcess, message: string): Promise<void> {
+    const id = `prompt-${++nextCommandId}`;
+    return new Promise<void>((resolve, reject) => {
+      const timer = this.setTimer(() => {
+        if (!this.pendingCommands.delete(id)) return;
+        reject(new Error("Timed out waiting for child Pi RPC prompt response"));
+      }, SESSION_READINESS_TIMEOUT_MS);
+      this.pendingCommands.set(id, { command: "prompt", timer, resolve, reject });
+      child.stdin.write(`${JSON.stringify({ id, type: "prompt", message })}\n`);
+    });
+  }
+
+  private parseStdout(data: Buffer): unknown[] {
+    this.stdoutBuffer += data.toString("utf8");
+    const lines = this.stdoutBuffer.split("\n");
+    this.stdoutBuffer = lines.pop() ?? "";
+    const responses: unknown[] = [];
+    for (const line of lines) {
+      if (!line.trim()) continue;
+      try {
+        responses.push(JSON.parse(line) as unknown);
+      } catch {
+        // Malformed output is discarded because event reduction is not implemented yet.
+      }
+    }
+    return responses;
+  }
+
+  private handleCommandResponse(value: unknown): void {
+    if (value === null || typeof value !== "object" || Array.isArray(value)) return;
+    const response = value as Record<string, unknown>;
+    if (response.type !== "response" || typeof response.id !== "string" || typeof response.command !== "string" || typeof response.success !== "boolean") return;
+
+    const pending = this.pendingCommands.get(response.id);
+    if (!pending || pending.command !== response.command) return;
+    this.pendingCommands.delete(response.id);
+    this.clearTimer(pending.timer);
+    if (response.success) pending.resolve();
+    else pending.reject(new Error(typeof response.error === "string" ? response.error : "Child Pi RPC prompt was rejected"));
   }
 }
 

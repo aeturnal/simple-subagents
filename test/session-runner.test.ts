@@ -176,6 +176,140 @@ test("rejects asynchronously and removes partial prompt data when prompt creatio
   }
 });
 
+const openReadySession = async (
+  child: FakeChildProcess,
+  dependencies: ConstructorParameters<typeof PiRpcSessionRunner>[0] = {},
+) => {
+  const runner = new PiRpcSessionRunner({
+    ...dependencies,
+    spawnProcess: () => child,
+  });
+  const opening = runner.open(openOptions({ profile: profile({ systemPrompt: "" }) }));
+  child.stdout.emit("data", Buffer.from(`${JSON.stringify({
+    id: "readiness",
+    type: "response",
+    command: "get_state",
+    success: true,
+  })}\n`));
+  return opening;
+};
+
+test("prompt sends the message and resolves after its successful response", async () => {
+  const child = new FakeChildProcess();
+  const session = await openReadySession(child);
+
+  const acceptance = session.prompt("Review this change");
+  void acceptance.catch(() => {});
+  assert.ok(child.stdin.writes[1], "prompt must write an RPC command");
+  const command = JSON.parse(child.stdin.writes[1]) as { id?: string; type?: string; message?: string };
+  assert.equal(command.type, "prompt");
+  assert.equal(command.message, "Review this change");
+  assert.ok(command.id);
+
+  child.stdout.emit("data", Buffer.from(`${JSON.stringify({
+    id: command.id,
+    type: "response",
+    command: "prompt",
+    success: true,
+  })}\n`));
+  await acceptance;
+});
+
+test("prompt ignores responses for a different command ID", async () => {
+  const child = new FakeChildProcess();
+  const session = await openReadySession(child);
+
+  let resolved = false;
+  const acceptance = session.prompt("Review this change");
+  void acceptance.then(() => {
+    resolved = true;
+  }, () => {});
+  void acceptance.catch(() => {});
+  assert.ok(child.stdin.writes[1], "prompt must write an RPC command");
+  const command = JSON.parse(child.stdin.writes[1]) as { id?: string };
+
+  child.stdout.emit("data", Buffer.from(`${JSON.stringify({
+    id: "another-command",
+    type: "response",
+    command: "prompt",
+    success: true,
+  })}\n`));
+  await Promise.resolve();
+  assert.equal(resolved, false);
+
+  child.stdout.emit("data", Buffer.from(`${JSON.stringify({
+    id: command.id,
+    type: "response",
+    command: "prompt",
+    success: true,
+  })}\n`));
+  await acceptance;
+});
+
+test("prompt rejects when its response is rejected", async () => {
+  const child = new FakeChildProcess();
+  const session = await openReadySession(child);
+
+  const acceptance = session.prompt("Review this change");
+  void acceptance.catch(() => {});
+  assert.ok(child.stdin.writes[1], "prompt must write an RPC command");
+  const command = JSON.parse(child.stdin.writes[1]) as { id?: string };
+  child.stdout.emit("data", Buffer.from(`${JSON.stringify({
+    id: command.id,
+    type: "response",
+    command: "prompt",
+    success: false,
+    error: "Prompt queue is full",
+  })}\n`));
+
+  await assert.rejects(acceptance, /Prompt queue is full/u);
+});
+
+test("prompt processes split stdout chunks containing multiple response lines", async () => {
+  const child = new FakeChildProcess();
+  const session = await openReadySession(child);
+
+  const first = session.prompt("First prompt");
+  const second = session.prompt("Second prompt");
+  void first.catch(() => {});
+  void second.catch(() => {});
+  assert.ok(child.stdin.writes[1], "first prompt must write an RPC command");
+  assert.ok(child.stdin.writes[2], "second prompt must write an RPC command");
+  const firstCommand = JSON.parse(child.stdin.writes[1]) as { id?: string };
+  const secondCommand = JSON.parse(child.stdin.writes[2]) as { id?: string };
+  const output = [
+    JSON.stringify({ type: "agent_start" }),
+    "not json",
+    JSON.stringify({ id: firstCommand.id, type: "response", command: "prompt", success: true }),
+    JSON.stringify({ id: secondCommand.id, type: "response", command: "prompt", success: true }),
+    "",
+  ].join("\n");
+
+  child.stdout.emit("data", Buffer.from(output.slice(0, 17)));
+  child.stdout.emit("data", Buffer.from(output.slice(17)));
+  await Promise.all([first, second]);
+});
+
+test("prompt rejects when its response times out", async () => {
+  const child = new FakeChildProcess();
+  const timers: Array<{ callback: () => void; delay: number }> = [];
+  const session = await openReadySession(child, {
+    setTimer(callback, delay) {
+      const timer = { callback, delay };
+      timers.push(timer);
+      return timer;
+    },
+    clearTimer() {},
+  });
+
+  const acceptance = session.prompt("Review this change");
+  const timeout = timers.at(-1);
+  assert.ok(timeout);
+  timeout.callback();
+
+  await assert.rejects(acceptance, /Timed out waiting for child Pi RPC prompt response/u);
+});
+
 test("settles readiness when private prompt cleanup fails", async (t) => {
   const child = new FakeChildProcess();
   const runner = new PiRpcSessionRunner({
