@@ -92,7 +92,8 @@ test("formats a collected generation while leaving its open session unchanged", 
   assert.doesNotMatch(formatted, /PRIVATE_SESSION_ERROR/u);
 });
 
-test("sanitizes collected generation model metadata and diagnostics without changing the output body", () => {
+test("sanitizes collected output, metadata, and diagnostics without mutating the result", () => {
+  const output = "Visible output\nSecond line\twith text\u0000\u0001\u0008\u000b\u000c\u000e\u001f\u007f\u0080\u009b2J\u009d0;hidden\u0007\u001b[31mred\u001b[0m\n最後 😀";
   const collected = session({
     generation: {
       number: 3,
@@ -103,7 +104,7 @@ test("sanitizes collected generation model metadata and diagnostics without chan
       reportedModel: "openai/gpt-5\n## forged\u0000\u009f\u001b[31mred\u001b[0m\u001b]8;;https://invalid.example\u0007link\u001b]8;;\u0007",
       createdAt: 0,
       result: {
-        output: "Visible output\n## Output heading\u001b[31m",
+        output,
         stderr: "\u009b31mwarning\u009b0m\n\u009d0;hidden\u0007next",
         usage: { input: 1, output: 2, cacheRead: 3, cacheWrite: 4, cost: 0.5, turns: 6 },
         errorMessage: "first\n\u0000\u009f\u001b[31mred\u001b[0m\n\u001b]0;hidden\u0007second",
@@ -116,13 +117,15 @@ test("sanitizes collected generation model metadata and diagnostics without chan
   const formatted = formatCollectedResult(collected);
 
   assert.deepEqual(collected, original);
+  assert.equal(collected.generation.result?.output, output);
   assert.equal(JSON.parse(JSON.stringify(formatted)), formatted);
   assert.match(formatted, /- Reported model: openai\/gpt-5 ## forgedredlink$/mu);
-  assert.match(formatted, /## Result\n\nVisible output\n## Output heading\u001b\[31m/u);
+  assert.match(formatted, /## Result\n\nVisible output\nSecond line   with textred\n最後 😀/u);
+  assert.doesNotMatch(formatted, /hidden|https:\/\/invalid\.example|\u001b|[\u0000-\u0008\u000b-\u001f\u007f-\u009f]/u);
   assert.match(formatted, /## Error\n\nError:\nfirst\nred\nsecond\n\nStderr:\nwarning\nnext\n\nMalformed events: 0/u);
 });
 
-test("caps the combined generation payload after stripping terminal controls", () => {
+test("sanitizes child output before the combined payload cap", () => {
   const formatted = formatCollectedResult(session({
     generation: {
       number: 3,
@@ -132,8 +135,8 @@ test("caps the combined generation payload after stripping terminal controls", (
       activity: [],
       createdAt: 0,
       result: {
-        output: "result",
-        stderr: `\u001b]0;${"x".repeat(COLLECTED_OUTPUT_MAX_BYTES + 1)}\u0007${"s".repeat(COLLECTED_OUTPUT_MAX_BYTES + 1)}`,
+        output: `\u001b]0;${"x".repeat(COLLECTED_OUTPUT_MAX_BYTES + 1)}\u0007${"s".repeat(COLLECTED_OUTPUT_MAX_BYTES + 1)}`,
+        stderr: "stderr",
         usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0, turns: 0 },
         malformedEventCount: 0,
       },
@@ -141,7 +144,7 @@ test("caps the combined generation payload after stripping terminal controls", (
   }));
 
   assert.ok(Buffer.byteLength(formatted, "utf8") <= COLLECTED_OUTPUT_MAX_BYTES);
-  assert.match(formatted, /Stderr:\ns+/u);
+  assert.match(formatted, /## Result\n\ns+/u);
   assert.doesNotMatch(formatted, /x/u);
 });
 

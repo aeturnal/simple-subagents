@@ -953,6 +953,31 @@ test("controlJobs formats one generation and collects it without closing the ses
   assert.equal(runner.sessions[0]?.closeCalls, 0);
 });
 
+test("collected child output is terminal-safe in tool content and expanded rendering without mutation", async () => {
+  const pi = new FakePi();
+  const { services, runner } = createServices();
+  registerSubagentTools(pi as never, services);
+  const rawOutput = "Visible output\nSecond line\twith\u0000\u0001\u000b\u007f\u0080\u009b2J\u009d0;owned\u0007\u001b[2KCSI\u001b]8;;https://invalid.example\u0007after 😀";
+  await startJobs({ tasks: [{ task: "sanitize collected output" }] }, services, {} as never);
+  const settled = completed(rawOutput);
+  settle(runner, 0, settled);
+  await flush();
+
+  const result = await controlJobs({ action: "collect", ids: ["job-1"] }, services);
+  const content = text(result);
+  const rendered = pi.tools.get("subagent_control")?.renderResult(
+    result,
+    { expanded: true },
+    { fg: (_color: string, value: string) => value },
+  ).render(160).map((line: string) => line.trimEnd()).join("\n") ?? "";
+
+  assert.equal(settled.output, rawOutput);
+  for (const displayed of [content, rendered]) {
+    assert.match(displayed, /Visible output\nSecond line   withCSIafter 😀/u);
+    assert.doesNotMatch(displayed, /owned|https:\/\/invalid\.example|\u001b|[\u0000-\u0008\u000b-\u001f\u007f-\u009f]/u);
+  }
+});
+
 test("generation collection fully formats the current ready generation before result release", async () => {
   const { services, runner } = createServices();
   await startJobs({ tasks: [{ task: "first generation" }] }, services, {} as never);

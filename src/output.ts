@@ -1,4 +1,5 @@
 import { Buffer } from "node:buffer";
+import { sanitizeTerminalText } from "./job-status.js";
 import type { LaunchThinkingSource, SubagentSession, ThinkingLevel, UsageStats } from "./types.ts";
 
 export const COLLECTED_OUTPUT_MAX_BYTES = 50 * 1024;
@@ -107,6 +108,7 @@ const formatGenerationResult = (session: CollectedGenerationSession): string => 
   ].filter((notice): notice is string => notice !== undefined);
   const reportedModel = result.model ?? generation.reportedModel;
   const safeReportedModel = reportedModel === undefined ? undefined : boundedMetadataLine(reportedModel);
+  const output = sanitizeTerminalText(result.output);
   const stderr = sanitizeDiagnostics(result.stderr);
   const errorMessage = result.errorMessage === undefined ? undefined : sanitizeDiagnostics(result.errorMessage);
   const metadata = [
@@ -130,7 +132,7 @@ const formatGenerationResult = (session: CollectedGenerationSession): string => 
     `# Subagent result: ${session.id} · Generation: ${generation.number}`,
     ...(captureNotices.length ? [`## Capture limits\n${captureNotices.join("\n")}`] : []),
     metadata.join("\n"),
-    `## Result\n\n${result.output}`,
+    `## Result\n\n${output}`,
     ...(includesError ? [[
       "## Error",
       `Error:\n${errorMessage ?? "none"}`,
