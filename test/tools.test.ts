@@ -2122,7 +2122,43 @@ test("runtime replaces and cleans up the parent help listener", async () => {
   assert.equal(pi.sendAttempts, 2);
 });
 
-test("runtime contains synchronous notification and asynchronous message failures", async () => {
+test("runtime reports one bounded failure warning when synchronous help delivery throws", async () => {
+  const pi = new FakePi();
+  const runner = new ControlledSessionRunner();
+  const manager = new SubagentManager({ runner });
+  createSimpleSubagentsExtension({
+    createManager: () => manager,
+    loadConfig: async () => ({ config: { confirmWrites: false, allowThinkingOverrides: false } }),
+    discoverProfiles: async () => ({
+      agents: [{ ...profile, name: "generic", source: "builtin" }],
+      diagnostics: [],
+    }),
+  })(pi as never);
+  const ctx = fakeContext({ hasUI: true }, pi);
+  await pi.emit("session_start", {}, ctx);
+  await manager.enqueue(
+    [{ task: "request help", agent: "generic", writeAccess: false }],
+    new Map([["generic", { ...profile, name: "generic", source: "builtin" }]]),
+    { cwd: "/workspace" },
+  );
+  pi.sendBehavior = () => { throw new Error("PRIVATE_SYNC_SEND_FAILURE"); };
+
+  runner.sessions[0]?.emit({
+    type: "report",
+    reportId: "help-failure",
+    kind: "help_request",
+    message: "PRIVATE_HELP_TEXT",
+    timestamp: 1,
+  });
+
+  assert.equal(pi.sendAttempts, 1);
+  assert.equal(pi.sentMessages.length, 1);
+  assert.deepEqual(pi.notifications, [["Unable to deliver subagent help context.", "warning"]]);
+  assert.doesNotMatch(JSON.stringify(pi.notifications), /PRIVATE_.*FAILURE|requested help/u);
+  await pi.emit("session_shutdown", {}, ctx);
+});
+
+test("runtime contains a normal help notification throw without a duplicate warning", async () => {
   const pi = new FakePi();
   const runner = new ControlledSessionRunner();
   const manager = new SubagentManager({ runner });
@@ -2143,68 +2179,19 @@ test("runtime contains synchronous notification and asynchronous message failure
   );
   pi.notifyBehavior = (message) => {
     if (message.includes("requested help")) throw new Error("PRIVATE_NOTIFY_FAILURE");
-    return Promise.reject(new Error("PRIVATE_FAILURE_NOTICE_FAILURE"));
   };
-  pi.sendBehavior = () => Promise.reject(new Error("PRIVATE_SEND_FAILURE"));
 
   runner.sessions[0]?.emit({
     type: "report",
-    reportId: "help-failure",
+    reportId: "help-notify-throw",
     kind: "help_request",
     message: "PRIVATE_HELP_TEXT",
     timestamp: 1,
   });
-  await flush();
 
   assert.equal(pi.sendAttempts, 1);
-  assert.equal(pi.sentMessages.length, 1);
-  assert.deepEqual(pi.notifications, [
-    ["Subagent job-1 requested help.", "warning"],
-    ["Unable to deliver subagent help context.", "warning"],
-  ]);
-  assert.doesNotMatch(JSON.stringify(pi.notifications), /PRIVATE_.*FAILURE/u);
-  await pi.emit("session_shutdown", {}, ctx);
-});
-
-test("runtime contains asynchronous notification and synchronous message failures", async () => {
-  const pi = new FakePi();
-  const runner = new ControlledSessionRunner();
-  const manager = new SubagentManager({ runner });
-  createSimpleSubagentsExtension({
-    createManager: () => manager,
-    loadConfig: async () => ({ config: { confirmWrites: false, allowThinkingOverrides: false } }),
-    discoverProfiles: async () => ({
-      agents: [{ ...profile, name: "generic", source: "builtin" }],
-      diagnostics: [],
-    }),
-  })(pi as never);
-  const ctx = fakeContext({ hasUI: true }, pi);
-  await pi.emit("session_start", {}, ctx);
-  await manager.enqueue(
-    [{ task: "request help", agent: "generic", writeAccess: false }],
-    new Map([["generic", { ...profile, name: "generic", source: "builtin" }]]),
-    { cwd: "/workspace" },
-  );
-  pi.notifyBehavior = (message) => message.includes("requested help")
-    ? Promise.reject(new Error("PRIVATE_ASYNC_NOTIFY_FAILURE"))
-    : undefined;
-  pi.sendBehavior = () => { throw new Error("PRIVATE_SYNC_SEND_FAILURE"); };
-
-  runner.sessions[0]?.emit({
-    type: "report",
-    reportId: "help-failure",
-    kind: "help_request",
-    message: "PRIVATE_HELP_TEXT",
-    timestamp: 1,
-  });
-  await flush();
-
-  assert.equal(pi.sendAttempts, 1);
-  assert.deepEqual(pi.notifications, [
-    ["Subagent job-1 requested help.", "warning"],
-    ["Unable to deliver subagent help context.", "warning"],
-  ]);
-  assert.doesNotMatch(JSON.stringify(pi.notifications), /PRIVATE_.*FAILURE/u);
+  assert.deepEqual(pi.notifications, [["Subagent job-1 requested help.", "warning"]]);
+  assert.doesNotMatch(JSON.stringify(pi.notifications), /PRIVATE_NOTIFY_FAILURE|Unable to deliver/u);
   await pi.emit("session_shutdown", {}, ctx);
 });
 
@@ -2397,12 +2384,12 @@ class FakePi {
   readonly handlers = new Map<string, Array<(event: unknown, ctx: any) => unknown>>();
   sendAttempts = 0;
   readonly sentMessages: Array<{ message: any; options: any }> = [];
-  sendBehavior?: (message: any, options: any) => unknown;
-  notifyBehavior?: (message: string, level: string) => unknown;
-  sendMessage(message: any, options: any): unknown {
+  sendBehavior?: (message: any, options: any) => void;
+  notifyBehavior?: (message: string, level: string) => void;
+  sendMessage(message: any, options: any): void {
     this.sendAttempts += 1;
     this.sentMessages.push({ message, options });
-    return this.sendBehavior?.(message, options);
+    this.sendBehavior?.(message, options);
   }
   readonly notifications: Array<[string, string]> = [];
   readonly confirmations: Array<[string, string]> = [];
@@ -2430,9 +2417,9 @@ const fakeContext = ({ hasUI, confirmResult = true, mode }: { hasUI: boolean; co
   model: { provider: "parent", id: "model" },
   thinkingLevel: "high",
   ui: {
-    notify: (message: string, level: string) => {
+    notify: (message: string, level: string): void => {
       pi.notifications.push([message, level]);
-      return pi.notifyBehavior?.(message, level);
+      pi.notifyBehavior?.(message, level);
     },
     confirm: async (title: string, message: string) => {
       pi.confirmations.push([title, message]);

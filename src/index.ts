@@ -15,17 +15,6 @@ const HELP_MESSAGE_TYPE = "simple-subagents-help";
 const HELP_SESSION_ID_MAX_BYTES = 512;
 const HELP_DELIVERY_FAILURE = "Unable to deliver subagent help context.";
 
-const containMaybeAsync = (operation: () => unknown, onFailure: () => void): void => {
-  try {
-    const result = operation();
-    if (result && typeof (result as { then?: unknown }).then === "function") {
-      void Promise.resolve(result).catch(() => onFailure());
-    }
-  } catch {
-    onFailure();
-  }
-};
-
 const safeSessionId = (sessionId: string): string => {
   const sanitized = sanitizeTerminalText(sessionId).replace(/\s+/gu, " ").trim();
   return truncateUtf8(sanitized, HELP_SESSION_ID_MAX_BYTES).text || "unknown";
@@ -85,30 +74,24 @@ export function createSimpleSubagentsExtension(dependencies: ExtensionDependenci
         seenReports.set(event.report.sessionId, reportIds);
 
         const help = formatHelpMessage(event.report);
-        let failureNotificationAttempted = false;
-        const notifyFailure = (): void => {
-          if (failureNotificationAttempted || activeHelpListener !== listenerToken || !ctx.hasUI) return;
-          failureNotificationAttempted = true;
-          containMaybeAsync(
-            () => ctx.ui.notify(HELP_DELIVERY_FAILURE, "warning"),
-            () => {},
-          );
+        const notify = (message: string): void => {
+          if (!ctx.hasUI) return;
+          try {
+            ctx.ui.notify(message, "warning");
+          } catch {}
         };
 
-        if (ctx.hasUI) {
-          containMaybeAsync(
-            () => ctx.ui.notify(`Subagent ${help.sessionId} requested help.`, "warning"),
-            notifyFailure,
-          );
-        }
-        containMaybeAsync(
-          () => pi.sendMessage({
+        try {
+          pi.sendMessage({
             customType: HELP_MESSAGE_TYPE,
             content: help.content,
             display: true,
-          }, { deliverAs: "nextTurn" }),
-          notifyFailure,
-        );
+          }, { deliverAs: "nextTurn" });
+        } catch {
+          notify(HELP_DELIVERY_FAILURE);
+          return;
+        }
+        notify(`Subagent ${help.sessionId} requested help.`);
       });
       cleanupHelpListener = () => {
         if (activeHelpListener === listenerToken) activeHelpListener = undefined;
