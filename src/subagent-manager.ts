@@ -308,7 +308,7 @@ export class SubagentManager {
       let hasTimer = false;
       let unsubscribe: (() => void) | undefined;
       let abortSubscribed = false;
-      let settle!: (outcome: WaitOutcome) => void;
+      let settle!: (outcome: WaitOutcome, observed?: readonly SubagentSessionSnapshot[]) => void;
       const onAbort = () => settle("aborted");
 
       const cleanup = () => {
@@ -325,16 +325,16 @@ export class SubagentManager {
         }
       };
 
-      settle = (outcome) => {
+      settle = (outcome, observed?: readonly SubagentSessionSnapshot[]) => {
         if (settled) return;
-        const current = this.waitSnapshots(options.ids);
+        const current = this.waitSnapshots(options.ids, observed);
         if (outcome === "completed" && !this.waitSatisfied(current, options.until)) return;
         settled = true;
         cleanup();
         resolve(this.waitResult(outcome, options, startedAt, current));
       };
 
-      unsubscribe = this.subscribe(() => settle("completed"));
+      unsubscribe = this.subscribe((sessions) => settle("completed", sessions));
       if (settled) {
         cleanup();
         return;
@@ -783,11 +783,15 @@ export class SubagentManager {
     };
   }
 
-  private waitSnapshots(ids: readonly string[]): WaitWorkStatus[] {
-    return ids.map((id) => {
-      const session = this.requireSession(id).session;
-      return { id, state: session.generation.state };
-    });
+  private waitSnapshots(
+    ids: readonly string[],
+    observed?: readonly SubagentSessionSnapshot[],
+  ): WaitWorkStatus[] {
+    if (observed) {
+      const states = new Map<string, WorkState>(observed.map((session) => [session.id, session.generation.state]));
+      return ids.map((id) => ({ id, state: states.get(id)! }));
+    }
+    return ids.map((id) => ({ id, state: this.requireSession(id).session.generation.state }));
   }
 
   private waitSatisfied(jobs: readonly WaitWorkStatus[], until: WaitUntil): boolean {
@@ -862,9 +866,10 @@ export class SubagentManager {
   }
 
   private notify(): void {
+    const sessions = this.list();
     for (const listener of this.subscribers) {
       try {
-        listener(this.list());
+        listener(structuredClone(sessions));
       } catch {
         // A listener cannot disrupt the manager or later listeners.
       }
