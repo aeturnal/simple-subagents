@@ -38,7 +38,7 @@ import {
   REPORT_RECORD_FIXED_BYTES,
   TASK_MAX_BYTES,
 } from "../src/types.ts";
-import type { AgentProfile, UsageStats } from "../src/types.js";
+import type { AgentProfile, SubagentSession, UsageStats } from "../src/types.js";
 
 const usage = (): UsageStats => ({ input: 1, output: 2, cacheRead: 3, cacheWrite: 4, cost: 0.5, turns: 1 });
 const profile: AgentProfile = {
@@ -1017,6 +1017,61 @@ test("collected child output is terminal-safe in tool content and expanded rende
   for (const displayed of [content, rendered]) {
     assert.match(displayed, /Visible output\nSecond line   withCSIafter 😀/u);
     assert.doesNotMatch(displayed, /owned|https:\/\/invalid\.example|\u001b|[\u0000-\u0008\u000b-\u001f\u007f-\u009f]/u);
+  }
+});
+
+test("collected metadata stays terminal-safe and bounded through tool content and rendering", async () => {
+  const attack = (label: string): string => `${label}\tkept\n## forged ${label}\u0000\u0080\u009b31mCSI\u009d0;PRIVATE_METADATA\u0007\u001b[2J`;
+  const unsafeSession: SubagentSession = {
+    id: attack("session"),
+    request: { task: attack("task"), agent: attack("agent"), writeAccess: false },
+    profile: { name: attack("profile") },
+    state: "open",
+    createdAt: 0,
+    reports: [],
+    reportBytes: 0,
+    omittedReports: 0,
+    launchModel: `${attack("launch-model")}${"m".repeat(COLLECTED_OUTPUT_MAX_BYTES)}`,
+    launchThinkingLevel: "high",
+    launchThinkingSource: "profile",
+    generation: {
+      number: 1,
+      state: "completed",
+      resultState: "ready",
+      usage: usage(),
+      activity: [],
+      reportedModel: attack("reported-model"),
+      createdAt: 0,
+      result: completed("visible collected output", { model: attack("result-model") }),
+    },
+  };
+  const original = structuredClone(unsafeSession);
+  const manager = {
+    get: (id: string) => id === unsafeSession.id ? unsafeSession : undefined,
+    peekReadyResult: () => unsafeSession,
+    collect: () => unsafeSession,
+  } as unknown as SubagentManager;
+  const { services } = createServices(undefined, { manager });
+  const pi = new FakePi();
+  registerSubagentTools(pi as never, services);
+
+  const result = await controlJobs({ action: "collect", ids: [unsafeSession.id] }, services);
+  const content = text(result);
+  const rendered = pi.tools.get("subagent_control")?.renderResult(
+    result,
+    { expanded: true },
+    { fg: (_color: string, value: string) => value },
+  ).render(160).map((line: string) => line.trimEnd()).join("\n") ?? "";
+
+  assert.deepEqual(unsafeSession, original);
+  for (const displayed of [content, rendered]) {
+    assert.ok(
+      Buffer.byteLength(displayed, "utf8") <= COLLECTED_OUTPUT_MAX_BYTES,
+      `${displayed === content ? "content" : "renderer"} is ${Buffer.byteLength(displayed, "utf8")} bytes`,
+    );
+    assert.match(displayed, /launch-model kept/u);
+    assert.doesNotMatch(displayed, /PRIVATE_METADATA|\u001b|[\u0000-\u0008\u000b-\u001f\u007f-\u009f]/u);
+    assert.doesNotMatch(displayed, /^## forged/mu);
   }
 });
 

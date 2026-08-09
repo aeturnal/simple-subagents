@@ -39,7 +39,7 @@ const stripTerminalControls = (text: string): string =>
   text.replace(terminalSequence, "").replace(remainingTerminalControls, "");
 
 const boundedMetadataLine = (text: string): string =>
-  truncateUtf8(stripTerminalControls(text).replace(/[\r\n]+/gu, " "), CAPTURED_TEXT_MAX_BYTES).text;
+  truncateUtf8(stripTerminalControls(text).replace(/\s+/gu, " ").trim(), CAPTURED_TEXT_MAX_BYTES).text;
 
 const sanitizeDiagnostics = (text: string): string =>
   stripTerminalControls(text).replace(/\r\n?/gu, "\n");
@@ -58,7 +58,8 @@ const thinkingSelection = (job: LaunchSelection): string | undefined => {
       : job.launchThinkingSource === "profile" ? "profile"
         : job.launchThinkingSource === "parent" ? "parent session"
           : "model or Pi default";
-    return `${job.launchThinkingLevel} (${source})`;
+    const level = boundedMetadataLine(job.launchThinkingLevel);
+    return level ? `${level} (${source})` : source;
   }
   if (job.launchThinkingSource === "model_or_pi_default") return "model or Pi default";
   return undefined;
@@ -107,6 +108,11 @@ const formatGenerationResult = (session: CollectedGenerationSession): string => 
     captureNotice("Error", result.errorTruncation),
   ].filter((notice): notice is string => notice !== undefined);
   const reportedModel = result.model ?? generation.reportedModel;
+  const safeSessionId = boundedMetadataLine(session.id);
+  const safeAgentName = boundedMetadataLine(session.profile.name);
+  const safeTask = boundedMetadataLine(session.request.task);
+  const safeLaunchModel = session.launchModel === undefined ? undefined : boundedMetadataLine(session.launchModel);
+  const safeThinking = thinkingSelection(session);
   const safeReportedModel = reportedModel === undefined ? undefined : boundedMetadataLine(reportedModel);
   const output = sanitizeTerminalText(result.output);
   const stderr = sanitizeDiagnostics(result.stderr);
@@ -115,11 +121,11 @@ const formatGenerationResult = (session: CollectedGenerationSession): string => 
     `- Session: ${session.state}`,
     `- Work: ${generation.state}`,
     `- Result: ${generation.resultState}`,
-    `- Agent: ${session.profile.name}`,
+    `- Agent: ${safeAgentName}`,
     `- Access: ${session.request.writeAccess ? "write" : "read-only"}`,
-    `- Task: ${session.request.task}`,
-    ...(session.launchModel ? [`- Launch model: ${session.launchModel}`] : []),
-    ...(thinkingSelection(session) ? [`- Launch thinking: ${thinkingSelection(session)}`] : []),
+    `- Task: ${safeTask}`,
+    ...(safeLaunchModel ? [`- Launch model: ${safeLaunchModel}`] : []),
+    ...(safeThinking ? [`- Launch thinking: ${boundedMetadataLine(safeThinking)}`] : []),
     ...(safeReportedModel ? [`- Reported model: ${safeReportedModel}`] : []),
     usageLine(generation),
   ];
@@ -129,7 +135,7 @@ const formatGenerationResult = (session: CollectedGenerationSession): string => 
     || result.stderr.length > 0
     || result.malformedEventCount > 0;
   const sections = [
-    `# Subagent result: ${session.id} · Generation: ${generation.number}`,
+    `# Subagent result: ${safeSessionId} · Generation: ${generation.number}`,
     ...(captureNotices.length ? [`## Capture limits\n${captureNotices.join("\n")}`] : []),
     metadata.join("\n"),
     `## Result\n\n${output}`,

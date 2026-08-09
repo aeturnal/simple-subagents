@@ -1,7 +1,7 @@
 import { Buffer } from "node:buffer";
 import { StringEnum } from "@earendil-works/pi-ai";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { Text } from "@earendil-works/pi-tui";
+import { Text, type Component } from "@earendil-works/pi-tui";
 import { Type, type Static } from "typebox";
 import {
   SubagentManager,
@@ -22,6 +22,8 @@ import {
 } from "./job-status.js";
 import {
   CAPTURED_TEXT_MAX_BYTES,
+  COLLECTED_OUTPUT_MAX_BYTES,
+  capCollectedPayload,
   capCollectedPayloadWithDiagnostics,
   formatCollectedResult,
   truncateUtf8,
@@ -46,6 +48,34 @@ const MODEL_PATTERN = "^(?!\\s)(?![\\s\\S]*\\s$)[^\\u0000-\\u001f\\u007f-\\u009f
 const INBOX_REPORT_LIMIT = 64;
 const INBOX_MESSAGE_MAX_BYTES = 40 * 1024;
 const INBOX_METADATA_MAX_BYTES = 24;
+
+class BoundedText implements Component {
+  private readonly text: Text;
+
+  constructor(value: string) {
+    this.text = new Text(value, 0, 0);
+  }
+
+  render(width: number): string[] {
+    const lines = this.text.render(width);
+    const bounded: string[] = [];
+    let bytes = 0;
+    for (const line of lines) {
+      const separatorBytes = bounded.length === 0 ? 0 : 1;
+      const available = COLLECTED_OUTPUT_MAX_BYTES - bytes - separatorBytes;
+      if (available <= 0) break;
+      const safeLine = truncateUtf8(line, available).text;
+      bounded.push(safeLine);
+      bytes += separatorBytes + Buffer.byteLength(safeLine, "utf8");
+      if (safeLine.length < line.length) break;
+    }
+    return bounded;
+  }
+
+  invalidate(): void {
+    this.text.invalidate();
+  }
+}
 
 const StartTaskFields = {
   task: Type.String({ minLength: 1, maxLength: TASK_MAX_BYTES }),
@@ -661,7 +691,8 @@ const renderToolResult = (result: ToolResponse, expanded: boolean, theme: { fg(c
   const detail = operation === "collect" || diagnostics.length > 0 ? content
     : operation === "start" || operation === "cancel" || operation === "discard" || operation === "close" ? jobs.map(launchDetail).join("\n")
       : "";
-  return theme.fg("muted", [compact, detail].filter(Boolean).join("\n\n"));
+  const expandedContent = [compact, detail].filter(Boolean).join("\n\n");
+  return theme.fg("muted", operation === "collect" ? capCollectedPayload(expandedContent) : expandedContent);
 };
 
 export function registerSubagentTools(
@@ -748,6 +779,10 @@ export function registerSubagentTools(
     parameters: ControlParams,
     execute: async (_id, input) => controlJobs(input, services),
     renderCall: (input, theme) => new Text(theme.fg("toolTitle", `subagent_control ${input.action} ${input.ids.map((id) => boundedPreview(id)).join(", ")}`), 0, 0),
-    renderResult: (result, { expanded }, theme) => new Text(renderToolResult(result as ToolResponse & { details: ToolDetails }, expanded, theme), 0, 0),
+    renderResult: (result, { expanded }, theme) => {
+      const typed = result as ToolResponse & { details: ToolDetails };
+      const content = renderToolResult(typed, expanded, theme);
+      return typed.details.operation === "collect" ? new BoundedText(content) : new Text(content, 0, 0);
+    },
   });
 }
