@@ -106,6 +106,11 @@ export class SubagentsDashboard implements Component {
     }
 
     const sessions = this.visibleSessions();
+    if (matchesKey(data, Key.escape)) {
+      this.dispose();
+      this.options.close();
+      return;
+    }
     if (matchesKey(data, Key.up) && this.selected > 0) this.selected -= 1;
     else if (matchesKey(data, Key.down) && this.selected < sessions.length - 1) this.selected += 1;
     else if (matchesKey(data, Key.enter) && sessions[this.selected]) this.mode = this.mode === "list" ? "compact" : "list";
@@ -113,10 +118,6 @@ export class SubagentsDashboard implements Component {
       this.fullReturnMode = this.mode;
       this.mode = "full";
       this.fullOffset = 0;
-    } else if (matchesKey(data, Key.escape)) {
-      this.dispose();
-      this.options.close();
-      return;
     } else {
       const selected = sessions[this.selected];
       if (!selected || !matchesKey(data, "c") || !canCancel(selected.session)) return;
@@ -139,11 +140,12 @@ export class SubagentsDashboard implements Component {
     const records = this.records();
     const sessions = records.filter((record): record is SessionRecord => record.kind === "session");
     this.selected = Math.min(this.selected, Math.max(0, sessions.length - 1));
-    if (this.mode === "full" && !sessions[this.selected]) {
+    if (this.mode === "full") {
+      const selected = sessions[this.selected];
+      if (selected) return this.cache(safeWidth, rows, this.fullFrame(selected, safeWidth, rows));
       this.mode = "list";
       this.fullOffset = 0;
     }
-    if (this.mode === "full") return this.cache(safeWidth, rows, this.fullFrame(sessions[this.selected]!, safeWidth, rows));
     if (rows === 0) return this.cache(safeWidth, rows, []);
     const title = line(this.options.theme.bold("Subagents"));
     if (rows === 1) return this.cache(safeWidth, rows, [title]);
