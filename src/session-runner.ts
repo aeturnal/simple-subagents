@@ -6,6 +6,7 @@ import { basename, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { LaunchOptions } from "./launch-options.js";
 import { getChildLaunchToolAllowlist } from "./profile-capabilities.js";
+import { CAPTURED_TEXT_MAX_BYTES, truncateUtf8 } from "./output.js";
 import type { AccessMode, AgentProfile, ReportKind, TextTruncation, UsageStats } from "./types.js";
 
 const SESSION_READINESS_TIMEOUT_MS = 10_000;
@@ -38,6 +39,7 @@ export interface SessionExit {
   exitCode: number;
   signal?: NodeJS.Signals;
   expected: boolean;
+  error?: string;
   stderr: string;
 }
 
@@ -145,7 +147,7 @@ export class PiRpcSessionRunner implements SessionRunner {
   private readonly setTimer: (callback: () => void, delay: number) => unknown;
   private readonly clearTimer: (timer: unknown) => void;
   private readonly fileExists: (path: string) => boolean;
-  private readonly pendingCommands = new Map<string, PendingCommand>();
+  private readonly pendingCommands = new WeakMap<SpawnedSessionProcess, Map<string, PendingCommand>>();
 
   constructor(dependencies: PiRpcSessionRunnerDependencies = {}) {
     this.spawnProcess = dependencies.spawnProcess ?? defaultSpawnProcess;
@@ -169,6 +171,20 @@ export class PiRpcSessionRunner implements SessionRunner {
       let timer: unknown;
       let settled = false;
       const stdoutParser: StdoutParserState = { decoder: new StringDecoder("utf8"), buffer: "" };
+      const stderrDecoder = new StringDecoder("utf8");
+      let stderr = "";
+      let stderrFinished = false;
+      const appendStderr = (text: string) => {
+        const safeChunk = truncateUtf8(text, CAPTURED_TEXT_MAX_BYTES).text;
+        stderr = truncateUtf8(stderr + safeChunk, CAPTURED_TEXT_MAX_BYTES).text;
+      };
+      const finishStderr = () => {
+        if (!stderrFinished) {
+          stderrFinished = true;
+          appendStderr(stderrDecoder.end());
+        }
+        return stderr;
+      };
       const cleanupPrompt = () => {
         if (!prompt) return;
         try {
@@ -177,11 +193,11 @@ export class PiRpcSessionRunner implements SessionRunner {
           // Cleanup must not prevent readiness from settling.
         }
       };
-      const settle = (error?: Error) => {
+      const settle = (error?: Error, terminateChild = true) => {
         if (settled) return;
         settled = true;
         this.clearTimer(timer);
-        if (error && child) {
+        if (error && terminateChild && child) {
           try {
             child.kill("SIGTERM");
           } catch {
@@ -190,7 +206,7 @@ export class PiRpcSessionRunner implements SessionRunner {
         }
         cleanupPrompt();
         if (error) reject(error);
-        else if (child) resolve(this.session(child));
+        else if (child) resolve(this.session(child, finishStderr));
         else reject(new Error("Child Pi RPC process was not started"));
       };
       const onStdout = (data: Buffer) => {
@@ -199,7 +215,7 @@ export class PiRpcSessionRunner implements SessionRunner {
             settle();
             continue;
           }
-          this.handleCommandResponse(response);
+          if (child) this.handleCommandResponse(child, response);
         }
       };
 
@@ -214,6 +230,13 @@ export class PiRpcSessionRunner implements SessionRunner {
           stdio: ["pipe", "pipe", "pipe"],
         });
         child.stdout.on("data", onStdout);
+        child.stderr.on("data", (data) => appendStderr(stderrDecoder.write(data)));
+        child.on("close", (code, signal) => {
+          settle(new Error(`Child Pi RPC process exited unexpectedly (${signal ? `signal ${signal}` : `code ${code ?? 1}`})`), false);
+        });
+        child.on("error", (error) => {
+          settle(new Error(`Child Pi RPC process failed: ${truncateUtf8(error.message, CAPTURED_TEXT_MAX_BYTES).text}`), false);
+        });
         timer = this.setTimer(() => settle(new Error("Timed out waiting for child Pi RPC readiness")), SESSION_READINESS_TIMEOUT_MS);
         child.stdin.write(`${JSON.stringify({ id: "readiness", type: "get_state" })}\n`);
       } catch (error) {
@@ -222,7 +245,8 @@ export class PiRpcSessionRunner implements SessionRunner {
     });
   }
 
-  private session(child: SpawnedSessionProcess): RunningSubagentSession {
+  private session(child: SpawnedSessionProcess, finishStderr: () => string): RunningSubagentSession {
+    this.pendingCommands.set(child, new Map());
     let exited = false;
     let closeTimer: unknown;
     let closePromise: Promise<void> | undefined;
@@ -236,6 +260,31 @@ export class PiRpcSessionRunner implements SessionRunner {
       if (closeTimer === undefined) return;
       this.clearTimer(closeTimer);
       closeTimer = undefined;
+    };
+    const rejectPendingCommands = (error: Error) => {
+      const pendingCommands = this.pendingCommands.get(child);
+      if (!pendingCommands) return;
+      this.pendingCommands.delete(child);
+      for (const pending of pendingCommands.values()) {
+        this.clearTimer(pending.timer);
+        pending.reject(error);
+      }
+    };
+    const unexpectedExit = (code: number | null, signal: NodeJS.Signals | null, error?: Error) => {
+      if (exited) return;
+      exited = true;
+      clearCloseTimer();
+      const exitError = error
+        ? truncateUtf8(error.message, CAPTURED_TEXT_MAX_BYTES).text
+        : `Child Pi RPC process exited unexpectedly (${signal ? `signal ${signal}` : `code ${code ?? 1}`})`;
+      rejectPendingCommands(new Error(exitError));
+      resolveClosed({
+        exitCode: code ?? 1,
+        ...(signal ? { signal } : {}),
+        expected: false,
+        error: exitError,
+        stderr: finishStderr(),
+      });
     };
     const failClose = (error: Error) => {
       if (exited) return;
@@ -258,16 +307,21 @@ export class PiRpcSessionRunner implements SessionRunner {
       closeTimer = this.setTimer(callback, SESSION_CLOSE_GRACE_MS);
     };
     const onClose = (code: number | null, signal: NodeJS.Signals | null) => {
+      if (closePromise === undefined) {
+        unexpectedExit(code, signal);
+        return;
+      }
       if (exited) return;
       exited = true;
       clearCloseTimer();
       resolveClosed({
         exitCode: code ?? 1,
         ...(signal ? { signal } : {}),
-        expected: closePromise !== undefined,
-        stderr: "",
+        expected: true,
+        stderr: finishStderr(),
       });
     };
+    const onError = (error: Error) => unexpectedExit(1, null, error);
     const sendKill = () => {
       if (exited || !sendSignal("SIGKILL")) return;
       schedule(() => failClose(new Error("Child Pi RPC process did not exit after SIGKILL")));
@@ -293,6 +347,7 @@ export class PiRpcSessionRunner implements SessionRunner {
     };
 
     child.on("close", onClose);
+    child.on("error", onError);
     return {
       prompt: (message) => this.sendCommand(child, "prompt", message),
       steer: (message) => this.sendCommand(child, "steer", message),
@@ -305,12 +360,15 @@ export class PiRpcSessionRunner implements SessionRunner {
 
   private sendCommand(child: SpawnedSessionProcess, command: ChildCommand, message?: string): Promise<void> {
     const id = `${command}-${++nextCommandId}`;
+    const pendingCommands = this.pendingCommands.get(child);
+    if (!pendingCommands) return Promise.reject(new Error("Child Pi RPC process has exited"));
+    const commands = pendingCommands;
     return new Promise<void>((resolve, reject) => {
       const timer = this.setTimer(() => {
-        if (!this.pendingCommands.delete(id)) return;
+        if (!commands.delete(id)) return;
         reject(new Error(`Timed out waiting for child Pi RPC ${command} response`));
       }, SESSION_READINESS_TIMEOUT_MS);
-      this.pendingCommands.set(id, { command, timer, resolve, reject });
+      commands.set(id, { command, timer, resolve, reject });
       child.stdin.write(`${JSON.stringify({ id, type: command, ...(message === undefined ? {} : { message }) })}\n`);
     });
   }
@@ -331,14 +389,16 @@ export class PiRpcSessionRunner implements SessionRunner {
     return responses;
   }
 
-  private handleCommandResponse(value: unknown): void {
+  private handleCommandResponse(child: SpawnedSessionProcess, value: unknown): void {
     if (value === null || typeof value !== "object" || Array.isArray(value)) return;
     const response = value as Record<string, unknown>;
     if (response.type !== "response" || typeof response.id !== "string" || typeof response.command !== "string" || typeof response.success !== "boolean") return;
 
-    const pending = this.pendingCommands.get(response.id);
+    const pendingCommands = this.pendingCommands.get(child);
+    if (!pendingCommands) return;
+    const pending = pendingCommands.get(response.id);
     if (!pending || pending.command !== response.command) return;
-    this.pendingCommands.delete(response.id);
+    pendingCommands.delete(response.id);
     this.clearTimer(pending.timer);
     if (response.success) pending.resolve();
     else pending.reject(new Error(typeof response.error === "string" ? response.error : `Child Pi RPC ${pending.command} was rejected`));

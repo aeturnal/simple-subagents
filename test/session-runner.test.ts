@@ -154,6 +154,26 @@ test("rejects opening when get_state readiness times out", async () => {
   assert.deepEqual(child.signals, ["SIGTERM"]);
 });
 
+test("rejects opening on unexpected exit during readiness", async () => {
+  const child = new FakeChildProcess();
+  const runner = new PiRpcSessionRunner({
+    spawnProcess: () => child,
+    setTimer: () => "readiness-timeout",
+    clearTimer() {},
+  });
+
+  let rejection: unknown;
+  const opening = runner.open(openOptions({ profile: profile({ systemPrompt: "" }) }));
+  void opening.catch((error: unknown) => {
+    rejection = error;
+  });
+  child.close(17);
+  await Promise.resolve();
+
+  assert.ok(rejection instanceof Error);
+  assert.match(rejection.message, /exited unexpectedly.*code 17/u);
+});
+
 test("rejects asynchronously and removes partial prompt data when prompt creation fails", async (t) => {
   const promptDirectory = mkdtempSync(join(process.cwd(), ".test-prompt-"));
   t.mock.method(fs, "mkdtempSync", () => promptDirectory);
@@ -460,6 +480,109 @@ test("prompt preserves a multibyte response message split across stdout chunks",
     assert.equal(reason.message, error);
     return true;
   });
+});
+
+test("unexpected exit rejects pending prompt, steer, and abort commands without affecting another session", async () => {
+  const firstChild = new FakeChildProcess();
+  const secondChild = new FakeChildProcess();
+  const children = [firstChild, secondChild];
+  const runner = new PiRpcSessionRunner({
+    spawnProcess: () => {
+      const child = children.shift();
+      assert.ok(child, "runner must not open more children than supplied");
+      return child;
+    },
+    setTimer: () => "command-timeout",
+    clearTimer() {},
+  });
+  const firstOpening = runner.open(openOptions({ profile: profile({ systemPrompt: "" }) }));
+  firstChild.stdout.emit("data", Buffer.from('{"id":"readiness","type":"response","command":"get_state","success":true}\n'));
+  const firstSession = await firstOpening;
+  const secondOpening = runner.open(openOptions({ profile: profile({ systemPrompt: "" }) }));
+  secondChild.stdout.emit("data", Buffer.from('{"id":"readiness","type":"response","command":"get_state","success":true}\n'));
+  const secondSession = await secondOpening;
+
+  let promptError: unknown;
+  let steerError: unknown;
+  let abortError: unknown;
+  const prompt = firstSession.prompt("Review this change");
+  const steer = firstSession.steer("Focus on the test failure");
+  const abort = firstSession.abort();
+  void prompt.catch((error: unknown) => { promptError = error; });
+  void steer.catch((error: unknown) => { steerError = error; });
+  void abort.catch((error: unknown) => { abortError = error; });
+  const secondPrompt = secondSession.prompt("Keep reviewing");
+  const secondCommand = JSON.parse(secondChild.stdin.writes[1] ?? "") as { id: string };
+
+  firstChild.close(1);
+  await Promise.resolve();
+
+  for (const error of [promptError, steerError, abortError]) {
+    assert.ok(error instanceof Error);
+    assert.match(error.message, /exited unexpectedly/u);
+  }
+  secondChild.stdout.emit("data", Buffer.from(`${JSON.stringify({
+    id: secondCommand.id,
+    type: "response",
+    command: "prompt",
+    success: true,
+  })}\n`));
+  await secondPrompt;
+});
+
+test("unexpected exit resolves closed once with a nonzero code", async () => {
+  const child = new FakeChildProcess();
+  const session = await openReadySession(child);
+
+  child.close(27);
+  child.close(0);
+
+  assert.deepEqual(await session.closed, {
+    exitCode: 27,
+    expected: false,
+    error: "Child Pi RPC process exited unexpectedly (code 27)",
+    stderr: "",
+  });
+});
+
+test("unexpected exit normalizes a signal and child error", async () => {
+  const signalChild = new FakeChildProcess();
+  const signalSession = await openReadySession(signalChild);
+  signalChild.close(null, "SIGTERM");
+  assert.deepEqual(await signalSession.closed, {
+    exitCode: 1,
+    signal: "SIGTERM",
+    expected: false,
+    error: "Child Pi RPC process exited unexpectedly (signal SIGTERM)",
+    stderr: "",
+  });
+
+  const errorChild = new FakeChildProcess();
+  const errorSession = await openReadySession(errorChild);
+  errorChild.on("error", () => {});
+  let errorExit: unknown;
+  void errorSession.closed.then((exit) => {
+    errorExit = exit;
+  });
+  errorChild.emit("error", new Error("transport lost"));
+  await Promise.resolve();
+  assert.deepEqual(errorExit, {
+    exitCode: 1,
+    expected: false,
+    error: "transport lost",
+    stderr: "",
+  });
+});
+
+test("unexpected exit retains bounded stderr", async () => {
+  const child = new FakeChildProcess();
+  const session = await openReadySession(child);
+  child.stderr.emit("data", Buffer.from("x".repeat(60 * 1024)));
+  child.close(1);
+
+  const exit = await session.closed;
+  assert.equal(Buffer.byteLength(exit.stderr, "utf8"), 50 * 1024);
+  assert.equal(exit.stderr, "x".repeat(50 * 1024));
 });
 
 test("prompt rejects when its response times out", async () => {
