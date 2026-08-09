@@ -1977,7 +1977,7 @@ test("subagent_send reports a synchronously settled help reply as sent rather th
   assert.doesNotMatch(JSON.stringify(reply), /PRIVATE_HELP_REPLY|PRIVATE_OLD_HELP_QUESTION/u);
 });
 
-test("subagent_send reports an old synchronous help reply as sent without a second waiting help", async () => {
+test("subagent_send leaves a synchronously reported new help request waiting", async () => {
   const pi = new FakePi();
   const { services, runner } = createSynchronousHelpReplyServices(true);
   registerSubagentTools(pi as never, services);
@@ -1996,12 +1996,13 @@ test("subagent_send reports an old synchronous help reply as sent without a seco
   const currentStatus = await status.execute("call", { id: "job-1" }, undefined, undefined, {} as never);
 
   assert.equal(text(reply), "Sent help reply to job: job-1.");
-  assert.equal(services.manager.get("job-1")?.generation.state, "completed");
-  assert.match(text(currentStatus), /Work: completed/u);
-  assert.doesNotMatch(text(currentStatus), /Pending help:/u);
+  assert.equal(services.manager.get("job-1")?.generation.state, "waiting_for_parent");
+  assert.equal(services.manager.get("job-1")?.pendingHelpReportId, "new-help");
+  assert.match(text(currentStatus), /Work: waiting_for_parent/u);
+  assert.match(text(currentStatus), /Pending help:/u);
   assert.deepEqual(services.manager.readInbox("job-1").map((report) => report.reportId), ["old-help", "new-help"]);
   assert.doesNotMatch(JSON.stringify(reply), /PRIVATE_HELP_REPLY|PRIVATE_OLD_HELP_QUESTION|PRIVATE_NEW_HELP_QUESTION/u);
-  assert.doesNotMatch(JSON.stringify(currentStatus), /PRIVATE_HELP_REPLY|PRIVATE_OLD_HELP_QUESTION|PRIVATE_NEW_HELP_QUESTION/u);
+  assert.doesNotMatch(JSON.stringify(currentStatus), /PRIVATE_HELP_REPLY|PRIVATE_OLD_HELP_QUESTION/u);
 });
 
 test("subagent_send queues a capacity-blocked help reply without exposing it and delivers it after a slot opens", async () => {
@@ -2606,7 +2607,7 @@ test("runtime delivers help context only after settlement and resumes an immedia
   await pi.emit("session_shutdown", {}, ctx);
 });
 
-test("runtime auto-delivers one help report per generation and keeps later reports in the bounded inbox", async () => {
+test("runtime injects one newly selected help report per resumed run in the same generation", async () => {
   const pi = new FakePi();
   const runner = new ControlledSessionRunner();
   const manager = new SubagentManager({ runner });
@@ -2621,71 +2622,47 @@ test("runtime auto-delivers one help report per generation and keeps later repor
   const ctx = fakeContext({ hasUI: true }, pi);
   await pi.emit("session_start", {}, ctx);
   await manager.enqueue(
-    [{ task: "request many helps", agent: "generic", writeAccess: false }],
+    [{ task: "request repeated help", agent: "generic", writeAccess: false }],
     new Map([["generic", { ...profile, name: "generic", source: "builtin" }]]),
     { cwd: "/workspace" },
   );
 
   const child = runner.sessions[0];
   assert.ok(child);
-  const largeMessage = (id: string): string => `${id}: ${"x".repeat(REPORT_MAX_BYTES)}`;
-  for (let index = 0; index < 20; index += 1) {
-    child.emit({
-      type: "report",
-      reportId: `runtime-help-${index}`,
-      kind: "help_request",
-      message: largeMessage(`runtime-help-${index}`),
-      timestamp: index + 1,
-    });
-  }
-  child.emit({ type: "report", reportId: "runtime-help-0", kind: "help_request", message: "duplicate", timestamp: 21 });
-
-  const beforeSettlement = manager.get("job-1");
-  assert.ok(beforeSettlement);
-  assert.ok(beforeSettlement.reports.length <= REPORT_INBOX_MAX_ITEMS);
-  assert.ok(beforeSettlement.reportBytes <= REPORT_INBOX_MAX_BYTES);
-  assert.ok(beforeSettlement.reports.length > 0);
-  const boundedIds = beforeSettlement.reports.map((report) => report.reportId);
-  assert.equal(new Set(boundedIds).size, boundedIds.length);
-
-  settle(runner, 0, completed("paused for help"));
+  child.emit({ type: "report", reportId: "help-a", kind: "help_request", message: "Question A", timestamp: 1 });
+  child.emit({ type: "report", reportId: "help-a2", kind: "help_request", message: "Extra question A2", timestamp: 2 });
+  settle(runner, 0, completed("paused for A"));
   await flush();
 
-  assert.equal(pi.sendAttempts, 1);
+  assert.equal(manager.get("job-1")?.generation.number, 1);
+  assert.equal(manager.get("job-1")?.pendingHelpReportId, "help-a");
   assert.equal(pi.sentMessages.length, 1);
-  assert.deepEqual(pi.notifications, [["Subagent job-1 requested help.", "warning"]]);
-  assert.equal(manager.get("job-1")?.pendingHelpReportId, "runtime-help-0");
-  assert.match(pi.sentMessages[0]?.message.content ?? "", /runtime-help-0/u);
-  assert.doesNotMatch(pi.sentMessages[0]?.message.content ?? "", /runtime-help-19/u);
-  assert.deepEqual(manager.readInbox("job-1").map((report) => report.reportId), boundedIds);
+  assert.match(pi.sentMessages[0]?.message.content ?? "", /Question A/u);
+  assert.doesNotMatch(pi.sentMessages[0]?.message.content ?? "", /A2/u);
 
-  await manager.send("job-1", "parent answer");
+  await manager.send("job-1", "Answer A");
   await flush();
-  child.emit({ type: "report", reportId: "runtime-help-after-answer", kind: "help_request", message: largeMessage("runtime-help-after-answer"), timestamp: 30 });
-  settle(runner, 0, completed("completed after answer"));
+  child.emit({ type: "report", reportId: "help-b", kind: "help_request", message: "Question B", timestamp: 3 });
+  settle(runner, 0, completed("paused for B"));
   await flush();
 
-  assert.equal(pi.sendAttempts, 1);
-  assert.equal(pi.notifications.length, 1);
-  assert.equal(manager.get("job-1")?.generation.state, "completed");
-  assert.equal(manager.get("job-1")?.pendingHelpReportId, undefined);
-  assert.deepEqual(manager.readInbox("job-1").map((report) => report.reportId), ["runtime-help-after-answer"]);
-
-  manager.discard("job-1");
-  await manager.send("job-1", "new generation");
-  await flush();
-  child.emit({ type: "report", reportId: "runtime-help-generation-2", kind: "help_request", message: largeMessage("runtime-help-generation-2"), timestamp: 40 });
-  settle(runner, 0, completed("paused again"));
-  await flush();
-
-  assert.equal(manager.get("job-1")?.generation.number, 2);
-  assert.equal(manager.get("job-1")?.pendingHelpReportId, "runtime-help-generation-2");
-  assert.equal(pi.sendAttempts, 2);
+  assert.equal(manager.get("job-1")?.generation.number, 1);
+  assert.equal(manager.get("job-1")?.pendingHelpReportId, "help-b");
   assert.equal(pi.sentMessages.length, 2);
-  assert.equal(pi.notifications.length, 2);
-  assert.deepEqual(pi.notifications, [
-    ["Subagent job-1 requested help.", "warning"],
-    ["Subagent job-1 requested help.", "warning"],
+  assert.match(pi.sentMessages[1]?.message.content ?? "", /Question B/u);
+
+  await manager.send("job-1", "Answer B");
+  await flush();
+  settle(runner, 0, completed("complete"));
+  await flush();
+
+  assert.equal(manager.get("job-1")?.generation.number, 1);
+  assert.equal(manager.get("job-1")?.generation.state, "completed");
+  assert.deepEqual(child.prompts, ["request repeated help", "Answer A", "Answer B"]);
+  assert.deepEqual(manager.readInbox("job-1").map((report) => report.reportId), ["help-a", "help-a2", "help-b"]);
+  assert.deepEqual(pi.sentMessages.map((message) => message.options), [
+    { deliverAs: "nextTurn" },
+    { deliverAs: "nextTurn" },
   ]);
   await pi.emit("session_shutdown", {}, ctx);
 });

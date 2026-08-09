@@ -150,7 +150,7 @@ subagent_inbox({ id: "job-1" })
 subagent_inbox({}) // unread reports from all sessions, oldest first
 ```
 
-Progress stays in this inbox and does not interrupt either model. A help request also enters the inbox, settles the child into `waiting_for_parent`, and adds one bounded message to the parent model's next-turn context without starting a parent turn. Reply with `subagent_send` to let the child continue.
+Progress stays in this inbox and does not interrupt either model. A help request also enters the inbox, settles the child into `waiting_for_parent`, and adds one bounded message to the parent model's next-turn context without starting a parent turn. Each run auto-delivers at most one help request; extra reports stay inbox-only. Reply with `subagent_send` to let the child continue. A newly reported help request in that resumed run can repeat the same cycle.
 
 ### Results, cancellation, and close
 

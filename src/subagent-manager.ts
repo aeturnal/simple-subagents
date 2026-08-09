@@ -786,6 +786,9 @@ export class SubagentManager {
       entry.helpQuestion = undefined;
       entry.helpReport = undefined;
     }
+    // A parent reply beginning resumed execution starts a new run within this generation.
+    // Reports already in the inbox stay there; only help newly reported during this run may be selected.
+    if (resumingHelp) entry.helpSelectedGeneration = undefined;
     generation.state = "running";
     generation.startedAt ??= this.now();
     // The runner resets prompt-local captures, but a help reply resumes this manager generation.
