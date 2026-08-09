@@ -814,11 +814,16 @@ test("assistant output text deltas publish one rolling preview before concatenat
     },
   })}\n`));
 
-  assert.deepEqual(events, [
-    { type: "output", text: "Hello" },
-    { type: "output", text: "Hello world" },
-    { type: "output", text: "Authoritative final text" },
-  ]);
+  assert.deepEqual(
+    events.filter((event): event is { type: "output"; text: string } =>
+      event !== null && typeof event === "object" && (event as { type?: unknown }).type === "output",
+    ),
+    [
+      { type: "output", text: "Hello" },
+      { type: "output", text: "Hello world" },
+      { type: "output", text: "Authoritative final text" },
+    ],
+  );
 });
 
 test("assistant output replaces its partial preview with empty text when an assistant message ends without text", async () => {
@@ -884,6 +889,96 @@ test("assistant output isolates throwing subscribers while processing later reco
     { type: "output", text: "Final" },
     { type: "output", text: "Next" },
   ]);
+});
+
+test("activity labels use only safe tool names and redact reasoning, arguments, and results", async () => {
+  const child = new FakeChildProcess();
+  const session = await openReadySession(child);
+  const events: unknown[] = [];
+  session.subscribe((event) => events.push(event));
+
+  child.stdout.emit("data", Buffer.from(`${JSON.stringify({
+    type: "message_update",
+    message: { role: "assistant" },
+    assistantMessageEvent: { type: "thinking_delta", delta: "PRIVATE_REASONING" },
+  })}\n${JSON.stringify({
+    type: "tool_execution_start",
+    toolName: "read",
+    args: { path: "/private/start-path" },
+  })}\n${JSON.stringify({
+    type: "tool_execution_update",
+    toolName: "PRIVATE_UNKNOWN_TOOL",
+    args: { path: "/private/update-path" },
+    partialResult: { content: [{ type: "text", text: "PRIVATE_PARTIAL_RESULT" }] },
+  })}\n${JSON.stringify({
+    type: "tool_execution_end",
+    toolName: "write",
+    result: { content: [{ type: "text", text: "PRIVATE_FINAL_RESULT" }] },
+  })}\n`));
+
+  assert.deepEqual(
+    events.map((event) => {
+      const progress = event as { type: string; text: string; timestamp: number };
+      assert.equal(typeof progress.timestamp, "number");
+      return [progress.type, progress.text];
+    }),
+    [
+      ["progress", "Model reasoning"],
+      ["progress", "Started read"],
+      ["progress", "Updated tool"],
+      ["progress", "Completed write"],
+    ],
+  );
+  assert.doesNotMatch(JSON.stringify(events), /PRIVATE_|\/private\//u);
+});
+
+test("activity progress preserves chunk order and isolates throwing listeners and children", async () => {
+  const firstChild = new FakeChildProcess();
+  const secondChild = new FakeChildProcess();
+  const children = [firstChild, secondChild];
+  const runner = new PiRpcSessionRunner({
+    spawnProcess: () => {
+      const child = children.shift();
+      assert.ok(child, "runner must not open more children than supplied");
+      return child;
+    },
+  });
+  const firstOpening = runner.open(openOptions({ profile: profile({ systemPrompt: "" }) }));
+  firstChild.stdout.emit("data", Buffer.from('{"id":"readiness","type":"response","command":"get_state","success":true}\n'));
+  const firstSession = await firstOpening;
+  const secondOpening = runner.open(openOptions({ profile: profile({ systemPrompt: "" }) }));
+  secondChild.stdout.emit("data", Buffer.from('{"id":"readiness","type":"response","command":"get_state","success":true}\n'));
+  const secondSession = await secondOpening;
+  const firstEvents: unknown[] = [];
+  const secondEvents: unknown[] = [];
+  firstSession.subscribe(() => {
+    throw new Error("private listener failure");
+  });
+  firstSession.subscribe((event) => firstEvents.push(event));
+  secondSession.subscribe((event) => secondEvents.push(event));
+
+  const activity = `${JSON.stringify({
+    type: "message_update",
+    message: { role: "assistant" },
+    assistantMessageEvent: { type: "thinking_start" },
+  })}\n${JSON.stringify({ type: "tool_execution_start", toolName: "grep", args: { path: "/private" } })}\n${JSON.stringify({ type: "tool_execution_end", toolName: "grep", result: { content: [{ type: "text", text: "PRIVATE" }] } })}\n`;
+  assert.doesNotThrow(() => {
+    firstChild.stdout.emit("data", Buffer.from(activity.slice(0, 37)));
+    firstChild.stdout.emit("data", Buffer.from(activity.slice(37)));
+  });
+
+  assert.deepEqual(
+    firstEvents.map((event) => {
+      const progress = event as { type: string; text: string };
+      return [progress.type, progress.text];
+    }),
+    [
+      ["progress", "Model reasoning"],
+      ["progress", "Started grep"],
+      ["progress", "Completed grep"],
+    ],
+  );
+  assert.deepEqual(secondEvents, []);
 });
 
 test("assistant output unsubscribe and session exit suppress future output", async () => {

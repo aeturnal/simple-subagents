@@ -12,6 +12,7 @@ import type { AccessMode, AgentProfile, ReportKind, TextTruncation, UsageStats }
 const SESSION_READINESS_TIMEOUT_MS = 10_000;
 const SESSION_CLOSE_GRACE_MS = 5_000;
 const CHILD_SHUTDOWN_COMMAND = "simple-subagent-shutdown";
+const SAFE_TOOL_NAMES = new Set(["read", "grep", "find", "ls", "bash", "edit", "write", "subagent_report"]);
 let nextCommandId = 0;
 
 type ChildCommand = "prompt" | "steer" | "abort";
@@ -160,6 +161,7 @@ export class PiRpcSessionRunner implements SessionRunner {
   private readonly pendingCommands = new WeakMap<SpawnedSessionProcess, Map<string, PendingCommand>>();
   private readonly subscribers = new WeakMap<SpawnedSessionProcess, Set<(event: SessionEvent) => void>>();
   private readonly outputCaptures = new WeakMap<SpawnedSessionProcess, AssistantOutputCapture>();
+  private readonly activeReasoning = new WeakMap<SpawnedSessionProcess, boolean>();
 
   constructor(dependencies: PiRpcSessionRunnerDependencies = {}) {
     this.spawnProcess = dependencies.spawnProcess ?? defaultSpawnProcess;
@@ -309,6 +311,7 @@ export class PiRpcSessionRunner implements SessionRunner {
       this.subscribers.get(child)?.clear();
       this.subscribers.delete(child);
       this.outputCaptures.delete(child);
+      this.activeReasoning.delete(child);
     };
     const rejectPendingCommands = (error: Error) => {
       const pendingCommands = this.pendingCommands.get(child);
@@ -429,6 +432,22 @@ export class PiRpcSessionRunner implements SessionRunner {
       const assistantEvent = event.assistantMessageEvent;
       if (assistantEvent === null || typeof assistantEvent !== "object" || Array.isArray(assistantEvent)) return;
       const deltaEvent = assistantEvent as Record<string, unknown>;
+      if (deltaEvent.type === "thinking_start") {
+        this.activeReasoning.set(child, true);
+        this.emitProgress(child, "Model reasoning");
+        return;
+      }
+      if (deltaEvent.type === "thinking_delta") {
+        if (!this.activeReasoning.get(child)) {
+          this.activeReasoning.set(child, true);
+          this.emitProgress(child, "Model reasoning");
+        }
+        return;
+      }
+      if (deltaEvent.type === "thinking_end") {
+        this.activeReasoning.delete(child);
+        return;
+      }
       if (deltaEvent.type !== "text_delta" || typeof deltaEvent.delta !== "string") return;
 
       capture.originalBytes += Buffer.byteLength(deltaEvent.delta, "utf8");
@@ -442,11 +461,19 @@ export class PiRpcSessionRunner implements SessionRunner {
       return;
     }
 
+    if (event.type === "tool_execution_start" || event.type === "tool_execution_update" || event.type === "tool_execution_end") {
+      const toolName = typeof event.toolName === "string" && SAFE_TOOL_NAMES.has(event.toolName) ? event.toolName : "tool";
+      const action = event.type === "tool_execution_start" ? "Started" : event.type === "tool_execution_update" ? "Updated" : "Completed";
+      this.emitProgress(child, `${action} ${toolName}`);
+      return;
+    }
+
     if (event.type !== "message_end") return;
     const message = event.message;
     if (message === null || typeof message !== "object" || Array.isArray(message)) return;
     const assistant = message as Record<string, unknown>;
     if (assistant.role !== "assistant" || !Array.isArray(assistant.content)) return;
+    this.activeReasoning.delete(child);
 
     const textParts: string[] = [];
     for (const part of assistant.content) {
@@ -467,11 +494,18 @@ export class PiRpcSessionRunner implements SessionRunner {
 
   private emitOutput(child: SpawnedSessionProcess, text: string, originalBytes: number): void {
     const keptBytes = Buffer.byteLength(text, "utf8");
-    const event: SessionEvent = {
+    this.emit(child, {
       type: "output",
       text,
       ...(originalBytes > keptBytes ? { truncation: { originalBytes, keptBytes } } : {}),
-    };
+    });
+  }
+
+  private emitProgress(child: SpawnedSessionProcess, text: string): void {
+    this.emit(child, { type: "progress", text, timestamp: Date.now() });
+  }
+
+  private emit(child: SpawnedSessionProcess, event: SessionEvent): void {
     for (const listener of this.subscribers.get(child) ?? []) {
       try {
         listener(event);
