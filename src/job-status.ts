@@ -111,12 +111,19 @@ type LaunchSelection = {
   launchThinkingSource?: LaunchThinkingSource;
 };
 
+const thinkingSourceText = (source: LaunchThinkingSource | undefined): string => {
+  switch (source) {
+    case "job": return "job override";
+    case "profile": return "profile";
+    case "parent": return "parent session";
+    default: return "model or Pi default";
+  }
+};
+
 const thinkingSelection = (selection: Readonly<LaunchSelection>): string => {
-  const source = selection.launchThinkingSource === "job" ? "job override"
-    : selection.launchThinkingSource === "profile" ? "profile"
-      : selection.launchThinkingSource === "parent" ? "parent session"
-        : "model or Pi default";
-  return selection.launchThinkingLevel ? `${selection.launchThinkingLevel} (${source})` : source;
+  const source = thinkingSourceText(selection.launchThinkingSource);
+  if (!selection.launchThinkingLevel) return source;
+  return `${selection.launchThinkingLevel} (${source})`;
 };
 
 const emptyUsage = (): UsageStats => ({ input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0, turns: 0 });
@@ -131,24 +138,55 @@ const statusState = (session: Readonly<SubagentSessionSnapshot>, workState: Work
   return "completed";
 };
 
-const projectSessionStatus = (session: Readonly<SubagentSessionSnapshot>, now: number): JobStatus => {
-  // Snapshots deliberately omit results and live telemetry. Status must not infer either from private captures.
-  const generation = session.generation as SubagentSessionSnapshot["generation"] | undefined;
-  const workState = generation?.state;
-  const queueEnd = workState === "queued" ? now : generation?.startedAt ?? (workState !== undefined && isSettledWork(workState) ? generation?.finishedAt : undefined);
-  const runEnd = workState === "queued" ? undefined : workState !== undefined && !isSettledWork(workState) ? now : generation?.finishedAt;
-  const safeActivity = (generation?.activity ?? []).flatMap((item): StatusActivity[] => {
-    const summary = boundedPreview(item.text);
-    return summary ? [{ timestamp: item.timestamp, kind: item.type, summary }] : [];
-  });
-  const reportActivity = session.reports
-    .filter((report) => report.generation === generation?.number)
-    .map((report): StatusActivity => ({
+const queueEndTime = (
+  generation: SubagentSessionSnapshot["generation"] | undefined,
+  workState: WorkState | undefined,
+  now: number,
+): number | undefined => {
+  if (workState === "queued") return now;
+  if (generation?.startedAt !== undefined) return generation.startedAt;
+  if (workState !== undefined && isSettledWork(workState)) return generation?.finishedAt;
+  return undefined;
+};
+
+const runEndTime = (
+  generation: SubagentSessionSnapshot["generation"] | undefined,
+  workState: WorkState | undefined,
+  now: number,
+): number | undefined => {
+  if (workState === "queued") return undefined;
+  if (workState !== undefined && !isSettledWork(workState)) return now;
+  return generation?.finishedAt;
+};
+
+const projectReportActivity = (
+  reports: Readonly<SubagentSessionSnapshot["reports"]>,
+  generationNumber: number | undefined,
+): StatusActivity[] => {
+  const activity: StatusActivity[] = [];
+  for (const report of reports) {
+    if (report.generation !== generationNumber) continue;
+    activity.push({
       timestamp: report.timestamp,
       kind: report.kind === "help_request" ? "help" : "progress",
       // Report bodies belong to subagent_inbox, not status.
       summary: report.kind === "help_request" ? "Help requested" : "Progress reported",
-    }));
+    });
+  }
+  return activity;
+};
+
+const projectSessionStatus = (session: Readonly<SubagentSessionSnapshot>, now: number): JobStatus => {
+  // Snapshots deliberately omit results and live telemetry. Status must not infer either from private captures.
+  const generation = session.generation as SubagentSessionSnapshot["generation"] | undefined;
+  const workState = generation?.state;
+  const queueEnd = queueEndTime(generation, workState, now);
+  const runEnd = runEndTime(generation, workState, now);
+  const safeActivity = (generation?.activity ?? []).flatMap((item): StatusActivity[] => {
+    const summary = boundedPreview(item.text);
+    return summary ? [{ timestamp: item.timestamp, kind: item.type, summary }] : [];
+  });
+  const reportActivity = projectReportActivity(session.reports, generation?.number);
   const recentActivity = [...safeActivity, ...reportActivity]
     .sort((left, right) => left.timestamp - right.timestamp)
     .slice(-STATUS_ACTIVITY_LIMIT);
