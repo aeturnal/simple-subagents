@@ -75,7 +75,7 @@ export const InboxParams = Type.Object({
   id: Type.Optional(Type.String()),
 }, { additionalProperties: false });
 export const ControlParams = Type.Object({
-  action: StringEnum(["cancel", "collect", "discard"] as const),
+  action: StringEnum(["cancel", "collect", "discard", "close"] as const),
   ids: Type.Array(Type.String(), { minItems: 1, maxItems: 8 }),
 });
 export const WaitParams = Type.Object({
@@ -171,7 +171,7 @@ const toPublicJobDetail = (session: PublicSession, task = session.request.task):
 export interface ToolDetails {
   jobs: PublicJobDetail[];
   diagnostics: string[];
-  operation?: "agents" | "start" | "status" | "inbox" | "wait" | "send" | "cancel" | "collect" | "discard";
+  operation?: "agents" | "start" | "status" | "inbox" | "wait" | "send" | "cancel" | "collect" | "discard" | "close";
   profiles?: PublicAgentProfile[];
   omittedProfiles?: number;
   statuses?: JobStatus[];
@@ -448,6 +448,7 @@ export async function sendJob(input: SendInput, services: ToolServices): Promise
 }
 
 const expectedControlDiagnostic = (action: ControlInput["action"], id: string, error: unknown): string | undefined => {
+  if (action === "close") return `Unable to close job: ${boundedPreview(id)}. Check the job status and try again.`;
   if (!(error instanceof Error)) return undefined;
   if (action === "cancel" && /^Session .+ (?:has no cancellable work|has no cancellable running child)$/u.test(error.message)) {
     return `Cannot cancel job: ${boundedPreview(id)} has no cancellable work.`;
@@ -472,6 +473,7 @@ export async function controlJobs(input: ControlInput, services: ToolServices): 
     try {
       if (input.action === "cancel") sessions.push(await services.manager.cancel(id));
       else if (input.action === "discard") sessions.push(services.manager.discard(id));
+      else if (input.action === "close") sessions.push(await services.manager.close(id));
       else {
         const collected = services.manager.collect(id);
         collectedResults.push(formatCollectedResult(collected));
@@ -488,7 +490,7 @@ export async function controlJobs(input: ControlInput, services: ToolServices): 
     const content = capCollectedPayload(collectedResults.join("\n\n---\n\n"));
     return response(content, sessions, diagnostics, "collect");
   }
-  const action = input.action === "discard" ? "Discarded" : "Cancelled";
+  const action = input.action === "discard" ? "Discarded" : input.action === "close" ? "Closed" : "Cancelled";
   const compact = sessions.length > 0 ? `${action}: ${summary(sessions)}.` : "No jobs changed.";
   return response(diagnostics.length > 0 ? `${compact} ${diagnostics.join(" ")}` : compact, sessions, diagnostics, input.action);
 }
@@ -497,6 +499,7 @@ const description = [
   "Start self-contained background tasks.",
   "Jobs are read-only unless writes are needed.",
   "Only collected output enters context.",
+  "Cancel, collect, and discard leave sessions open; close sessions explicitly when no further work is needed.",
   "Each job's collected result is capped at 50 KiB, and batched collection shares a 50 KiB aggregate cap.",
   "Request concise output, split broad investigations, and collect large results individually.",
   "Concurrent writable jobs should receive non-overlapping work.",
@@ -596,12 +599,13 @@ const renderToolResult = (result: ToolResponse, expanded: boolean, theme: { fg(c
     : operation === "collect" ? `Collected ${jobs.length} result${jobs.length === 1 ? "" : "s"}`
       : operation === "discard" ? `Discarded ${jobs.length} job${jobs.length === 1 ? "" : "s"}`
         : operation === "cancel" ? `Cancelled ${jobs.length} job${jobs.length === 1 ? "" : "s"}`
-          : `Jobs: ${jobs.length}`;
+          : operation === "close" ? `Closed ${jobs.length} job${jobs.length === 1 ? "" : "s"}`
+            : `Jobs: ${jobs.length}`;
   const compact = [heading, ...jobs.map((job) => `${iconForState(job.state)} ${job.id} ${job.state}`), ...diagnostics].filter(Boolean).join("\n") || content;
   if (!expanded) return theme.fg("muted", compact);
 
   const detail = operation === "collect" || diagnostics.length > 0 ? content
-    : operation === "start" || operation === "cancel" || operation === "discard" ? jobs.map(launchDetail).join("\n")
+    : operation === "start" || operation === "cancel" || operation === "discard" || operation === "close" ? jobs.map(launchDetail).join("\n")
       : "";
   return theme.fg("muted", [compact, detail].filter(Boolean).join("\n\n"));
 };
@@ -673,7 +677,8 @@ export function registerSubagentTools(
     name: "subagent_send",
     label: "Send to Subagent",
     description: [
-      "Send one message to an open subagent session; sessions stay open.",
+      "Send one message to an open subagent session; sessions stay open until explicitly closed.",
+      "Cancel, collect, and discard also leave sessions open; close with subagent_control when no further work is needed.",
       "follow_up or redirect answers a waiting help request. Otherwise, follow_up starts a new generation after the current result is collected or discarded, so an unread result is a barrier.",
       "Otherwise, redirect requires the current generation to be running.",
     ].join(" "),
@@ -685,7 +690,7 @@ export function registerSubagentTools(
   pi.registerTool({
     name: "subagent_control",
     label: "Control Subagents",
-    description: `Cancel, collect, or discard background subagent jobs. ${description}`,
+    description: `Cancel, collect, discard, or close background subagent jobs. ${description}`,
     parameters: ControlParams,
     execute: async (_id, input) => controlJobs(input, services),
     renderCall: (input, theme) => new Text(theme.fg("toolTitle", `subagent_control ${input.action} ${input.ids.join(", ")}`), 0, 0),

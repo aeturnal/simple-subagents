@@ -901,6 +901,66 @@ test("controlJobs discards multiple completed jobs without placing output into m
   assert.deepEqual(result.details.jobs.map((job) => [job.id, job.state]), [["job-1", "discarded"], ["job-2", "discarded"]]);
   assertPublicJobDetails(result.details);
   assert.doesNotMatch(text(result), /do not surface/);
+  assert.deepEqual(services.manager.list().map((session) => session.state), ["open", "open"]);
+  assert.deepEqual(runner.sessions.map((session) => session.closeCalls), [0, 0]);
+});
+
+test("controlJobs closes active, idle, and waiting sessions only once", async () => {
+  const pi = new FakePi();
+  const { services, runner } = createServices();
+  registerSubagentTools(pi as never, services);
+  await startJobs({ tasks: [{ task: "active" }, { task: "idle" }, { task: "waiting" }] }, services, {} as never);
+  settle(runner, 1);
+  runner.sessions[2]?.emit({ type: "report", reportId: "help", kind: "help_request", message: "need input", timestamp: 1 });
+  settle(runner, 2);
+  await flush();
+
+  const closed = await controlJobs({ action: "close", ids: ["job-1", "job-2", "job-3"] }, services);
+
+  assert.equal(closed.details.operation, "close");
+  assert.deepEqual(closed.details.jobs.map((job) => job.sessionState), ["closed", "closed", "closed"]);
+  assert.deepEqual(runner.sessions.map((session) => [session.abortCalls, session.closeCalls]), [[1, 1], [0, 1], [0, 1]]);
+  assert.match(text(closed), /^Closed:/);
+  const rendered = pi.tools.get("subagent_control")?.renderResult(
+    closed,
+    { expanded: false },
+    { fg: (_color: string, value: string) => value },
+  ).render(160).join("\n") ?? "";
+  assert.match(rendered, /^Closed 3 jobs/);
+
+  const repeated = await controlJobs({ action: "close", ids: ["job-1", "job-2", "job-3"] }, services);
+
+  assert.deepEqual(repeated.details.jobs.map((job) => job.sessionState), ["closed", "closed", "closed"]);
+  assert.deepEqual(runner.sessions.map((session) => [session.abortCalls, session.closeCalls]), [[1, 1], [0, 1], [0, 1]]);
+});
+
+test("controlJobs reports close failures safely while continuing a batch", async () => {
+  const runner = new ControlledSessionRunner({ closeThrows: new Error("PRIVATE_CLOSE_FAILURE\u001b[2J") });
+  const { services } = createServices(runner);
+  await startJobs({ tasks: [{ task: "will fail close" }, { task: "also fails close" }] }, services, {} as never);
+
+  const result = await controlJobs({ action: "close", ids: ["job-1", "missing", "job-2"] }, services);
+
+  assert.deepEqual(result.details.jobs, []);
+  assert.deepEqual(result.details.diagnostics, [
+    "Unable to close job: job-1. Check the job status and try again.",
+    "Unknown job: missing",
+    "Unable to close job: job-2. Check the job status and try again.",
+  ]);
+  assert.doesNotMatch(JSON.stringify(result), /PRIVATE_CLOSE_FAILURE|\u001b/u);
+  assert.deepEqual(services.manager.list().map((session) => session.state), ["failed", "failed"]);
+});
+
+test("controlJobs contains non-error close failures", async () => {
+  const manager = {
+    get: () => ({ id: "job-1" }),
+    close: async () => { throw "PRIVATE_NON_ERROR_CLOSE_FAILURE\u001b[2J"; },
+  } as unknown as SubagentManager;
+
+  const result = await controlJobs({ action: "close", ids: ["job-1"] }, { manager } as ToolServices);
+
+  assert.equal(text(result), "No jobs changed. Unable to close job: job-1. Check the job status and try again.");
+  assert.doesNotMatch(JSON.stringify(result), /PRIVATE_NON_ERROR_CLOSE_FAILURE|\u001b/u);
 });
 
 test("start renderer reads bounded task detail from a legacy persisted job", async () => {
@@ -1352,7 +1412,8 @@ test("registered tools expose strict schema boundaries and required guidance", (
   assert.equal(statusSchema.properties.id.type, "string");
   assert.deepEqual(Object.keys(inboxSchema.properties), ["id"]);
   assert.equal(inboxSchema.additionalProperties, false);
-  assert.deepEqual(controlSchema.properties.action.enum, ["cancel", "collect", "discard"]);
+  assert.deepEqual(controlSchema.properties.action.enum, ["cancel", "collect", "discard", "close"]);
+  assert.equal(Check(ControlParams, { action: "close", ids: ["job-1"] }), true);
   assert.equal(controlSchema.properties.ids.minItems, 1);
   assert.equal(controlSchema.properties.ids.maxItems, 8);
   const agentsSchema = AgentsParams as unknown as {
@@ -1395,6 +1456,9 @@ test("registered tools expose strict schema boundaries and required guidance", (
   assert.match(sendDescription, /follow_up or redirect.*answers a waiting help request/i);
   assert.match(sendDescription, /otherwise.*redirect.*requires.*running/i);
   assert.match(sendDescription, /sessions stay open/i);
+  const controlDescription = pi.tools.get("subagent_control")?.description ?? "";
+  assert.match(controlDescription, /cancel, collect, and discard leave sessions open/i);
+  assert.match(controlDescription, /close.*when no further work is needed/i);
 });
 
 const runtimeStartTool = async (allowThinkingOverrides: boolean) => {
