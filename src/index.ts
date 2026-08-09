@@ -3,13 +3,13 @@ import { join } from "node:path";
 import { registerSubagentsUi } from "./dashboard.js";
 import { discoverDefaultAgents, type DiscoverAgentsResult } from "./agents.js";
 import { loadConfig, type LoadConfigResult } from "./config.js";
-import { JobManager } from "./job-manager.js";
-import { PiProcessRunner } from "./process-runner.js";
+import { PiRpcSessionRunner, type SessionRunner } from "./session-runner.js";
+import { SubagentManager } from "./subagent-manager.js";
 import { registerSubagentTools, type ToolServices } from "./tools.js";
-import type { Job, JobRequest } from "./types.js";
+import type { AgentProfile, JobRequest } from "./types.js";
 
 export interface ExtensionDependencies {
-  createManager?: () => JobManager;
+  createManager?: (runner: SessionRunner) => SubagentManager;
   loadConfig?: (path: string) => Promise<LoadConfigResult>;
   discoverProfiles?: () => Promise<DiscoverAgentsResult>;
   getAgentDir?: () => string;
@@ -17,12 +17,13 @@ export interface ExtensionDependencies {
 
 export function createSimpleSubagentsExtension(dependencies: ExtensionDependencies = {}): (pi: ExtensionAPI) => void {
   return (pi) => {
-    const manager = dependencies.createManager?.() ?? new JobManager({ runner: new PiProcessRunner() });
+    const runner = new PiRpcSessionRunner();
+    const manager = dependencies.createManager?.(runner) ?? new SubagentManager({ runner });
     const readConfig = dependencies.loadConfig ?? loadConfig;
     const discoverProfiles = dependencies.discoverProfiles ?? discoverDefaultAgents;
     const resolveAgentDir = dependencies.getAgentDir ?? getAgentDir;
     let config = { confirmWrites: false, allowThinkingOverrides: false };
-    let profiles = new Map<string, Job["profile"]>();
+    let profiles = new Map<string, AgentProfile>();
     let toolsRegistered = false;
     let shutdown: Promise<void> | undefined;
 
@@ -44,7 +45,8 @@ export function createSimpleSubagentsExtension(dependencies: ExtensionDependenci
       }),
     };
 
-    const removeSubagentsUi = registerSubagentsUi(pi, manager);
+    // The dashboard remains on its legacy projection until its persistent-session cutover.
+    const removeSubagentsUi = registerSubagentsUi(pi, manager as never);
 
     pi.on("session_start", async (_event, ctx) => {
       const [loadedConfig, discovered] = await Promise.all([

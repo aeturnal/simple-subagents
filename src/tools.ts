@@ -2,8 +2,13 @@ import { StringEnum } from "@earendil-works/pi-ai";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Text } from "@earendil-works/pi-tui";
 import { Type, type Static } from "typebox";
-import { JobManager, type WaitJobStatus, type WaitResult, type WaitUntil } from "./job-manager.js";
-import { decideJobControl } from "./job-lifecycle.js";
+import {
+  SubagentManager,
+  type SubagentSessionSnapshot,
+  type WaitResult,
+  type WaitUntil,
+  type WaitWorkStatus,
+} from "./subagent-manager.js";
 import {
   boundedPreview,
   formatJobStatusList,
@@ -17,11 +22,14 @@ import { buildPublicAgentDiscovery, formatUnknownProfileDiagnostic, type PublicA
 import {
   THINKING_LEVELS,
   type AgentProfile,
-  type Job,
   type JobRequest,
   type JobState,
   type LaunchThinkingSource,
+  type ResultState,
+  type SessionState,
+  type SubagentSession,
   type ThinkingLevel,
+  type WorkState,
 } from "./types.js";
 
 const MODEL_PATTERN = "^(?!\\s)(?![\\s\\S]*\\s$)[^\\u0000-\\u001f\\u007f-\\u009f]+$";
@@ -78,7 +86,7 @@ export type WaitInput = Static<typeof WaitParams>;
 export type WriteConfirmation = "approved" | "declined" | "unavailable";
 
 export interface ToolServices {
-  manager: JobManager;
+  manager: SubagentManager;
   getProfiles(): Promise<ReadonlyMap<string, AgentProfile>>;
   confirmWritable(requests: readonly JobRequest[], ctx: ExtensionContext): Promise<WriteConfirmation>;
   defaults(ctx: ExtensionContext): { cwd: string; parentModel?: string; thinkingLevel?: string };
@@ -87,19 +95,43 @@ export interface ToolServices {
 export interface PublicJobDetail {
   id: string;
   state: JobState;
+  sessionState: SessionState;
+  generationNumber: number;
+  workState: WorkState;
+  resultState: ResultState;
   task: string;
   launchModel?: string;
   launchThinkingLevel?: ThinkingLevel;
   launchThinkingSource?: LaunchThinkingSource;
 }
 
-const toPublicJobDetail = (job: Readonly<Job>): PublicJobDetail => ({
-  id: boundedPreview(job.id),
-  state: job.state,
-  task: boundedPreview(job.request.task),
-  ...(job.launchModel ? { launchModel: boundedPreview(job.launchModel) } : {}),
-  ...(job.launchThinkingLevel ? { launchThinkingLevel: job.launchThinkingLevel } : {}),
-  ...(job.launchThinkingSource ? { launchThinkingSource: job.launchThinkingSource } : {}),
+type PublicSession = Readonly<SubagentSession | SubagentSessionSnapshot>;
+
+const publicState = (session: PublicSession): JobState => {
+  if (session.generation.resultState === "collected") return "collected";
+  if (session.generation.resultState === "discarded") return "discarded";
+  if (session.state === "failed" || session.generation.state === "failed") return "failed";
+  if (session.state === "closed" || session.generation.state === "cancelled") return "cancelled";
+  if (session.state === "opening" || session.generation.state === "queued") return "queued";
+  if (
+    session.generation.state === "running"
+    || session.generation.state === "cancelling"
+    || session.generation.state === "waiting_for_parent"
+  ) return "running";
+  return "completed";
+};
+
+const toPublicJobDetail = (session: PublicSession, task = session.request.task): PublicJobDetail => ({
+  id: boundedPreview(session.id),
+  state: publicState(session),
+  sessionState: session.state,
+  generationNumber: session.generation.number,
+  workState: session.generation.state,
+  resultState: session.generation.resultState,
+  task: boundedPreview(task),
+  ...(session.launchModel ? { launchModel: boundedPreview(session.launchModel) } : {}),
+  ...(session.launchThinkingLevel ? { launchThinkingLevel: session.launchThinkingLevel } : {}),
+  ...(session.launchThinkingSource ? { launchThinkingSource: session.launchThinkingSource } : {}),
 });
 
 export interface ToolDetails {
@@ -130,12 +162,12 @@ export interface ToolResponse {
 
 const response = (
   content: string,
-  jobs: readonly Job[] = [],
+  jobs: readonly PublicSession[] = [],
   diagnostics: string[] = [],
   operation?: ToolDetails["operation"],
 ): ToolResponse & { details: ToolDetails } => ({
   content: [{ type: "text", text: content }],
-  details: { jobs: jobs.map(toPublicJobDetail), diagnostics, operation },
+  details: { jobs: jobs.map((job) => toPublicJobDetail(job)), diagnostics, operation },
 });
 
 const toRequest = (
@@ -152,7 +184,8 @@ const toRequest = (
     : {}),
 });
 
-const summary = (jobs: readonly Job[]): string => jobs.map((job) => `${job.id} (${job.state})`).join(", ");
+const summary = (sessions: readonly PublicSession[]): string =>
+  sessions.map((session) => `${session.id} (${publicState(session)})`).join(", ");
 
 export async function listAgents(services: ToolServices): Promise<AgentsToolResponse> {
   const profiles = await services.getProfiles();
@@ -195,28 +228,28 @@ export async function startJobs(
     }
   }
 
-  const jobs = services.manager.enqueue(requests, profiles, services.defaults(ctx));
+  const jobs = await services.manager.enqueue(requests, profiles, services.defaults(ctx));
   return response(`Started ${jobs.length} job${jobs.length === 1 ? "" : "s"}: ${summary(jobs)}.`, jobs, [], "start");
 }
 
 export async function statusJobs(input: StatusInput, services: ToolServices): Promise<ToolResponse & { details: ToolDetails }> {
-  const now = services.manager.currentTime();
+  const now = Date.now();
   if (input.id) {
-    const job = services.manager.get(input.id);
-    if (!job) return response(`Unknown job: ${input.id}`, [], [`Unknown job: ${input.id}`], "status");
-    const status = projectJobStatus(job, now);
+    const session = services.manager.get(input.id);
+    if (!session) return response(`Unknown job: ${input.id}`, [], [`Unknown job: ${input.id}`], "status");
+    const status = projectJobStatus(session, now);
     return {
       content: [{ type: "text", text: formatSingleJobStatus(status, now) }],
-      details: { jobs: [toPublicJobDetail(job)], statuses: [status], diagnostics: [], operation: "status" },
+      details: { jobs: [toPublicJobDetail(session, status.task)], statuses: [status], diagnostics: [], operation: "status" },
     };
   }
 
-  const jobs = services.manager.list();
-  const selected = selectStatusList(jobs, now);
+  const sessions = services.manager.list();
+  const selected = selectStatusList(sessions, now);
   return {
     content: [{ type: "text", text: formatJobStatusList(selected, now) }],
     details: {
-      jobs: detailJobsForStatuses(jobs, selected.statuses),
+      jobs: detailJobsForStatuses(sessions, selected.statuses),
       statuses: selected.statuses,
       omittedStatuses: selected.omitted,
       diagnostics: [],
@@ -225,20 +258,27 @@ export async function statusJobs(input: StatusInput, services: ToolServices): Pr
   };
 }
 
-const detailJobsForStatuses = (jobs: readonly Job[], statuses: readonly JobStatus[]): PublicJobDetail[] => {
-  const jobsById = new Map(jobs.map((job) => [job.id, job]));
+const detailJobsForStatuses = (
+  sessions: readonly SubagentSessionSnapshot[],
+  statuses: readonly JobStatus[],
+): PublicJobDetail[] => {
+  const sessionsById = new Map(sessions.map((session) => [session.id, session]));
   return statuses.flatMap((status) => {
-    const job = jobsById.get(status.id);
-    return job ? [toPublicJobDetail(job)] : [];
+    const session = sessionsById.get(status.id);
+    return session ? [toPublicJobDetail(session, status.task)] : [];
   });
 };
 
-const waitSummary = (jobs: readonly WaitJobStatus[]): string =>
+const waitSummary = (jobs: readonly WaitWorkStatus[]): string =>
   jobs.map((job) => `${job.id} (${job.state})`).join(", ");
 
 const expectedWaitDiagnostic = (error: unknown): string | undefined => {
   if (!(error instanceof Error)) return undefined;
-  return /^(Unknown job|Duplicate job ID): /.test(error.message) ? error.message : undefined;
+  const duplicate = /^Duplicate session ID: (.+)$/u.exec(error.message);
+  if (duplicate) return `Duplicate job ID: ${duplicate[1]}`;
+  const unknown = /^Unknown subagent session: (.+)$/u.exec(error.message);
+  if (unknown) return `Unknown job: ${unknown[1]}`;
+  return undefined;
 };
 
 export async function waitJobs(
@@ -266,36 +306,50 @@ export async function waitJobs(
   return { content: [{ type: "text", text: content }], details: result };
 }
 
+const expectedControlDiagnostic = (action: ControlInput["action"], id: string, error: unknown): string | undefined => {
+  if (!(error instanceof Error)) return undefined;
+  if (action === "cancel" && /^Session .+ (?:has no cancellable work|has no cancellable running child)$/u.test(error.message)) {
+    return `Cannot cancel job: ${boundedPreview(id)} has no cancellable work.`;
+  }
+  if ((action === "collect" || action === "discard") && /^Session .+ generation \d+ has no ready result to (?:collect|discard)$/u.test(error.message)) {
+    return `Cannot ${action} job: ${boundedPreview(id)} has no ready result.`;
+  }
+  return undefined;
+};
+
 export async function controlJobs(input: ControlInput, services: ToolServices): Promise<ToolResponse & { details: ToolDetails }> {
-  const jobs: Job[] = [];
+  const sessions: PublicSession[] = [];
   const diagnostics: string[] = [];
-  const collected: Job[] = [];
+  const collectedResults: string[] = [];
 
   for (const id of input.ids) {
-    const job = services.manager.get(id);
-    if (!job) {
+    if (!services.manager.get(id)) {
       diagnostics.push(`Unknown job: ${id}`);
       continue;
     }
-    const decision = decideJobControl(job.state, input.action);
-    if (decision.kind === "invalid") {
-      diagnostics.push(decision.message);
-      continue;
-    }
 
-    if (input.action === "cancel") jobs.push(await services.manager.cancel(id));
-    else if (input.action === "discard") jobs.push(services.manager.discard(id));
-    else collected.push(job);
+    try {
+      if (input.action === "cancel") sessions.push(await services.manager.cancel(id));
+      else if (input.action === "discard") sessions.push(services.manager.discard(id));
+      else {
+        const collected = services.manager.collect(id);
+        collectedResults.push(formatCollectedResult(collected));
+        sessions.push(collected);
+      }
+    } catch (error) {
+      const diagnostic = expectedControlDiagnostic(input.action, id, error);
+      if (!diagnostic) throw error;
+      diagnostics.push(diagnostic);
+    }
   }
 
-  if (input.action === "collect" && collected.length > 0) {
-    const content = capCollectedPayload(collected.map(formatCollectedResult).join("\n\n---\n\n"));
-    jobs.push(...collected.map((job) => services.manager.collect(job.id)));
-    return response(content, jobs, diagnostics, "collect");
+  if (input.action === "collect" && collectedResults.length > 0) {
+    const content = capCollectedPayload(collectedResults.join("\n\n---\n\n"));
+    return response(content, sessions, diagnostics, "collect");
   }
   const action = input.action === "discard" ? "Discarded" : "Cancelled";
-  const compact = jobs.length > 0 ? `${action}: ${summary(jobs)}.` : "No jobs changed.";
-  return response(diagnostics.length > 0 ? `${compact} ${diagnostics.join(" ")}` : compact, jobs, diagnostics, input.action);
+  const compact = sessions.length > 0 ? `${action}: ${summary(sessions)}.` : "No jobs changed.";
+  return response(diagnostics.length > 0 ? `${compact} ${diagnostics.join(" ")}` : compact, sessions, diagnostics, input.action);
 }
 
 const description = [
@@ -307,7 +361,7 @@ const description = [
   "Concurrent writable jobs should receive non-overlapping work.",
 ].join(" ");
 
-const iconForState = (state: JobState): string => {
+const iconForState = (state: JobState | WorkState): string => {
   if (state === "completed") return "✓";
   if (state === "failed" || state === "cancelled") return "✗";
   if (state === "collected") return "↳";
@@ -363,8 +417,8 @@ const launchThinking = (job: Pick<PublicJobDetail, "launchThinkingLevel" | "laun
   return job.launchThinkingLevel ? `${job.launchThinkingLevel} (${source})` : source;
 };
 
-const launchDetail = (job: PublicJobDetail | Readonly<Job>): string => [
-  `  ${"task" in job ? job.task : boundedPreview(job.request.task)}`,
+const launchDetail = (job: PublicJobDetail): string => [
+  `  ${boundedPreview(job.task)}`,
   `  Launch model: ${job.launchModel ?? "Pi default"}`,
   `  Launch thinking: ${launchThinking(job)}`,
 ].join("\n");

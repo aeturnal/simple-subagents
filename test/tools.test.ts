@@ -23,10 +23,11 @@ import {
   createSimpleSubagentsExtension,
   type ExtensionDependencies,
 } from "../src/index.js";
-import { JobManager } from "../src/job-manager.js";
-import type { ProcessResult, ProcessRunOptions, ProcessRunner, RunningProcess } from "../src/process-runner.js";
+import { SubagentManager, type SubagentSessionSnapshot } from "../src/subagent-manager.js";
+import { PiRpcSessionRunner, type SessionResult } from "../src/session-runner.js";
+import { ControlledSessionRunner } from "./helpers/controlled-session.ts";
 import { COLLECTED_OUTPUT_MAX_BYTES } from "../src/output.ts";
-import type { AgentProfile, Job, UsageStats } from "../src/types.js";
+import type { AgentProfile, SubagentSession, UsageStats } from "../src/types.js";
 
 const usage = (): UsageStats => ({ input: 1, output: 2, cacheRead: 3, cacheWrite: 4, cost: 0.5, turns: 1 });
 const profile: AgentProfile = {
@@ -36,8 +37,7 @@ const profile: AgentProfile = {
   source: "user",
 };
 
-const completed = (output = "finished output", overrides: Partial<ProcessResult> = {}): ProcessResult => ({
-  exitCode: 0,
+const completed = (output = "finished output", overrides: Partial<SessionResult> = {}): SessionResult => ({
   output,
   stderr: "",
   usage: usage(),
@@ -46,30 +46,24 @@ const completed = (output = "finished output", overrides: Partial<ProcessResult>
   ...overrides,
 });
 
-class ControlledRunner implements ProcessRunner {
-  readonly started: Array<{ options: ProcessRunOptions; resolve: (result: ProcessResult) => void; cancelled: number }> = [];
+const settle = (runner: ControlledSessionRunner, index: number, result = completed()): void => {
+  runner.sessions[index]?.emit({ type: "settled", result });
+};
 
-  run(options: ProcessRunOptions): RunningProcess {
-    let resolve!: (result: ProcessResult) => void;
-    const result = new Promise<ProcessResult>((nextResolve) => {
-      resolve = nextResolve;
-    });
-    const started = { options, resolve, cancelled: 0 };
-    this.started.push(started);
-    return { result, cancel: async () => { started.cancelled += 1; } };
-  }
-
-  async flush(): Promise<void> {
-    await new Promise<void>((resolve) => setImmediate(resolve));
-    await new Promise<void>((resolve) => setImmediate(resolve));
-  }
-}
+const flush = async (): Promise<void> => {
+  await new Promise<void>((resolve) => setImmediate(resolve));
+  await new Promise<void>((resolve) => setImmediate(resolve));
+};
 
 const text = (result: { content: Array<{ type: string; text?: string }> }): string => result.content[0]?.text ?? "";
 
 const PUBLIC_JOB_DETAIL_KEYS = new Set<keyof PublicJobDetail>([
   "id",
   "state",
+  "sessionState",
+  "generationNumber",
+  "workState",
+  "resultState",
   "task",
   "launchModel",
   "launchThinkingLevel",
@@ -86,8 +80,8 @@ const assertPublicJobDetails = (details: ToolDetails): void => {
   );
 };
 
-const createServices = (runner = new ControlledRunner(), overrides: Partial<ToolServices> = {}): { services: ToolServices; runner: ControlledRunner } => {
-  const manager = new JobManager({ runner });
+const createServices = (runner = new ControlledSessionRunner(), overrides: Partial<ToolServices> = {}): { services: ToolServices; runner: ControlledSessionRunner } => {
+  const manager = new SubagentManager({ runner });
   const services: ToolServices = {
     manager,
     getProfiles: async () => new Map([["generic", { ...profile, name: "generic", source: "builtin" as const }], [profile.name, profile]]),
@@ -97,6 +91,36 @@ const createServices = (runner = new ControlledRunner(), overrides: Partial<Tool
   };
   return { services, runner };
 };
+
+test("startJobs returns a persistent session snapshot after opening generation one", async () => {
+  const runner = new ControlledSessionRunner();
+  const manager = new SubagentManager({ runner, now: () => 100 });
+  const services = {
+    manager,
+    getProfiles: async () => new Map([["generic", { ...profile, name: "generic", source: "builtin" as const }]]),
+    confirmWritable: async () => "approved" as const,
+    defaults: () => ({ cwd: "/workspace", parentModel: "parent/model", thinkingLevel: "high" }),
+  } as unknown as ToolServices;
+
+  const result = await startJobs({ tasks: [{ task: "inspect this" }] }, services, {} as never);
+
+  assert.deepEqual(runner.sessions[0]?.prompts, ["inspect this"]);
+  assert.equal(manager.get("job-1")?.state, "open");
+  assert.equal(manager.get("job-1")?.generation.number, 1);
+  assert.equal(manager.get("job-1")?.generation.state, "running");
+  assert.deepEqual(result.details.jobs, [{
+    id: "job-1",
+    state: "running",
+    sessionState: "open",
+    generationNumber: 1,
+    workState: "running",
+    resultState: "none",
+    task: "inspect this",
+    launchModel: "parent/model",
+    launchThinkingLevel: "high",
+    launchThinkingSource: "parent",
+  }]);
+});
 
 test("listAgents returns bounded public profiles without private discovery data", async () => {
   const secretProfile: AgentProfile = {
@@ -135,10 +159,11 @@ test("startJobs applies generic read-only defaults and reports every created ID"
   assert.match(text(result), /Started 2 jobs/);
   assert.deepEqual(result.details.jobs.map((job) => job.id), ["job-1", "job-2"]);
   assertPublicJobDetails(result.details);
-  assert.deepEqual(runner.started.map((entry) => entry.options.request), [
+  assert.deepEqual(services.manager.list().map((session) => session.request), [
     { task: "inspect this", agent: "generic", writeAccess: false, cwd: undefined, model: undefined },
     { task: "review this", agent: "reviewer", writeAccess: false, cwd: "/other", model: undefined },
   ]);
+  assert.deepEqual(runner.openCalls.map((call) => call.cwd), ["/workspace", "/other"]);
 });
 
 test("start schema hides thinking overrides unless explicitly enabled", () => {
@@ -186,7 +211,7 @@ test("startJobs forwards per-job overrides and renders launch selections immedia
     tasks: [{ task: "review", agent: "reviewer", model: "ollama/llama3.1:8b", thinkingLevel: "low" }],
   }, services, {} as never, true);
 
-  assert.deepEqual(runner.started[0]?.options.request, {
+  assert.deepEqual(services.manager.get("job-1")?.request, {
     task: "review",
     agent: "reviewer",
     writeAccess: false,
@@ -223,7 +248,7 @@ test("startJobs strips disabled overrides and preserves enabled overrides", asyn
     disabled.services,
     {} as never,
   );
-  assert.deepEqual(disabled.runner.started[0]?.options.request, {
+  assert.deepEqual(disabled.services.manager.get("job-1")?.request, {
     task: "review disabled",
     agent: "reviewer",
     writeAccess: false,
@@ -240,7 +265,7 @@ test("startJobs strips disabled overrides and preserves enabled overrides", asyn
     {} as never,
     true,
   );
-  assert.equal(enabled.runner.started[0]?.options.request.thinkingLevel, "low");
+  assert.equal(enabled.services.manager.get("job-1")?.request.thinkingLevel, "low");
   assert.equal(enabledResult.details.jobs[0]?.launchThinkingSource, "job");
   assert.equal(enabledResult.details.jobs[0]?.launchThinkingLevel, "low");
 });
@@ -275,7 +300,7 @@ test("startJobs validates an over-eight batch without starting any jobs", async 
 
   assert.match(text(result), /at most 8/i);
   assert.deepEqual(result.details.jobs, []);
-  assert.equal(runner.started.length, 0);
+  assert.equal(runner.openCalls.length, 0);
 });
 
 test("startJobs asks once only for an approved writable batch", async () => {
@@ -294,7 +319,7 @@ test("startJobs asks once only for an approved writable batch", async () => {
   assert.match(text(readOnly), /Started 1 job/);
   assert.match(text(approved), /Started 2 jobs/);
   assert.equal(confirmations, 1);
-  assert.equal(runner.started.length, 3);
+  assert.equal(runner.openCalls.length, 3);
 });
 
 test("startJobs reports writable jobs declined without enqueueing", async () => {
@@ -307,7 +332,7 @@ test("startJobs reports writable jobs declined without enqueueing", async () => 
   assert.equal(declined.content[0]?.text, "Writable jobs were declined.");
   assert.deepEqual(declined.details.diagnostics, ["Writable jobs were declined."]);
   assert.deepEqual(services.manager.list(), []);
-  assert.equal(runner.started.length, 0);
+  assert.equal(runner.openCalls.length, 0);
 });
 
 test("startJobs reports writable confirmation requiring interactive UI without enqueueing", async () => {
@@ -320,7 +345,7 @@ test("startJobs reports writable confirmation requiring interactive UI without e
   assert.equal(unavailable.content[0]?.text, "Writable confirmation requires interactive UI.");
   assert.deepEqual(unavailable.details.diagnostics, ["Writable confirmation requires interactive UI."]);
   assert.deepEqual(services.manager.list(), []);
-  assert.equal(runner.started.length, 0);
+  assert.equal(runner.openCalls.length, 0);
 });
 
 test("startJobs fails closed for an invalid writable confirmation outcome", async () => {
@@ -333,7 +358,7 @@ test("startJobs fails closed for an invalid writable confirmation outcome", asyn
   assert.equal(invalid.content[0]?.text, "Writable confirmation requires interactive UI.");
   assert.deepEqual(invalid.details.diagnostics, ["Writable confirmation requires interactive UI."]);
   assert.deepEqual(services.manager.list(), []);
-  assert.equal(runner.started.length, 0);
+  assert.equal(runner.openCalls.length, 0);
 });
 
 test("startJobs lists available profiles for an unknown profile without enqueueing", async () => {
@@ -345,7 +370,7 @@ test("startJobs lists available profiles for an unknown profile without enqueuei
   assert.equal(text(result), expected);
   assert.deepEqual(result.details.diagnostics, [expected]);
   assert.deepEqual(result.details.jobs, []);
-  assert.equal(runner.started.length, 0);
+  assert.equal(runner.openCalls.length, 0);
 });
 
 test("startJobs sanitizes line breaks in unknown profile diagnostics", async () => {
@@ -355,29 +380,29 @@ test("startJobs sanitizes line breaks in unknown profile diagnostics", async () 
 
   assert.doesNotMatch(text(result), /\n/);
   assert.doesNotMatch(result.details.diagnostics[0] ?? "", /\n/);
-  assert.equal(runner.started.length, 0);
+  assert.equal(runner.openCalls.length, 0);
 });
 
 test("statusJobs returns rich bounded status for one job", async () => {
   const { services, runner } = createServices();
   await startJobs({ tasks: [{ task: "one" }] }, services, {} as never);
-  runner.started[0]?.resolve(completed("PRIVATE_OUTPUT", {
+  settle(runner, 0, completed("PRIVATE_OUTPUT", {
     stderr: "PRIVATE_STDERR",
     errorMessage: "PRIVATE_ERROR",
   }));
-  await runner.flush();
+  await flush();
 
   const result = await statusJobs({ id: "job-1" }, services);
   const content = text(result);
 
   assert.match(content, /job-1.*completed/);
-  assert.match(content, /Task: one/);
+  assert.match(content, /Task: Task details withheld\./);
   assert.match(content, /Agent: generic.*Access: read-only/);
   assert.match(content, /Launch model: parent\/model/);
   assert.match(content, /Launch thinking: high \(parent session\)/);
   assert.match(content, /Usage: input 1, output 2, cache read 3, cache write 4, cost 0.5, turns 1/);
   assert.match(content, /Result ready.*collect job-1/);
-  assert.doesNotMatch(content, /secret final answer|systemPrompt|stderr|malformed/);
+  assert.doesNotMatch(content, /one|PRIVATE_OUTPUT|PRIVATE_STDERR|PRIVATE_ERROR|systemPrompt|stderr|malformed/);
   const details = result.details as ToolDetails & { statuses?: { length: number } };
   assert.equal(details.statuses?.length, 1);
   assert.equal(details.jobs.length, 1);
@@ -385,38 +410,40 @@ test("statusJobs returns rich bounded status for one job", async () => {
   assert.ok(Buffer.byteLength(content, "utf8") < 50 * 1024);
 });
 
-test("statusJobs groups a bounded list without captured output", async () => {
-  const jobs: Job[] = Array.from({ length: 25 }, (_, index) => ({
+test("statusJobs groups a bounded list of safe session projections", async () => {
+  const sessions: SubagentSessionSnapshot[] = Array.from({ length: 25 }, (_, index) => ({
     id: `job-${index + 1}`,
-    request: { task: `task ${index + 1}`, agent: "generic", writeAccess: false },
+    request: { task: `PRIVATE_PROMPT_${index + 1}`, agent: "generic", writeAccess: false },
     profile: { name: "generic", description: "Reviews code", systemPrompt: "PRIVATE_PROFILE_PROMPT", source: "builtin" },
-    state: index % 3 === 0 ? "running" : index % 3 === 1 ? "completed" : "collected",
+    state: "open",
     createdAt: 1_000,
-    startedAt: 2_000,
-    finishedAt: index % 3 === 0 ? undefined : 3_000,
-    progress: [{ type: "diagnostic", text: "PRIVATE_PROGRESS", timestamp: 3_000 }],
-    output: "PRIVATE_OUTPUT",
-    stderr: "PRIVATE_STDERR",
-    errorMessage: "PRIVATE_ERROR",
-    usage: usage(),
-    malformedEventCount: 1,
+    openedAt: 1_500,
+    reports: [{ sessionId: `job-${index + 1}`, generation: 1, reportId: `report-${index + 1}`, kind: "progress", message: "PRIVATE_PROGRESS", timestamp: 3_000 }],
+    reportBytes: 16,
+    omittedReports: 0,
+    generation: {
+      number: 1,
+      state: index % 3 === 0 ? "running" : "completed",
+      resultState: index % 3 === 1 ? "ready" : index % 3 === 2 ? "collected" : "none",
+      usage: usage(),
+      createdAt: 1_000,
+      startedAt: 2_000,
+      finishedAt: index % 3 === 0 ? undefined : 3_000,
+    },
     launchThinkingSource: "parent",
+    queuedFollowUp: false,
+    blockedByResult: false,
   }));
-  let clockReads = 0;
-  const manager = {
-    currentTime: () => { clockReads += 1; return 4_000; },
-    list: () => jobs,
-  } as unknown as JobManager;
+  const manager = { list: () => sessions } as unknown as SubagentManager;
 
   const result = await statusJobs({}, { manager } as ToolServices);
 
-  assert.equal(clockReads, 1);
   const details = result.details as ToolDetails & { statuses?: { length: number }; omittedStatuses?: number };
   assert.equal(details.statuses?.length, 20);
   assert.equal(details.omittedStatuses, 5);
   assert.equal(details.jobs.length, 20);
   assert.match(text(result), /5 additional jobs omitted/);
-  assert.doesNotMatch(text(result), /PRIVATE_OUTPUT/);
+  assert.doesNotMatch(JSON.stringify(result), /PRIVATE_PROMPT|PRIVATE_PROFILE_PROMPT|PRIVATE_PROGRESS/);
   assertPublicJobDetails(details);
 });
 
@@ -456,9 +483,10 @@ test("wait schema bounds IDs, condition, and timeout", () => {
 test("waitJobs applies defaults and returns only state snapshots", async () => {
   const { services, runner } = createServices();
   await startJobs({ tasks: [{ task: "secret task" }] }, services, {} as never);
-  runner.started[0]?.resolve(completed("secret output"));
-  await runner.flush();
+  settle(runner, 0, completed("secret output"));
+  await flush();
 
+  assert.equal(services.manager.get("job-1")?.generation.resultState, "ready");
   const result = await waitJobs({ ids: ["job-1"] }, services);
 
   assert.equal(text(result), "Wait completed: job-1 (completed).");
@@ -473,6 +501,9 @@ test("waitJobs applies defaults and returns only state snapshots", async () => {
   });
   const serialized = JSON.stringify(result);
   assert.doesNotMatch(serialized, /secret task|secret output|progress|stderr|profile|usage/);
+  assert.equal(services.manager.get("job-1")?.generation.resultState, "ready");
+  assert.equal(services.manager.get("job-1")?.state, "open");
+  assert.equal(runner.sessions[0]?.closeCalls, 0);
 });
 
 test("waitJobs returns atomic diagnostics for duplicate and unknown IDs", async () => {
@@ -506,7 +537,7 @@ test("waitJobs formats timeout guidance and compact abort text", async () => {
       elapsedMs: 100,
       jobs: [{ id: "job-1", state: "running" as const }],
     }),
-  } as unknown as JobManager;
+  } as unknown as SubagentManager;
   const timedOut = await waitJobs(
     { ids: ["job-1"], until: "any", timeoutMs: 100 },
     { manager: timedOutManager } as ToolServices,
@@ -525,7 +556,7 @@ test("waitJobs formats timeout guidance and compact abort text", async () => {
       elapsedMs: 5,
       jobs: [{ id: "job-1", state: "running" as const }],
     }),
-  } as unknown as JobManager;
+  } as unknown as SubagentManager;
   const aborted = await waitJobs(
     { ids: ["job-1"], timeoutMs: 30_000 },
     { manager: abortedManager } as ToolServices,
@@ -539,59 +570,71 @@ test("controlJobs handles multi-ID cancellation and leaves unknown IDs as diagno
 
   const result = await controlJobs({ action: "cancel", ids: ["job-1", "missing", "job-2"] }, services);
 
-  assert.deepEqual(result.details.jobs.map((job) => [job.id, job.state]), [["job-1", "cancelled"], ["job-2", "cancelled"]]);
+  assert.deepEqual(result.details.jobs.map((job) => [job.id, job.sessionState, job.workState]), [
+    ["job-1", "open", "cancelling"],
+    ["job-2", "open", "cancelling"],
+  ]);
   assertPublicJobDetails(result.details);
   assert.deepEqual(result.details.diagnostics, ["Unknown job: missing"]);
-  assert.equal(runner.started[0]?.cancelled, 1);
-  assert.equal(runner.started[1]?.cancelled, 1);
+  assert.equal(runner.sessions[0]?.abortCalls, 1);
+  assert.equal(runner.sessions[1]?.abortCalls, 1);
+  assert.equal(runner.sessions[0]?.closeCalls, 0);
+  assert.equal(runner.sessions[1]?.closeCalls, 0);
 });
 
 test("controlJobs prevalidates terminal cancellation while preserving cancelled idempotence", async () => {
   const { services, runner } = createServices();
   await startJobs({ tasks: [{ task: "settled" }, { task: "still running" }] }, services, {} as never);
-  runner.started[0]?.resolve(completed());
-  await runner.flush();
+  settle(runner, 0);
+  await flush();
 
   const mixed = await controlJobs({ action: "cancel", ids: ["job-1", "job-2"] }, services);
 
-  assert.deepEqual(mixed.details.jobs.map((job) => [job.id, job.state]), [["job-2", "cancelled"]]);
-  assert.deepEqual(mixed.details.diagnostics, ["Cannot cancel job in completed state"]);
-  assert.equal(runner.started[0]?.cancelled, 0);
-  assert.equal(runner.started[1]?.cancelled, 1);
+  assert.deepEqual(mixed.details.jobs.map((job) => [job.id, job.sessionState, job.workState]), [["job-2", "open", "cancelling"]]);
+  assert.deepEqual(mixed.details.diagnostics, ["Cannot cancel job: job-1 has no cancellable work."]);
+  assert.equal(runner.sessions[0]?.abortCalls, 0);
+  assert.equal(runner.sessions[1]?.abortCalls, 1);
+  assert.equal(runner.sessions[1]?.closeCalls, 0);
 
   const repeated = await controlJobs({ action: "cancel", ids: ["job-2"] }, services);
 
-  assert.deepEqual(repeated.details.jobs.map((job) => [job.id, job.state]), [["job-2", "cancelled"]]);
+  assert.deepEqual(repeated.details.jobs.map((job) => [job.id, job.sessionState, job.workState]), [["job-2", "open", "cancelling"]]);
   assert.deepEqual(repeated.details.diagnostics, []);
 });
 
-test("controlJobs formats the terminal snapshot before collecting it", async () => {
+test("controlJobs formats one generation and collects it without closing the session", async () => {
   const { services, runner } = createServices();
   await startJobs({ tasks: [{ task: "find the answer" }] }, services, {} as never);
-  runner.started[0]?.resolve(completed("PRIVATE_OUTPUT"));
-  await runner.flush();
+  settle(runner, 0, completed("PRIVATE_OUTPUT"));
+  await flush();
 
   const result = await controlJobs({ action: "collect", ids: ["job-1"] }, services);
 
-  assert.match(text(result), /# Subagent result: job-1/);
-  assert.match(text(result), /Status: completed/);
+  assert.match(text(result), /# Subagent result: job-1 · Generation: 1/);
+  assert.match(text(result), /Session: open/);
+  assert.match(text(result), /Work: completed/);
+  assert.match(text(result), /Result: collected/);
   assert.match(text(result), /PRIVATE_OUTPUT/);
   assert.doesNotMatch(JSON.stringify(result.details.jobs), /PRIVATE_OUTPUT/u);
   assert.match(text(result), /Reported model: test-model/);
   assert.match(text(result), /Usage: input 1, output 2, cache read 3, cache write 4, cost 0.5, turns 1/);
-  assert.equal(result.details.jobs[0]?.state, "collected");
+  assert.deepEqual(result.details.jobs.map((job) => [job.state, job.sessionState, job.generationNumber, job.workState, job.resultState]), [
+    ["collected", "open", 1, "completed", "collected"],
+  ]);
   assertPublicJobDetails(result.details);
-  assert.equal(services.manager.get("job-1")?.state, "collected");
+  assert.equal(services.manager.get("job-1")?.state, "open");
+  assert.equal(services.manager.get("job-1")?.generation.resultState, "collected");
+  assert.equal(runner.sessions[0]?.closeCalls, 0);
 });
 
 test("control collection preserves durable capture notices", async () => {
   const { services, runner } = createServices();
   await startJobs({ tasks: [{ task: "collect capture diagnostics" }] }, services, {} as never);
-  runner.started[0]?.resolve({
+  settle(runner, 0, {
     ...completed("😀".repeat(12_800)),
     outputTruncation: { originalBytes: 70_000, keptBytes: 50 * 1024 },
   });
-  await runner.flush();
+  await flush();
 
   const result = await controlJobs({ action: "collect", ids: ["job-1"] }, services);
   const collected = text(result);
@@ -606,10 +649,10 @@ test("control collection caps eight maximum-size results before collecting all s
     services,
     {} as never,
   );
-  for (const started of runner.started.slice(0, 4)) started.resolve(completed("😀".repeat(12_800)));
-  await runner.flush();
-  for (const started of runner.started.slice(4)) started.resolve(completed("😀".repeat(12_800)));
-  await runner.flush();
+  for (let index = 0; index < 4; index += 1) settle(runner, index, completed("😀".repeat(12_800)));
+  await flush();
+  for (let index = 4; index < 8; index += 1) settle(runner, index, completed("😀".repeat(12_800)));
+  await flush();
 
   const result = await controlJobs({ action: "collect", ids: Array.from({ length: 8 }, (_, index) => `job-${index + 1}`) }, services);
   const collected = text(result);
@@ -620,14 +663,14 @@ test("control collection caps eight maximum-size results before collecting all s
   assert.doesNotMatch(collected, /\uFFFD/);
   assert.match(collected, /\n\nOutput truncated: retained \d+ of \d+ bytes\.$/);
   assert.deepEqual(result.details.jobs.map((job) => [job.id, job.state]), Array.from({ length: 8 }, (_, index) => [`job-${index + 1}`, "collected"]));
-  assert.deepEqual(services.manager.list().map((job) => [job.id, job.state]), Array.from({ length: 8 }, (_, index) => [`job-${index + 1}`, "collected"]));
+  assert.deepEqual(services.manager.list().map((session) => [session.id, session.state, session.generation.resultState]), Array.from({ length: 8 }, (_, index) => [`job-${index + 1}`, "open", "collected"]));
 });
 
 test("controlJobs reports invalid transitions while continuing other IDs", async () => {
   const { services, runner } = createServices();
   await startJobs({ tasks: [{ task: "running" }, { task: "settled" }] }, services, {} as never);
-  runner.started[1]?.resolve(completed());
-  await runner.flush();
+  settle(runner, 1);
+  await flush();
 
   const result = await controlJobs({ action: "collect", ids: ["job-1", "job-2", "missing"] }, services);
 
@@ -641,9 +684,9 @@ test("controlJobs reports invalid transitions while continuing other IDs", async
 test("controlJobs discards multiple completed jobs without placing output into model content", async () => {
   const { services, runner } = createServices();
   await startJobs({ tasks: [{ task: "discard one" }, { task: "discard two" }] }, services, {} as never);
-  runner.started[0]?.resolve(completed("do not surface one"));
-  runner.started[1]?.resolve(completed("do not surface two"));
-  await runner.flush();
+  settle(runner, 0, completed("do not surface one"));
+  settle(runner, 1, completed("do not surface two"));
+  await flush();
 
   const result = await controlJobs({ action: "discard", ids: ["job-1", "job-2"] }, services);
 
@@ -657,14 +700,14 @@ test("start renderer reads bounded task detail from a legacy persisted job", asy
   const { services } = createServices();
   registerSubagentTools(pi as never, services);
   const started = await startJobs({ tasks: [{ task: "current task" }] }, services, {} as never);
-  const legacyJob = services.manager.get("job-1");
-  assert.ok(legacyJob);
+  const publicJob = started.details.jobs[0];
+  assert.ok(publicJob);
   const legacyTask = `legacy persisted task\u001b[2J ${"x".repeat(2_000)}`;
   const legacyResult = {
     content: started.content,
     details: {
       ...started.details,
-      jobs: [{ ...legacyJob, request: { ...legacyJob.request, task: legacyTask } }],
+      jobs: [{ ...publicJob, task: legacyTask }],
     },
   };
 
@@ -696,19 +739,20 @@ test("tool renderers preserve task detail when expanded and keep compact control
   assert.match(expandedStart, / {2}one/);
   assert.match(expandedStart, / {2}two/);
 
-  runner.started[0]?.options.onProgress({ type: "model", text: "Model reasoning", timestamp: 1_500 });
+  runner.sessions[0]?.emit({ type: "report", reportId: "progress-1", kind: "progress", message: "PRIVATE_PROGRESS", timestamp: 1_500 });
   const runningStatus = await statusJobs({ id: "job-1" }, services);
-  assert.match(render("subagent_status", runningStatus, true), /Model reasoning/u);
+  assert.match(render("subagent_status", runningStatus, true), /Progress reported/u);
+  assert.doesNotMatch(JSON.stringify(runningStatus), /PRIVATE_PROGRESS/u);
 
-  runner.started[0]?.resolve(completed("collected secret"));
-  await runner.flush();
+  settle(runner, 0, completed("collected secret"));
+  await flush();
   const successfulStatus = await statusJobs({ id: "job-1" }, services);
   const compactStatus = render("subagent_status", successfulStatus, false);
   assert.match(compactStatus, /Jobs: 1/);
   assert.match(compactStatus, /✓ job-1 completed/);
   assert.doesNotMatch(compactStatus, /Task: one|collected secret/);
   const expandedStatus = render("subagent_status", successfulStatus, true);
-  assert.match(expandedStatus, /Task: one/);
+  assert.match(expandedStatus, /Task: Task details withheld\./);
   assert.match(expandedStatus, /Recent activity:/);
   assert.match(expandedStatus, /Result ready/);
   assert.doesNotMatch(expandedStatus, /collected secret/);
@@ -770,6 +814,8 @@ test("tool renderers preserve task detail when expanded and keep compact control
   assert.match(expandedAgents, /Supports write-capable tools: no/);
 
   await controlJobs({ action: "cancel", ids: ["job-2"] }, services);
+  settle(runner, 1, completed("cancelled partial"));
+  await flush();
   const discarded = await controlJobs({ action: "discard", ids: ["job-2"] }, services);
   const compactDiscard = render("subagent_control", discarded, false);
   assert.match(compactDiscard, /Discarded 1 job/);
@@ -812,8 +858,8 @@ test("expanded discard rendering includes profile-selected launch thinking only 
     pi.tools.get("subagent_control")?.renderResult(result, { expanded }, theme).render(160).join("\n") ?? "";
 
   await startJobs({ tasks: [{ task: "discard profile thinking", agent: "reviewer" }] }, services, {} as never);
-  runner.started[0]?.resolve(completed());
-  await runner.flush();
+  settle(runner, 0);
+  await flush();
   const discarded = await controlJobs({ action: "discard", ids: ["job-1"] }, services);
 
   assert.deepEqual(discarded.details.diagnostics, []);
@@ -842,8 +888,10 @@ test("registered subagent_wait forwards the parent tool signal without cancellin
   const result = await executing;
 
   assert.equal(result.details.outcome, "aborted");
-  assert.equal(services.manager.get("job-1")?.state, "running");
-  assert.equal(runner.started[0]?.cancelled, 0);
+  assert.equal(services.manager.get("job-1")?.state, "open");
+  assert.equal(services.manager.get("job-1")?.generation.state, "running");
+  assert.equal(runner.sessions[0]?.abortCalls, 0);
+  assert.equal(runner.sessions[0]?.closeCalls, 0);
 });
 
 test("subagent_wait description limits use to one short near-completion wait", () => {
@@ -902,18 +950,30 @@ test("startJobs propagates profile and default resolution failures", async () =>
 
 test("startJobs propagates unexpected manager failures", async () => {
   const { services } = createServices();
-  await services.manager.shutdown();
+  const manager = {
+    enqueue: async () => { throw new Error("manager unavailable"); },
+  } as unknown as SubagentManager;
 
-  await assert.rejects(startJobs({ tasks: [{ task: "inspect" }] }, services, {} as never), /shut down/i);
+  await assert.rejects(startJobs(
+    { tasks: [{ task: "inspect" }] },
+    { ...services, manager },
+    {} as never,
+  ), /manager unavailable/i);
 });
 
 test("controlJobs propagates formatter failures", async () => {
-  const job = { id: "job-1", state: "completed" } as Job;
-  Object.defineProperty(job, "request", { get: () => { throw new Error("formatting unavailable"); } });
+  const snapshot = { id: "job-1" } as SubagentSessionSnapshot;
+  const collected = {
+    id: "job-1",
+    state: "open",
+    profile,
+    generation: { number: 1, state: "completed", resultState: "collected", result: completed(), usage: usage() },
+  } as SubagentSession;
+  Object.defineProperty(collected, "request", { get: () => { throw new Error("formatting unavailable"); } });
   const manager = {
-    get: () => job,
-    collect: () => job,
-  } as unknown as JobManager;
+    get: () => snapshot,
+    collect: () => collected,
+  } as unknown as SubagentManager;
 
   await assert.rejects(controlJobs({ action: "collect", ids: ["job-1"] }, { manager } as ToolServices), /formatting unavailable/);
 });
@@ -922,6 +982,14 @@ test("registered tools expose strict schema boundaries and required guidance", (
   const pi = new FakePi();
   const { services } = createServices();
   registerSubagentTools(pi as never, services, false);
+
+  assert.deepEqual([...pi.tools.keys()], [
+    "subagent_agents",
+    "subagent_start",
+    "subagent_status",
+    "subagent_wait",
+    "subagent_control",
+  ]);
 
   const startSchema = StartParams as unknown as { properties: { tasks: { minItems: number; maxItems: number; items: { properties: { task: { minLength: number }; agent: { default: string }; writeAccess: { default: boolean }; model: { minLength: number; pattern: string } } } } } };
   const statusSchema = StatusParams as unknown as { properties: { id: { type: string } } };
@@ -987,6 +1055,22 @@ const runtimeStartTool = async (allowThinkingOverrides: boolean) => {
   return start;
 };
 
+test("runtime constructs a Pi RPC runner for the persistent manager", () => {
+  const pi = new FakePi();
+  const controlledRunner = new ControlledSessionRunner();
+  const manager = new SubagentManager({ runner: controlledRunner });
+  let receivedRunner: unknown;
+
+  createSimpleSubagentsExtension({
+    createManager: (runner) => {
+      receivedRunner = runner;
+      return manager;
+    },
+  })(pi as never);
+
+  assert.ok(receivedRunner instanceof PiRpcSessionRunner);
+});
+
 test("runtime registers the disabled start schema after config loads", async () => {
   const start = await runtimeStartTool(false);
   assert.equal(Check(start.parameters, {
@@ -1003,8 +1087,8 @@ test("runtime registers the enabled start schema after opt-in", async () => {
 
 test("runtime does not register or emit automatic completion messages", async () => {
   const pi = new FakePi();
-  const runner = new ControlledRunner();
-  const manager = new JobManager({ runner });
+  const runner = new ControlledSessionRunner();
+  const manager = new SubagentManager({ runner });
   createSimpleSubagentsExtension({
     createManager: () => manager,
     loadConfig: async () => ({ config: { confirmWrites: false, allowThinkingOverrides: false } }),
@@ -1015,13 +1099,13 @@ test("runtime does not register or emit automatic completion messages", async ()
   })(pi as never);
   await pi.emit("session_start", {}, fakeContext({ hasUI: false }, pi));
 
-  manager.enqueue(
+  await manager.enqueue(
     [{ task: "finish without a message", agent: "generic", writeAccess: false }],
     new Map([["generic", { ...profile, name: "generic", source: "builtin" }]]),
     { cwd: "/workspace" },
   );
-  runner.started[0]?.resolve(completed());
-  await runner.flush();
+  settle(runner, 0);
+  await flush();
   await new Promise((resolve) => setTimeout(resolve, 150));
 
   assert.equal(pi.sendAttempts, 0);
@@ -1033,7 +1117,7 @@ test("runtime loads config only from Pi's agent directory, never the project con
   const pi = new FakePi();
   const configPaths: string[] = [];
   const dependencies: ExtensionDependencies & { getAgentDir: () => string } = {
-    createManager: () => new JobManager({ runner: new ControlledRunner() }),
+    createManager: () => new SubagentManager({ runner: new ControlledSessionRunner() }),
     getAgentDir: () => "/pi-agent",
     loadConfig: async (path) => {
       configPaths.push(path);
@@ -1049,10 +1133,16 @@ test("runtime loads config only from Pi's agent directory, never the project con
   assert.equal(configPaths.includes("/workspace/.pi/simple-subagents.json"), false);
 });
 
-test("runtime loads config and profiles, surfaces diagnostics, confirms writable starts once, and shuts down cleanly", async () => {
+test("runtime loads config and profiles, preserves parent launch defaults, and shuts down exactly once", async () => {
   const pi = new FakePi();
-  const runner = new ControlledRunner();
-  const manager = new JobManager({ runner });
+  const runner = new ControlledSessionRunner();
+  const manager = new SubagentManager({ runner });
+  let shutdownCalls = 0;
+  const shutdown = manager.shutdown.bind(manager);
+  manager.shutdown = () => {
+    shutdownCalls += 1;
+    return shutdown();
+  };
   const dependencies: ExtensionDependencies = {
     createManager: () => manager,
     getAgentDir: () => "/pi-agent",
@@ -1076,7 +1166,7 @@ test("runtime loads config and profiles, surfaces diagnostics, confirms writable
   const result = await start.execute("call", { tasks: [{ task: "write", agent: "writer", writeAccess: true }, { task: "also write", agent: "writer", writeAccess: true }] }, undefined, undefined, fakeContext({ hasUI: true }, pi));
   assert.equal(pi.confirmations.length, 1);
   assert.match(text(result), /Started 2 jobs/);
-  assert.deepEqual(runner.started.map(({ options }) => ({
+  assert.deepEqual(runner.openCalls.map((options) => ({
     cwd: options.cwd,
     profile: options.profile.name,
     launchOptions: options.launchOptions,
@@ -1107,17 +1197,18 @@ test("runtime loads config and profiles, surfaces diagnostics, confirms writable
     },
   ]);
 
-  const shuttingDown = pi.emit("session_shutdown", { reason: "reload" }, fakeContext({ hasUI: true }, pi));
-  assert.equal(runner.started[0]?.cancelled, 1);
-  for (const started of runner.started) started.resolve(completed());
-  await shuttingDown;
+  await pi.emit("session_shutdown", { reason: "exit" }, fakeContext({ hasUI: true }, pi));
   await pi.emit("session_shutdown", {}, fakeContext({ hasUI: true }, pi));
+
+  assert.equal(shutdownCalls, 1);
+  assert.deepEqual(runner.sessions.map((session) => [session.abortCalls, session.closeCalls]), [[1, 1], [1, 1]]);
+  assert.deepEqual(manager.list().map((session) => session.state), ["closed", "closed"]);
 });
 
 test("runtime reports writable jobs declined when UI confirmation rejects", async () => {
   const pi = new FakePi();
-  const runner = new ControlledRunner();
-  const manager = new JobManager({ runner });
+  const runner = new ControlledSessionRunner();
+  const manager = new SubagentManager({ runner });
   createSimpleSubagentsExtension({
     createManager: () => manager,
     loadConfig: async () => ({ config: { confirmWrites: true, allowThinkingOverrides: false } }),
@@ -1133,13 +1224,13 @@ test("runtime reports writable jobs declined when UI confirmation rejects", asyn
   assert.deepEqual(declined.details.diagnostics, ["Writable jobs were declined."]);
   assert.equal(pi.confirmations.length, 1);
   assert.deepEqual(manager.list(), []);
-  assert.equal(runner.started.length, 0);
+  assert.equal(runner.openCalls.length, 0);
 });
 
 test("runtime starts writable jobs without confirmation when configuration disables it", async () => {
   const pi = new FakePi();
-  const runner = new ControlledRunner();
-  const manager = new JobManager({ runner });
+  const runner = new ControlledSessionRunner();
+  const manager = new SubagentManager({ runner });
   createSimpleSubagentsExtension({
     createManager: () => manager,
     loadConfig: async () => ({ config: { confirmWrites: false, allowThinkingOverrides: false } }),
@@ -1153,14 +1244,13 @@ test("runtime starts writable jobs without confirmation when configuration disab
 
   assert.match(text(result), /Started 1 job/);
   assert.deepEqual(pi.confirmations, []);
-  const stopping = pi.emit("session_shutdown", {}, fakeContext({ hasUI: false }, pi));
-  runner.started[0]?.resolve(completed());
-  await stopping;
+  await pi.emit("session_shutdown", {}, fakeContext({ hasUI: false }, pi));
+  assert.equal(runner.sessions[0]?.closeCalls, 1);
 });
 
 test("runtime reports writable confirmation requiring interactive UI when confirmation cannot be shown", async () => {
   const pi = new FakePi();
-  const manager = new JobManager({ runner: new ControlledRunner() });
+  const manager = new SubagentManager({ runner: new ControlledSessionRunner() });
   createSimpleSubagentsExtension({
     createManager: () => manager,
     loadConfig: async () => ({ config: { confirmWrites: true, allowThinkingOverrides: false } }),
