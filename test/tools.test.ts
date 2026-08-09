@@ -221,6 +221,9 @@ test("start schema hides thinking overrides unless explicitly enabled", () => {
   assert.equal(Check(disabled, overrideInput), false);
   assert.equal(Check(enabled, overrideInput), true);
   assert.equal(Check(disabled, { tasks: [{ task: "review" }] }), true);
+  assert.equal(Check(enabled, { tasks: [{ task: "review", thinkingLevel: "high" }] }), true);
+  assert.equal(Check(disabled, { tasks: [{ task: "review" }], tasts: [] }), false);
+  assert.equal(Check(enabled, { tasks: [{ task: "review", thinkingLevel: "high" }], tasts: [] }), false);
 
   const disabledTask = disabled.properties.tasks.items as unknown as {
     additionalProperties: boolean;
@@ -766,8 +769,12 @@ test("wait schema bounds IDs, condition, and timeout", () => {
   assert.equal(schema.properties.timeoutMs.minimum, 100);
   assert.equal(schema.properties.timeoutMs.maximum, 300_000);
   assert.equal(schema.properties.timeoutMs.default, 60_000);
+  assert.equal(Check(StatusParams, {}), true);
+  assert.equal(Check(StatusParams, { id: "job-1" }), true);
+  assert.equal(Check(StatusParams, { identifer: "job-1" }), false);
   assert.equal(Check(WaitParams, { ids: ["job-1"], timeoutMs: 100 }), true);
   assert.equal(Check(WaitParams, { ids: ["job-1"], timeoutMs: 300_000 }), true);
+  assert.equal(Check(WaitParams, { ids: ["job-1"], untils: "all" }), false);
   assert.equal(Check(WaitParams, { ids: ["job-1"], timeoutMs: 99 }), false);
   assert.equal(Check(WaitParams, { ids: ["job-1"], timeoutMs: 300_001 }), false);
   assert.equal(Check(WaitParams, { ids: ["job-1"], timeoutMs: 100.5 }), false);
@@ -1928,8 +1935,11 @@ test("registered tools expose strict schema boundaries and required guidance", (
     "subagent_control",
   ]);
 
-  const startSchema = StartParams as unknown as { properties: { tasks: { minItems: number; maxItems: number; items: { properties: { task: { minLength: number }; agent: { default: string }; writeAccess: { default: boolean }; model: { minLength: number; pattern: string } } } } } };
-  const statusSchema = StatusParams as unknown as { properties: { id: { type: string } } };
+  const startSchema = StartParams as unknown as {
+    additionalProperties: boolean;
+    properties: { tasks: { minItems: number; maxItems: number; items: { properties: { task: { minLength: number }; agent: { default: string }; writeAccess: { default: boolean }; model: { minLength: number; pattern: string } } } } };
+  };
+  const statusSchema = StatusParams as unknown as { additionalProperties: boolean; properties: { id: { type: string } } };
   const inboxSchema = InboxParams as unknown as {
     properties: Record<string, unknown>;
     additionalProperties: boolean;
@@ -1938,6 +1948,7 @@ test("registered tools expose strict schema boundaries and required guidance", (
     properties: { action: { enum: string[] }; ids: { minItems: number; maxItems: number } };
     additionalProperties: boolean;
   };
+  assert.equal(startSchema.additionalProperties, false);
   assert.equal(startSchema.properties.tasks.minItems, 1);
   assert.equal(startSchema.properties.tasks.maxItems, 8);
   assert.equal(startSchema.properties.tasks.items.properties.task.minLength, 1);
@@ -1949,6 +1960,7 @@ test("registered tools expose strict schema boundaries and required guidance", (
   assert.equal(new RegExp(taskProperties.model.pattern).test(" leading"), false);
   assert.equal(new RegExp(taskProperties.model.pattern).test("vendor/model\u0000name"), false);
   assert.equal(statusSchema.properties.id.type, "string");
+  assert.equal(statusSchema.additionalProperties, false);
   assert.deepEqual(Object.keys(inboxSchema.properties), ["id"]);
   assert.equal(inboxSchema.additionalProperties, false);
   assert.deepEqual(controlSchema.properties.action.enum, ["cancel", "collect", "discard", "close"]);

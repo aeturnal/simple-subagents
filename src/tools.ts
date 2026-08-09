@@ -66,16 +66,20 @@ const EnabledStartTask = Type.Object({
 
 const DisabledStartParams = Type.Object({
   tasks: Type.Array(DisabledStartTask, { minItems: 1, maxItems: 8 }),
+}, {
+  additionalProperties: false,
 });
 const EnabledStartParams = Type.Object({
   tasks: Type.Array(EnabledStartTask, { minItems: 1, maxItems: 8 }),
+}, {
+  additionalProperties: false,
 });
 
 export const StartParams = DisabledStartParams;
 export const startParamsFor = (allowThinkingOverrides: boolean) =>
   allowThinkingOverrides ? EnabledStartParams : DisabledStartParams;
 export const AgentsParams = Type.Object({}, { additionalProperties: false });
-export const StatusParams = Type.Object({ id: Type.Optional(Type.String()) });
+export const StatusParams = Type.Object({ id: Type.Optional(Type.String()) }, { additionalProperties: false });
 export const InboxParams = Type.Object({
   id: Type.Optional(Type.String()),
 }, { additionalProperties: false });
@@ -91,7 +95,7 @@ export const WaitParams = Type.Object({
     maximum: 300_000,
     default: 60_000,
   })),
-});
+}, { additionalProperties: false });
 export const SendParams = Type.Object({
   id: Type.String({ pattern: "^job-[1-9][0-9]*$" }),
   message: Type.String({ minLength: 1, maxLength: CAPTURED_TEXT_MAX_BYTES }),
