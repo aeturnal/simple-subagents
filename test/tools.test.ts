@@ -970,6 +970,49 @@ test("controlJobs reports close failures safely while continuing a batch", async
   assert.deepEqual(services.manager.list().map((session) => session.state), ["failed", "failed"]);
 });
 
+test("subagent_control settles a close during a failed open with a safe diagnostic and continues its batch", async () => {
+  const pi = new FakePi();
+  const runner = new ControlledSessionRunner({ deferOpens: true });
+  const { services } = createServices(runner);
+  registerSubagentTools(pi as never, services);
+  const control = pi.tools.get("subagent_control");
+  assert.ok(control);
+
+  const started = startJobs({
+    tasks: [{ task: "first opening task" }, { task: "second opening task" }],
+  }, services, {} as never);
+  await flush();
+  const closing = control.execute(
+    "call",
+    { action: "close", ids: ["job-1", "job-2"] },
+    undefined,
+    undefined,
+    {} as never,
+  ) as ReturnType<typeof controlJobs>;
+
+  runner.rejectOpen(0, new Error("PRIVATE_OPEN_FAILURE\u001b[2J"));
+  runner.resolveOpen(1);
+  const [startResult, closeResult] = await Promise.all([started, closing]);
+
+  assert.deepEqual(startResult.details.jobs.map((job) => job.sessionState), ["failed", "closed"]);
+  assert.deepEqual(closeResult.details.jobs.map((job) => job.id), ["job-2"]);
+  assert.deepEqual(closeResult.details.diagnostics, [
+    "Unable to close job: job-1. Check the job status and try again.",
+  ]);
+  assert.equal(text(closeResult), "Closed: job-2 (cancelled). Unable to close job: job-1. Check the job status and try again.");
+  assert.ok(Buffer.byteLength(text(closeResult), "utf8") <= 128);
+  assert.doesNotMatch(JSON.stringify(closeResult), /PRIVATE_OPEN_FAILURE|\u001b/u);
+  assert.deepEqual(services.manager.list().map((session) => session.state), ["failed", "closed"]);
+
+  const replacement = startJobs({
+    tasks: Array.from({ length: 8 }, (_, index) => ({ task: `replacement task ${index + 1}` })),
+  }, services, {} as never);
+  await flush();
+  for (let index = 2; index < 10; index += 1) runner.resolveOpen(index);
+  const replacementResult = await replacement;
+  assert.deepEqual(replacementResult.details.jobs.map((job) => job.sessionState), Array(8).fill("open"));
+});
+
 test("controlJobs contains non-error close failures", async () => {
   const manager = {
     get: () => ({ id: "job-1" }),
