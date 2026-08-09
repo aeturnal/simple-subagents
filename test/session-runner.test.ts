@@ -1281,6 +1281,162 @@ test("assistant output truncation metadata tracks all deltas and authoritative o
   );
 });
 
+test("agent_settled emits one bounded final generation result without retaining malformed text", async () => {
+  const child = new FakeChildProcess();
+  const session = await openReadySession(child);
+  const events: unknown[] = [];
+  session.subscribe((event) => events.push(event));
+  const oversized = "😀".repeat(15_000);
+
+  const prompting = session.prompt("Review this change");
+  const prompt = JSON.parse(child.stdin.writes[1] ?? "") as { id: string };
+  child.stdout.emit("data", Buffer.from(`${JSON.stringify({
+    id: prompt.id,
+    type: "response",
+    command: "prompt",
+    success: true,
+  })}\nPRIVATE_MALFORMED_REASONING_${oversized}\n${JSON.stringify({
+    type: "message_end",
+    message: {
+      role: "assistant",
+      content: [{ type: "text", text: oversized }],
+      usage: { input: 3, output: 5, cacheRead: 7, cacheWrite: 11, cost: { total: 0.25 } },
+      provider: "openai-codex",
+      responseModel: "gpt-5.6-sol",
+      stopReason: "error",
+      errorMessage: oversized,
+    },
+  })}\n`));
+  child.stderr.emit("data", Buffer.from(oversized));
+  child.stdout.emit("data", Buffer.from('{"type":"agent_settled"}\n'));
+  await prompting;
+
+  const settled = events.filter((event): event is { type: "settled"; result: Record<string, unknown> } =>
+    event !== null && typeof event === "object" && (event as { type?: unknown }).type === "settled",
+  );
+  assert.equal(settled.length, 1);
+  const firstSettled = settled[0];
+  assert.ok(firstSettled);
+  const result = firstSettled.result;
+  assert.equal(result.model, "openai-codex/gpt-5.6-sol");
+  assert.equal(result.stopReason, "error");
+  assert.deepEqual(result.usage, { input: 3, output: 5, cacheRead: 7, cacheWrite: 11, cost: 0.25, turns: 1 });
+  assert.equal(result.malformedEventCount, 1);
+  for (const text of [result.output, result.stderr, result.errorMessage]) {
+    if (typeof text !== "string") assert.fail("settled text must be a string");
+    assert.ok(Buffer.byteLength(text, "utf8") <= 50 * 1024);
+    assert.doesNotMatch(text, /\uFFFD/u);
+  }
+  assert.deepEqual(result.outputTruncation, { originalBytes: 60_000, keptBytes: 50 * 1024 });
+  assert.deepEqual(result.stderrTruncation, { originalBytes: 60_000, keptBytes: 50 * 1024 });
+  assert.deepEqual(result.errorTruncation, { originalBytes: 60_000, keptBytes: 50 * 1024 });
+  assert.doesNotMatch(JSON.stringify(events), /PRIVATE_MALFORMED_REASONING/u);
+});
+
+test("duplicate agent_settled events settle an active generation only once", async () => {
+  const child = new FakeChildProcess();
+  const session = await openReadySession(child);
+  const events: unknown[] = [];
+  session.subscribe((event) => events.push(event));
+
+  const prompting = session.prompt("Review this change");
+  const prompt = JSON.parse(child.stdin.writes[1] ?? "") as { id: string };
+  child.stdout.emit("data", Buffer.from(`${JSON.stringify({ id: prompt.id, type: "response", command: "prompt", success: true })}\n{"type":"agent_settled"}\n{"type":"agent_settled"}\n`));
+  await prompting;
+
+  assert.equal(events.filter((event) => (event as { type?: unknown }).type === "settled").length, 1);
+});
+
+test("accepted abort does not settle before Pi emits agent_settled", async () => {
+  const child = new FakeChildProcess();
+  const session = await openReadySession(child);
+  const events: unknown[] = [];
+  session.subscribe((event) => events.push(event));
+
+  const prompting = session.prompt("Review this change");
+  const prompt = JSON.parse(child.stdin.writes[1] ?? "") as { id: string };
+  child.stdout.emit("data", Buffer.from(`${JSON.stringify({ id: prompt.id, type: "response", command: "prompt", success: true })}\n`));
+  await prompting;
+  const aborting = session.abort();
+  const abort = JSON.parse(child.stdin.writes[2] ?? "") as { id: string };
+  child.stdout.emit("data", Buffer.from(`${JSON.stringify({ id: abort.id, type: "response", command: "abort", success: true })}\n`));
+  await aborting;
+  assert.equal(events.filter((event) => (event as { type?: unknown }).type === "settled").length, 0);
+
+  child.stdout.emit("data", Buffer.from('{"type":"agent_settled"}\n'));
+  assert.equal(events.filter((event) => (event as { type?: unknown }).type === "settled").length, 1);
+});
+
+test("an accepted idle prompt resets output, stderr, usage, errors, and malformed count for the next generation", async () => {
+  const child = new FakeChildProcess();
+  const session = await openReadySession(child);
+  const events: unknown[] = [];
+  session.subscribe((event) => events.push(event));
+  const emit = (event: unknown): void => { child.stdout.emit("data", Buffer.from(`${JSON.stringify(event)}\n`)); };
+
+  const firstPrompting = session.prompt("First task");
+  const firstPrompt = JSON.parse(child.stdin.writes[1] ?? "") as { id: string };
+  emit({ id: firstPrompt.id, type: "response", command: "prompt", success: true });
+  child.stdout.emit("data", Buffer.from("not json\n"));
+  emit({ type: "message_end", message: {
+    role: "assistant", content: [{ type: "text", text: "first output" }], usage: { input: 1 }, errorMessage: "first error",
+  } });
+  child.stderr.emit("data", Buffer.from("first stderr"));
+  emit({ type: "agent_settled" });
+  await firstPrompting;
+
+  const secondPrompting = session.prompt("Second task");
+  const secondPrompt = JSON.parse(child.stdin.writes[2] ?? "") as { id: string };
+  emit({ id: secondPrompt.id, type: "response", command: "prompt", success: true });
+  emit({ type: "message_end", message: {
+    role: "assistant", content: [{ type: "text", text: "second output" }], usage: { output: 2 }, stopReason: "stop",
+  } });
+  child.stderr.emit("data", Buffer.from("second stderr"));
+  emit({ type: "agent_settled" });
+  await secondPrompting;
+
+  const settled = events.filter((event): event is { type: "settled"; result: Record<string, unknown> } =>
+    event !== null && typeof event === "object" && (event as { type?: unknown }).type === "settled",
+  );
+  assert.equal(settled.length, 2);
+  const secondSettled = settled[1];
+  assert.ok(secondSettled);
+  assert.equal(secondSettled.result.output, "second output");
+  assert.equal(secondSettled.result.stderr, "second stderr");
+  assert.deepEqual(secondSettled.result.usage, { input: 0, output: 2, cacheRead: 0, cacheWrite: 0, cost: 0, turns: 1 });
+  assert.equal(secondSettled.result.errorMessage, undefined);
+  assert.equal(secondSettled.result.malformedEventCount, 0);
+});
+
+test("accepted steer retains the active generation capture", async () => {
+  const child = new FakeChildProcess();
+  const session = await openReadySession(child);
+  const events: unknown[] = [];
+  session.subscribe((event) => events.push(event));
+  const emit = (event: unknown): void => { child.stdout.emit("data", Buffer.from(`${JSON.stringify(event)}\n`)); };
+
+  const prompting = session.prompt("Review this change");
+  const prompt = JSON.parse(child.stdin.writes[1] ?? "") as { id: string };
+  emit({ id: prompt.id, type: "response", command: "prompt", success: true });
+  child.stdout.emit("data", Buffer.from("not json\n"));
+  emit({ type: "message_end", message: { role: "assistant", content: [{ type: "text", text: "first output" }], usage: { input: 3 } } });
+  const steering = session.steer("Keep going");
+  const steer = JSON.parse(child.stdin.writes[2] ?? "") as { id: string };
+  emit({ id: steer.id, type: "response", command: "steer", success: true });
+  await steering;
+  emit({ type: "message_end", message: { role: "assistant", content: [{ type: "text", text: "final output" }], usage: { output: 5 } } });
+  emit({ type: "agent_settled" });
+  await prompting;
+
+  const settled = events.find((event): event is { type: "settled"; result: Record<string, unknown> } =>
+    event !== null && typeof event === "object" && (event as { type?: unknown }).type === "settled",
+  );
+  assert.ok(settled);
+  assert.equal(settled.result.output, "final output");
+  assert.deepEqual(settled.result.usage, { input: 3, output: 5, cacheRead: 0, cacheWrite: 0, cost: 0, turns: 2 });
+  assert.equal(settled.result.malformedEventCount, 1);
+});
+
 test("settles readiness when private prompt cleanup fails", async (t) => {
   const child = new FakeChildProcess();
   const runner = new PiRpcSessionRunner({

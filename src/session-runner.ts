@@ -29,6 +29,11 @@ interface StdoutParserState {
   buffer: string;
 }
 
+interface ParsedStdoutRecord {
+  value?: unknown;
+  malformed?: true;
+}
+
 interface AssistantOutputCapture {
   text: string;
   originalBytes: number;
@@ -39,6 +44,22 @@ interface AssistantOutputCapture {
 interface AssistantTelemetryCapture {
   usage: UsageStats;
   model?: string;
+}
+
+interface GenerationCapture {
+  active: boolean;
+  output: string;
+  outputTruncation?: TextTruncation;
+  stopReason?: string;
+  errorMessage?: string;
+  errorTruncation?: TextTruncation;
+  malformedEventCount: number;
+}
+
+interface StderrCapture {
+  text: string;
+  originalBytes: number;
+  truncation?: TextTruncation;
 }
 
 const emptyUsage = (): UsageStats => ({ input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0, turns: 0 });
@@ -193,6 +214,7 @@ export class PiRpcSessionRunner implements SessionRunner {
   private readonly subscribers = new WeakMap<SpawnedSessionProcess, Set<(event: SessionEvent) => void>>();
   private readonly outputCaptures = new WeakMap<SpawnedSessionProcess, AssistantOutputCapture>();
   private readonly telemetryCaptures = new WeakMap<SpawnedSessionProcess, AssistantTelemetryCapture>();
+  private readonly generationCaptures = new WeakMap<SpawnedSessionProcess, GenerationCapture>();
   private readonly activeReasoning = new WeakMap<SpawnedSessionProcess, boolean>();
   private readonly reportedToolCallIds = new WeakMap<SpawnedSessionProcess, Set<string>>();
 
@@ -219,19 +241,38 @@ export class PiRpcSessionRunner implements SessionRunner {
       let timer: unknown;
       let settled = false;
       const stdoutParser: StdoutParserState = { decoder: new StringDecoder("utf8"), buffer: "" };
-      const stderrDecoder = new StringDecoder("utf8");
-      let stderr = "";
+      let stderrDecoder = new StringDecoder("utf8");
+      let stderrCapture: StderrCapture = { text: "", originalBytes: 0 };
       let stderrFinished = false;
-      const appendStderr = (text: string) => {
+      const appendStderr = (text: string, sourceBytes: number) => {
+        stderrCapture.originalBytes += sourceBytes;
         const safeChunk = truncateUtf8(text, CAPTURED_TEXT_MAX_BYTES).text;
-        stderr = truncateUtf8(stderr + safeChunk, CAPTURED_TEXT_MAX_BYTES).text;
+        stderrCapture.text = truncateUtf8(stderrCapture.text + safeChunk, CAPTURED_TEXT_MAX_BYTES).text;
+        if (stderrCapture.originalBytes > CAPTURED_TEXT_MAX_BYTES) {
+          stderrCapture.truncation = {
+            originalBytes: stderrCapture.originalBytes,
+            keptBytes: Buffer.byteLength(stderrCapture.text, "utf8"),
+          };
+        }
       };
       const finishStderr = () => {
         if (!stderrFinished) {
           stderrFinished = true;
-          appendStderr(stderrDecoder.end());
+          appendStderr(stderrDecoder.end(), 0);
         }
-        return stderr;
+        return stderrCapture.text;
+      };
+      const getStderrCapture = (): StderrCapture => ({ ...stderrCapture });
+      const flushStderrCapture = (): StderrCapture => {
+        appendStderr(stderrDecoder.end(), 0);
+        stderrDecoder = new StringDecoder("utf8");
+        return getStderrCapture();
+      };
+      const resetStderrCapture = () => {
+        stderrDecoder.end();
+        stderrDecoder = new StringDecoder("utf8");
+        stderrCapture = { text: "", originalBytes: 0 };
+        stderrFinished = false;
       };
       const cleanupPrompt = () => {
         if (!prompt) return;
@@ -260,7 +301,7 @@ export class PiRpcSessionRunner implements SessionRunner {
         }
         cleanupPrompt();
         if (error) reject(error);
-        else if (child) resolve(this.session(child, finishStderr, removePersistentListeners));
+        else if (child) resolve(this.session(child, finishStderr, flushStderrCapture, resetStderrCapture, removePersistentListeners));
         else reject(new Error("Child Pi RPC process was not started"));
       };
       const removePersistentListeners = () => {
@@ -274,18 +315,23 @@ export class PiRpcSessionRunner implements SessionRunner {
         child.removeListener("error", onReadinessError);
       };
       const onStdout = (data: Buffer) => {
-        for (const response of this.parseStdout(stdoutParser, data)) {
+        for (const record of this.parseStdout(stdoutParser, data)) {
+          if (record.malformed) {
+            if (child) this.incrementMalformedEventCount(child);
+            continue;
+          }
+          const response = record.value;
           if (!settled && isSuccessfulStateResponse(response)) {
             settle();
             continue;
           }
           if (child) {
-            this.handleCommandResponse(child, response);
-            this.reduceEvent(child, response);
+            this.handleCommandResponse(child, response, resetStderrCapture);
+            this.reduceEvent(child, response, flushStderrCapture);
           }
         }
       };
-      const onStderr = (data: Buffer) => appendStderr(stderrDecoder.write(data));
+      const onStderr = (data: Buffer) => appendStderr(stderrDecoder.write(data), data.byteLength);
       const onReadinessClose = (code: number | null, signal: NodeJS.Signals | null) => {
         const exitReason = signal ? `signal ${signal}` : `code ${code ?? 1}`;
         settle(new Error(`Child Pi RPC process exited unexpectedly (${exitReason})`), false);
@@ -319,12 +365,15 @@ export class PiRpcSessionRunner implements SessionRunner {
   private session(
     child: SpawnedSessionProcess,
     finishStderr: () => string,
+    flushStderrCapture: () => StderrCapture,
+    resetStderrCapture: () => void,
     removePersistentListeners: () => void,
   ): RunningSubagentSession {
     this.pendingCommands.set(child, new Map());
     this.subscribers.set(child, new Set());
     this.outputCaptures.set(child, { text: "", originalBytes: 0, exhausted: false, previewPublished: false });
     this.telemetryCaptures.set(child, { usage: emptyUsage() });
+    this.generationCaptures.set(child, this.emptyGenerationCapture());
     this.reportedToolCallIds.set(child, new Set());
     let exited = false;
     let closeTimer: unknown;
@@ -348,6 +397,7 @@ export class PiRpcSessionRunner implements SessionRunner {
       this.subscribers.delete(child);
       this.outputCaptures.delete(child);
       this.telemetryCaptures.delete(child);
+      this.generationCaptures.delete(child);
       this.activeReasoning.delete(child);
       this.reportedToolCallIds.delete(child);
     };
@@ -460,11 +510,57 @@ export class PiRpcSessionRunner implements SessionRunner {
     };
   }
 
-  private reduceEvent(child: SpawnedSessionProcess, value: unknown): void {
+  private emptyGenerationCapture(): GenerationCapture {
+    return { active: false, output: "", malformedEventCount: 0 };
+  }
+
+  private beginGeneration(child: SpawnedSessionProcess, resetStderrCapture: () => void): void {
+    const generation = this.generationCaptures.get(child);
+    if (!generation || generation.active) return;
+    this.generationCaptures.set(child, { ...this.emptyGenerationCapture(), active: true });
+    this.outputCaptures.set(child, { text: "", originalBytes: 0, exhausted: false, previewPublished: false });
+    this.telemetryCaptures.set(child, { usage: emptyUsage() });
+    this.activeReasoning.delete(child);
+    resetStderrCapture();
+  }
+
+  private incrementMalformedEventCount(child: SpawnedSessionProcess): void {
+    const generation = this.generationCaptures.get(child);
+    if (generation?.active) generation.malformedEventCount += 1;
+  }
+
+  private settleGeneration(child: SpawnedSessionProcess, flushStderrCapture: () => StderrCapture): void {
+    const generation = this.generationCaptures.get(child);
+    const telemetry = this.telemetryCaptures.get(child);
+    if (!generation?.active || !telemetry) return;
+
+    const stderr = flushStderrCapture();
+    const result: SessionResult = {
+      output: generation.output,
+      stderr: stderr.text,
+      usage: { ...telemetry.usage },
+      model: telemetry.model,
+      stopReason: generation.stopReason,
+      errorMessage: generation.errorMessage,
+      errorTruncation: generation.errorTruncation,
+      malformedEventCount: generation.malformedEventCount,
+      outputTruncation: generation.outputTruncation,
+      stderrTruncation: stderr.truncation,
+    };
+    generation.active = false;
+    this.emit(child, { type: "settled", result });
+  }
+
+  private reduceEvent(child: SpawnedSessionProcess, value: unknown, flushStderrCapture: () => StderrCapture): void {
     if (value === null || typeof value !== "object" || Array.isArray(value)) return;
     const event = value as Record<string, unknown>;
     const capture = this.outputCaptures.get(child);
     if (!capture) return;
+
+    if (event.type === "agent_settled") {
+      this.settleGeneration(child, flushStderrCapture);
+      return;
+    }
 
     if (event.type === "message_update") {
       const assistantEvent = event.assistantMessageEvent;
@@ -521,6 +617,15 @@ export class PiRpcSessionRunner implements SessionRunner {
     if (assistant.role !== "assistant") return;
     this.activeReasoning.delete(child);
     this.emitTelemetry(child, assistant);
+    const generation = this.generationCaptures.get(child);
+    if (generation?.active) {
+      generation.stopReason = typeof assistant.stopReason === "string" ? assistant.stopReason : generation.stopReason;
+      if (typeof assistant.errorMessage === "string") {
+        const error = truncateUtf8(assistant.errorMessage, CAPTURED_TEXT_MAX_BYTES);
+        generation.errorMessage = error.text;
+        generation.errorTruncation = error.truncation;
+      }
+    }
     if (!Array.isArray(assistant.content)) return;
 
     const textParts: string[] = [];
@@ -532,6 +637,10 @@ export class PiRpcSessionRunner implements SessionRunner {
     if (textParts.length > 0 || capture.previewPublished) {
       const text = textParts.join("");
       const captured = truncateUtf8(text, CAPTURED_TEXT_MAX_BYTES);
+      if (generation?.active && textParts.length > 0) {
+        generation.output = captured.text;
+        generation.outputTruncation = captured.truncation;
+      }
       this.emitOutput(child, captured.text, Buffer.byteLength(text, "utf8"));
     }
     capture.text = "";
@@ -602,23 +711,30 @@ export class PiRpcSessionRunner implements SessionRunner {
     });
   }
 
-  private parseStdout(parser: StdoutParserState, data: Buffer): unknown[] {
+  private parseStdout(parser: StdoutParserState, data: Buffer): ParsedStdoutRecord[] {
     parser.buffer += parser.decoder.write(data);
     const lines = parser.buffer.split("\n");
     parser.buffer = lines.pop() ?? "";
-    const responses: unknown[] = [];
-    for (const line of lines) {
+    const records: ParsedStdoutRecord[] = [];
+    for (const rawLine of lines) {
+      const line = rawLine.endsWith("\r") ? rawLine.slice(0, -1) : rawLine;
       if (!line.trim()) continue;
       try {
-        responses.push(JSON.parse(line) as unknown);
+        records.push({ value: JSON.parse(line) as unknown });
       } catch {
         // Malformed output is discarded and never retained.
+        records.push({ malformed: true });
       }
     }
-    return responses;
+    if (Buffer.byteLength(parser.buffer, "utf8") > CAPTURED_TEXT_MAX_BYTES) {
+      parser.buffer = "";
+      parser.decoder = new StringDecoder("utf8");
+      records.push({ malformed: true });
+    }
+    return records;
   }
 
-  private handleCommandResponse(child: SpawnedSessionProcess, value: unknown): void {
+  private handleCommandResponse(child: SpawnedSessionProcess, value: unknown, resetStderrCapture?: () => void): void {
     if (value === null || typeof value !== "object" || Array.isArray(value)) return;
     const response = value as Record<string, unknown>;
     if (response.type !== "response" || typeof response.id !== "string" || typeof response.command !== "string" || typeof response.success !== "boolean") return;
@@ -629,8 +745,10 @@ export class PiRpcSessionRunner implements SessionRunner {
     if (!pending || pending.command !== response.command) return;
     pendingCommands.delete(response.id);
     this.clearTimer(pending.timer);
-    if (response.success) pending.resolve();
-    else pending.reject(new Error(typeof response.error === "string" ? response.error : `Child Pi RPC ${pending.command} was rejected`));
+    if (response.success) {
+      if (pending.command === "prompt" && resetStderrCapture) this.beginGeneration(child, resetStderrCapture);
+      pending.resolve();
+    } else pending.reject(new Error(typeof response.error === "string" ? response.error : `Child Pi RPC ${pending.command} was rejected`));
   }
 }
 
