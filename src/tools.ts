@@ -230,7 +230,7 @@ const toRequest = (
 });
 
 const summary = (sessions: readonly PublicSession[]): string =>
-  sessions.map((session) => `${session.id} (${publicState(session)})`).join(", ");
+  sessions.map((session) => `${boundedPreview(session.id)} (${publicState(session)})`).join(", ");
 
 export async function listAgents(services: ToolServices): Promise<AgentsToolResponse> {
   const profiles = await services.getProfiles();
@@ -631,7 +631,7 @@ const renderToolResult = (result: ToolResponse, expanded: boolean, theme: { fg(c
   if (operation === "status" && statuses) {
     const compact = [
       `Jobs: ${statuses.length} (+${omittedStatuses ?? 0} omitted)`,
-      ...statuses.map((status) => `${iconForState(status.state)} ${status.id} ${status.state}`),
+      ...statuses.map((status) => `${iconForState(status.state)} ${boundedPreview(status.id)} ${status.state}`),
       ...diagnostics,
     ].join("\n");
     return theme.fg("muted", expanded ? [compact, content].filter(Boolean).join("\n\n") : compact);
@@ -644,7 +644,7 @@ const renderToolResult = (result: ToolResponse, expanded: boolean, theme: { fg(c
             : `Jobs: ${jobs.length}`;
   const compact = operation === "send"
     ? content
-    : [heading, ...jobs.map((job) => `${iconForState(job.state)} ${job.id} ${job.state}`), ...diagnostics].filter(Boolean).join("\n") || content;
+    : [heading, ...jobs.map((job) => `${iconForState(job.state)} ${boundedPreview(job.id)} ${job.state}`), ...diagnostics].filter(Boolean).join("\n") || content;
   if (!expanded) return theme.fg("muted", compact);
 
   const detail = operation === "collect" || diagnostics.length > 0 ? content
@@ -683,7 +683,7 @@ export function registerSubagentTools(
     description: `List background subagent jobs or inspect one job. ${description}`,
     parameters: StatusParams,
     execute: async (_id, input) => statusJobs(input, services),
-    renderCall: (input, theme) => new Text(theme.fg("toolTitle", input.id ? `subagent_status ${input.id}` : "subagent_status"), 0, 0),
+    renderCall: (input, theme) => new Text(theme.fg("toolTitle", input.id ? `subagent_status ${boundedPreview(input.id)}` : "subagent_status"), 0, 0),
     renderResult: (result, { expanded }, theme) => new Text(renderToolResult(result as ToolResponse & { details: ToolDetails }, expanded, theme), 0, 0),
   });
   pi.registerTool({
@@ -706,7 +706,7 @@ export function registerSubagentTools(
     parameters: WaitParams,
     execute: async (_id, input, signal) => waitJobs(input, services, signal),
     renderCall: (input, theme) => new Text(
-      theme.fg("toolTitle", `subagent_wait ${input.until ?? "all"} ${input.ids.join(", ")}`),
+      theme.fg("toolTitle", `subagent_wait ${input.until ?? "all"} ${input.ids.map((id) => boundedPreview(id)).join(", ")}`),
       0,
       0,
     ),
@@ -727,7 +727,7 @@ export function registerSubagentTools(
     ].join(" "),
     parameters: SendParams,
     execute: async (_id, input) => sendJob(input, services),
-    renderCall: (input, theme) => new Text(theme.fg("toolTitle", `subagent_send ${input.id} ${input.delivery ?? "follow_up"}`), 0, 0),
+    renderCall: (input, theme) => new Text(theme.fg("toolTitle", `subagent_send ${boundedPreview(input.id)} ${input.delivery ?? "follow_up"}`), 0, 0),
     renderResult: (result, { expanded }, theme) => new Text(renderToolResult(result as ToolResponse & { details: ToolDetails }, expanded, theme), 0, 0),
   });
   pi.registerTool({
@@ -736,7 +736,7 @@ export function registerSubagentTools(
     description: `Cancel, collect, discard, or close background subagent jobs. ${description}`,
     parameters: ControlParams,
     execute: async (_id, input) => controlJobs(input, services),
-    renderCall: (input, theme) => new Text(theme.fg("toolTitle", `subagent_control ${input.action} ${input.ids.join(", ")}`), 0, 0),
+    renderCall: (input, theme) => new Text(theme.fg("toolTitle", `subagent_control ${input.action} ${input.ids.map((id) => boundedPreview(id)).join(", ")}`), 0, 0),
     renderResult: (result, { expanded }, theme) => new Text(renderToolResult(result as ToolResponse & { details: ToolDetails }, expanded, theme), 0, 0),
   });
 }

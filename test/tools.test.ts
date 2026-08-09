@@ -1584,6 +1584,99 @@ test("subagent_wait renderer shows generation and result-barrier facts", () => {
   assert.doesNotMatch(expanded, /output|stderr|task|profile|usage/i);
 });
 
+test("tool renderers bound unsafe IDs in calls and status/control results", () => {
+  const pi = new FakePi();
+  const { services } = createServices();
+  registerSubagentTools(pi as never, services);
+  const theme = { fg: (_color: string, value: string) => value };
+  const unsafeId = `job-visible\nINJECTED_LINE\u001b[2J\u001b]0;OSC_MARKER\u0007\u009dC1_MARKER\u0085${"x".repeat(10_000)}`;
+  const renderCall = (toolName: string, input: unknown): string =>
+    pi.tools.get(toolName)?.renderCall(input, theme).render(160).join("\n") ?? "";
+  const renderResult = (toolName: string, result: unknown, expanded: boolean): string =>
+    pi.tools.get(toolName)?.renderResult(result, { expanded }, theme).render(160).join("\n") ?? "";
+  const assertSafe = (rendered: string): void => {
+    assert.ok(Buffer.byteLength(rendered, "utf8") <= 4_096);
+    assert.ok(rendered.split("\n").every((line) => line.length <= 160));
+    assert.doesNotMatch(rendered, /OSC_MARKER|C1_MARKER|visible\nINJECTED_LINE/u);
+    assert.doesNotMatch(rendered, /[\u0000-\u0009\u000b-\u001f\u007f-\u009f]/u);
+  };
+
+  const status = {
+    content: [{ type: "text" as const, text: "status" }],
+    details: {
+      jobs: [],
+      diagnostics: [],
+      operation: "status" as const,
+      statuses: [{
+        id: unsafeId,
+        state: "running" as const,
+        sessionState: "open" as const,
+        queued: false,
+        queuedFollowUp: false,
+        blockedByResult: false,
+        unreadReportCount: 0,
+        omittedReports: 0,
+        task: "Task details withheld.",
+        agent: "generic",
+        access: "read-only" as const,
+        createdAt: 0,
+        usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0, turns: 0 },
+        recentActivity: [],
+        resultReady: false,
+        hasError: false,
+      }],
+      omittedStatuses: 0,
+    },
+  };
+  const wait = {
+    content: [{ type: "text" as const, text: "wait" }],
+    details: {
+      operation: "wait" as const,
+      outcome: "completed" as const,
+      until: "all" as const,
+      timeoutMs: 100,
+      elapsedMs: 1,
+      jobs: [{
+        id: unsafeId,
+        generation: 1,
+        state: "running" as const,
+        resultReady: false,
+        queuedFollowUp: false,
+        blockedByResult: false,
+      }],
+    },
+  };
+  const control = {
+    content: [{ type: "text" as const, text: "control" }],
+    details: {
+      jobs: [{
+        id: unsafeId,
+        state: "cancelled" as const,
+        sessionState: "open" as const,
+        generationNumber: 1,
+        workState: "cancelled" as const,
+        resultState: "none" as const,
+        task: "safe task",
+      }],
+      diagnostics: [],
+      operation: "cancel" as const,
+    },
+  };
+
+  for (const rendered of [
+    renderCall("subagent_status", { id: unsafeId }),
+    renderResult("subagent_status", status, false),
+    renderResult("subagent_status", status, true),
+    renderCall("subagent_wait", { ids: [unsafeId], until: "all" }),
+    renderResult("subagent_wait", wait, false),
+    renderResult("subagent_wait", wait, true),
+    renderCall("subagent_control", { action: "cancel", ids: [unsafeId] }),
+    renderResult("subagent_control", control, false),
+    renderResult("subagent_control", control, true),
+    renderCall("subagent_send", { id: unsafeId, delivery: "follow_up" }),
+  ]) assertSafe(rendered);
+});
+
 test("startJobs propagates profile and default resolution failures", async () => {
   const profileFailure = createServices(undefined, { getProfiles: async () => { throw new Error("profiles unavailable"); } });
   await assert.rejects(startJobs({ tasks: [{ task: "inspect" }] }, profileFailure.services, {} as never), /profiles unavailable/);
