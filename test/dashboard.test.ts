@@ -48,6 +48,7 @@ const session = (
     launchThinkingSource: "profile",
     queuedFollowUp: false,
     blockedByResult: false,
+    cancellable: false,
     ...sessionOverrides,
   };
 };
@@ -81,9 +82,7 @@ class FakeManager {
     if (this.cancelError) throw this.cancelError;
     const entry = this.sessions.find((candidate) => candidate.id === id);
     assert.ok(entry);
-    const cancellable = (entry.state === "opening" || entry.state === "open")
-      && (["queued", "running", "cancelling"].includes(entry.generation.state) || entry.queuedFollowUp);
-    if (!cancellable) throw new Error(`Session ${id} has no cancellable work`);
+    if (!entry.cancellable) throw new Error(`Session ${id} has no cancellable work`);
     return structuredClone(entry);
   }
   shutdown(): Promise<void> { this.shutdownCalls += 1; return Promise.resolve(); }
@@ -315,14 +314,14 @@ test("full reconciliation returns to list with the nearest selection and reset v
   assert.match(render(view), /> job-3 /u);
 });
 
-test("cancel key and action label are limited to manager-supported snapshot facts", async () => {
+test("cancel key and action label use only the manager-owned cancellable fact", async () => {
   const supported = [
-    session("job-opening-queued", "opening", "queued"),
-    session("job-queued", "open", "queued"),
-    session("job-running", "open", "running"),
-    session("job-cancelling", "open", "cancelling"),
-    session("job-followup", "open", "completed", { queuedFollowUp: true }),
-    session("job-waiting-followup", "open", "waiting_for_parent", { queuedFollowUp: true }),
+    session("job-opening-queued", "opening", "queued", { cancellable: true }),
+    session("job-queued", "open", "queued", { cancellable: true }),
+    session("job-running", "open", "running", { cancellable: true }),
+    session("job-cancelling", "open", "cancelling", { cancellable: true }),
+    session("job-followup", "open", "completed", { queuedFollowUp: true, cancellable: true }),
+    session("job-waiting-help", "open", "waiting_for_parent", { cancellable: true }),
   ];
   for (const candidate of supported) {
     const manager = new FakeManager([candidate]);
@@ -335,6 +334,7 @@ test("cancel key and action label are limited to manager-supported snapshot fact
   }
 
   const unsupported = [
+    session("job-running-policy-blocked", "open", "running"),
     session("job-waiting", "open", "waiting_for_parent"),
     session("job-idle", "open", "completed"),
     session("job-closed", "closed", "cancelled"),
@@ -355,9 +355,68 @@ test("fake manager rejects unsupported cancellation like the real manager", asyn
   await assert.rejects(manager.cancel("job-waiting"), /no cancellable work/u);
 });
 
+test("real dashboard cancels a capacity-blocked help reply but not normal waiting", async (t) => {
+  const runner = new ControlledSessionRunner();
+  const manager = new SubagentManager({ runner, now: () => 10_000 });
+  const profile: AgentProfile = {
+    name: "reviewer",
+    description: "Reviews code",
+    systemPrompt: "Review carefully.",
+    source: "user",
+  };
+  await manager.enqueue(
+    Array.from({ length: 5 }, (_, index) => ({ task: `Task ${index + 1}`, agent: profile.name, writeAccess: false })),
+    new Map([[profile.name, profile]]),
+    { cwd: "/workspace", parentModel: undefined, thinkingLevel: undefined },
+  );
+  const waitingChild = runner.sessions[0];
+  assert.ok(waitingChild);
+  waitingChild.emit({ type: "report", reportId: "need-help", kind: "help_request", message: "Need input", timestamp: 10_001 });
+  waitingChild.emit({
+    type: "settled",
+    result: {
+      output: "paused",
+      stderr: "",
+      usage: { input: 1, output: 2, cacheRead: 3, cacheWrite: 4, cost: 5, turns: 1 },
+      malformedEventCount: 0,
+    },
+  });
+  await nextTurn();
+
+  const pi = new FakePi();
+  const cleanup = registerSubagentsUi(pi as never, manager);
+  const opening = pi.commands.get("subagents")!("", context(pi));
+  const view = pi.ui.component;
+  assert.ok(view);
+  t.after(async () => {
+    view.dispose();
+    cleanup();
+    await manager.shutdown();
+  });
+  for (let index = 0; index < 4; index += 1) view.handleInput?.("\x1b[B");
+  assert.match(render(view), /> job-1 .*waiting_for_parent/u);
+  assert.equal(manager.get("job-1")?.cancellable, false);
+  assert.doesNotMatch(render(view), /c cancel/u);
+
+  await manager.send("job-1", "Parent answer");
+  assert.equal(manager.get("job-1")?.generation.state, "waiting_for_parent");
+  assert.equal(manager.get("job-1")?.cancellable, true);
+  assert.match(render(view), /c cancel/u);
+  view.handleInput?.("c");
+  await nextTurn();
+
+  assert.equal(manager.get("job-1")?.generation.state, "waiting_for_parent");
+  assert.equal(manager.get("job-1")?.cancellable, false);
+  assert.deepEqual(waitingChild.prompts, ["Task 1"]);
+  assert.doesNotMatch(render(view), /c cancel/u);
+
+  view.handleInput?.("\x1b");
+  await opening;
+});
+
 test("failed cancellation is reported safely and refreshes current sessions", async (t) => {
   const pi = new FakePi();
-  const manager = new FakeManager([session("job-1", "open", "running")]);
+  const manager = new FakeManager([session("job-1", "open", "running", { cancellable: true })]);
   manager.cancelError = new Error("PRIVATE_CANCEL_FAILURE");
   const view = dashboard(manager, pi);
   t.after(() => view.dispose());

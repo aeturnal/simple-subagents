@@ -46,6 +46,7 @@ const session = (overrides: {
   errorMessage?: string;
   queuedFollowUp?: boolean;
   blockedByResult?: boolean;
+  cancellable?: boolean;
   omittedReports?: number;
 } = {}): SubagentSessionSnapshot => {
   const value: SubagentSessionSnapshot = {
@@ -60,6 +61,7 @@ const session = (overrides: {
     omittedReports: 0,
     queuedFollowUp: false,
     blockedByResult: false,
+    cancellable: false,
     generation: {
       number: 2,
       state: "running",

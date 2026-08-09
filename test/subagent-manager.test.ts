@@ -5,7 +5,7 @@ import { SubagentManager } from "../src/subagent-manager.js";
 import { CAPTURED_TEXT_MAX_BYTES, truncateUtf8 } from "../src/output.js";
 import { ControlledSession, ControlledSessionRunner } from "./helpers/controlled-session.ts";
 import type { SessionOpenOptions, SessionRunner } from "../src/session-runner.ts";
-import { REPORT_INBOX_MAX_BYTES, REPORT_MAX_BYTES, type AgentProfile, type JobRequest, type SubagentSession } from "../src/types.ts";
+import { REPORT_INBOX_MAX_BYTES, REPORT_MAX_BYTES, type AgentProfile, type JobRequest, type SubagentSession, type UsageStats } from "../src/types.ts";
 
 const profile: AgentProfile = {
   name: "reviewer",
@@ -682,6 +682,8 @@ test("cancel aborts running work once, retains its slot, and keeps the session o
   for (let index = 0; index < 4; index += 1) runner.resolveOpen(index);
   await flush();
 
+  assert.equal(manager.get("job-1")?.cancellable, true);
+  assert.equal(manager.get("job-5")?.cancellable, true);
   await manager.cancel("job-1");
   await manager.cancel("job-1");
   const first = runner.sessions.find((session) => session.prompts[0] === "Task 1");
@@ -689,6 +691,7 @@ test("cancel aborts running work once, retains its slot, and keeps the session o
   assert.equal(first.abortCalls, 1);
   assert.equal(first.closeCalls, 0);
   assert.equal(manager.get("job-1")?.generation.state, "cancelling");
+  assert.equal(manager.get("job-1")?.cancellable, true);
 
   const fifth = runner.resolveOpen(4);
   await flush();
@@ -708,6 +711,7 @@ test("cancel aborts running work once, retains its slot, and keeps the session o
   assert.equal(manager.get("job-1")?.state, "open");
   assert.equal(manager.get("job-1")?.generation.state, "cancelled");
   assert.equal(manager.get("job-1")?.generation.resultState, "ready");
+  assert.equal(manager.get("job-1")?.cancellable, false);
   assert.equal(manager.collect("job-1").generation.result?.output, "partial result");
   assert.deepEqual(fifth.prompts, ["Task 5"]);
 });
@@ -841,10 +845,12 @@ test("cancel removes a queued follow-up while preserving the ready current resul
   });
   await flush();
 
+  assert.equal(manager.get("job-1")?.cancellable, true);
   await manager.cancel("job-1");
 
   assert.equal(manager.get("job-1")?.state, "open");
   assert.equal(manager.get("job-1")?.generation.state, "completed");
+  assert.equal(manager.get("job-1")?.cancellable, false);
   assert.equal(manager.get("job-1")?.generation.resultState, "ready");
   assert.equal(manager.collect("job-1").generation.result?.output, "first result");
   assert.deepEqual(runner.sessions[0]?.prompts, ["Task 1"]);
@@ -860,6 +866,7 @@ test("cancel removes a generation queued in the scheduler without prompting it",
   for (let index = 0; index < 5; index += 1) runner.resolveOpen(index);
   await enqueued;
 
+  assert.equal(manager.get("job-5")?.cancellable, true);
   await manager.cancel("job-5");
 
   assert.equal(manager.get("job-5")?.state, "open");
@@ -886,6 +893,7 @@ test("cancel rejects an open session with no active or queued work", async () =>
   });
   await flush();
 
+  assert.equal(manager.get("job-1")?.cancellable, false);
   await assert.rejects(manager.cancel("job-1"), /no cancellable work/i);
   assert.equal(manager.get("job-1")?.generation.resultState, "ready");
   assert.equal(runner.sessions[0]?.abortCalls, 0);
@@ -899,6 +907,7 @@ test("open session opening state reserves capacity until its deferred open settl
   const initial = manager.enqueue(requests(8), profiles, defaults);
 
   assert.deepEqual(manager.list().map((session) => session.state), Array(8).fill("opening"));
+  assert.deepEqual(manager.list().map((session) => session.cancellable), Array(8).fill(true));
   await assert.rejects(manager.enqueue(requests(1), profiles, defaults), /eight open sessions/i);
   assert.equal(runner.openCalls.length, 8);
 
@@ -1851,6 +1860,109 @@ test("help request remains in the inbox when later progress exceeds its bound", 
   assert.equal(session?.pendingHelpReportId, undefined);
   assert.equal(session?.reportBytes, 12 * REPORT_MAX_BYTES);
   assert.equal(session?.omittedReports, 2);
+});
+
+test("help resume adds prompt-local telemetry and settled usage to the same generation", async () => {
+  const runner = new ControlledSessionRunner();
+  const manager = new SubagentManager({ runner, now: () => 100 });
+  const observedUsage: UsageStats[] = [];
+  manager.subscribe((sessions) => {
+    const usage = sessions[0]?.generation.usage;
+    if (usage) observedUsage.push(structuredClone(usage));
+  });
+
+  await manager.enqueue(requests(1), profiles, defaults);
+  const child = runner.sessions[0];
+  assert.ok(child);
+  const beforeHelp = { input: 2, output: 3, cacheRead: 5, cacheWrite: 7, cost: 1, turns: 1 };
+  const afterHelp = { input: 11, output: 13, cacheRead: 17, cacheWrite: 19, cost: 2, turns: 2 };
+  const total = { input: 13, output: 16, cacheRead: 22, cacheWrite: 26, cost: 3, turns: 3 };
+  child.emit({ type: "telemetry", usage: beforeHelp, model: "openai/before-help" });
+  child.emit({ type: "report", reportId: "need-guidance", kind: "help_request", message: "Which API?", timestamp: 101 });
+  child.emit({
+    type: "settled",
+    result: { output: "paused", stderr: "", usage: beforeHelp, model: "openai/before-help", malformedEventCount: 0 },
+  });
+  await flush();
+
+  await manager.send("job-1", "Use the stable API");
+  child.emit({ type: "telemetry", usage: afterHelp, model: "openai/after-help" });
+  assert.deepEqual(manager.get("job-1")?.generation.usage, total);
+  child.emit({
+    type: "settled",
+    result: { output: "final answer", stderr: "", usage: afterHelp, model: "openai/after-help", malformedEventCount: 0 },
+  });
+  await flush();
+
+  assert.deepEqual(manager.get("job-1")?.generation.usage, total);
+  const collected = manager.collect("job-1");
+  assert.deepEqual(collected.generation.result?.usage, total);
+  assert.deepEqual(manager.get("job-1")?.generation.usage, total);
+  for (let index = 1; index < observedUsage.length; index += 1) {
+    for (const field of ["input", "output", "cacheRead", "cacheWrite", "cost", "turns"] as const) {
+      assert.ok(observedUsage[index]![field]! >= observedUsage[index - 1]![field]!, `${field} decreased`);
+    }
+  }
+});
+
+test("a rejected help reply retry does not add the pre-help usage twice", async () => {
+  const runner = new HelpReplyRejectOnceRunner();
+  const manager = new SubagentManager({ runner, now: () => 100 });
+
+  await manager.enqueue(requests(1), profiles, defaults);
+  const child = runner.sessions[0];
+  assert.ok(child);
+  const beforeHelp = { input: 2, output: 3, cacheRead: 5, cacheWrite: 7, cost: 1, turns: 1 };
+  const afterHelp = { input: 11, output: 13, cacheRead: 17, cacheWrite: 19, cost: 2, turns: 2 };
+  child.emit({ type: "report", reportId: "need-guidance", kind: "help_request", message: "Which API?", timestamp: 101 });
+  child.emit({ type: "settled", result: { output: "paused", stderr: "", usage: beforeHelp, malformedEventCount: 0 } });
+  await flush();
+
+  await manager.send("job-1", "Parent answer");
+  await flush();
+  assert.deepEqual(manager.get("job-1")?.generation.usage, beforeHelp);
+
+  await manager.send("job-1", "Parent answer");
+  child.emit({ type: "telemetry", usage: afterHelp });
+  child.emit({ type: "settled", result: { output: "done", stderr: "", usage: afterHelp, malformedEventCount: 0 } });
+  await flush();
+
+  assert.deepEqual(manager.get("job-1")?.generation.usage, {
+    input: 13, output: 16, cacheRead: 22, cacheWrite: 26, cost: 3, turns: 3,
+  });
+});
+
+test("a second help cycle carries forward each prior prompt exactly once", async () => {
+  const runner = new ControlledSessionRunner();
+  const manager = new SubagentManager({ runner, now: () => 100 });
+
+  await manager.enqueue(requests(1), profiles, defaults);
+  const child = runner.sessions[0];
+  assert.ok(child);
+  const first = { input: 1, output: 2, cacheRead: 3, cacheWrite: 4, cost: 1, turns: 1 };
+  const second = { input: 5, output: 6, cacheRead: 7, cacheWrite: 8, cost: 2, turns: 2 };
+  const third = { input: 9, output: 10, cacheRead: 11, cacheWrite: 12, cost: 3, turns: 3 };
+  child.emit({ type: "report", reportId: "help-1", kind: "help_request", message: "First question", timestamp: 101 });
+  child.emit({ type: "settled", result: { output: "paused one", stderr: "", usage: first, malformedEventCount: 0 } });
+  await flush();
+
+  await manager.send("job-1", "First answer");
+  child.emit({ type: "telemetry", usage: second });
+  child.emit({ type: "report", reportId: "help-2", kind: "help_request", message: "Second question", timestamp: 102 });
+  child.emit({ type: "settled", result: { output: "paused two", stderr: "", usage: second, malformedEventCount: 0 } });
+  await flush();
+  assert.deepEqual(manager.get("job-1")?.generation.usage, {
+    input: 6, output: 8, cacheRead: 10, cacheWrite: 12, cost: 3, turns: 3,
+  });
+
+  await manager.send("job-1", "Second answer");
+  child.emit({ type: "telemetry", usage: third });
+  child.emit({ type: "settled", result: { output: "done", stderr: "", usage: third, malformedEventCount: 0 } });
+  await flush();
+
+  assert.deepEqual(manager.get("job-1")?.generation.usage, {
+    input: 15, output: 18, cacheRead: 21, cacheWrite: 24, cost: 6, turns: 6,
+  });
 });
 
 test("help reply resumes the same generation after prompt acceptance for follow-up and redirect", async () => {

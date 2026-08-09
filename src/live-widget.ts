@@ -359,6 +359,7 @@ export class LiveSubagentsWidget {
       launchThinkingSource: job.launchThinkingSource,
       queuedFollowUp: false,
       blockedByResult: false,
+      cancellable: false,
     };
   }
 }

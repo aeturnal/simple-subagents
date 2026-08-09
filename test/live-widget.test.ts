@@ -49,6 +49,7 @@ const session = (
     generation: generation(workState, generationOverrides),
     queuedFollowUp: false,
     blockedByResult: false,
+    cancellable: false,
     ...sessionOverrides,
   };
 };

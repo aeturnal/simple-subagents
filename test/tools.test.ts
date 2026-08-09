@@ -438,6 +438,7 @@ test("statusJobs groups a bounded list of safe session projections", async () =>
     launchThinkingSource: "parent",
     queuedFollowUp: false,
     blockedByResult: false,
+    cancellable: false,
   }));
   const manager = { list: () => sessions } as unknown as SubagentManager;
 

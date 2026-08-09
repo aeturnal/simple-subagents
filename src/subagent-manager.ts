@@ -12,6 +12,7 @@ import {
   type SubagentGeneration,
   type SubagentReport,
   type SubagentSession,
+  type UsageStats,
   type WorkState,
 } from "./types.js";
 
@@ -68,6 +69,7 @@ interface InternalSession {
   helpReply?: string;
   helpReportId?: string;
   helpQuestion?: string;
+  helpResumeUsage?: UsageStats;
   generationPrompt?: string;
   partialResult?: SessionResult;
   cancellation?: Promise<void>;
@@ -84,6 +86,7 @@ export interface SubagentSessionSnapshot extends Omit<SubagentSession, "generati
   generation: SubagentGenerationSnapshot;
   queuedFollowUp: boolean;
   blockedByResult: boolean;
+  cancellable: boolean;
 }
 
 export type SubagentManagerEvent = { type: "report_added"; report: SubagentReport };
@@ -583,6 +586,9 @@ export class SubagentManager {
     const answeredHelpQuestion = resumingHelp ? session.pendingHelpQuestion : undefined;
     const prompt = resumingHelp ? entry.helpReply! : entry.generationPrompt ?? session.request.task;
     entry.generationPrompt = undefined;
+    if (resumingHelp && entry.helpResumeUsage === undefined) {
+      entry.helpResumeUsage = structuredClone(generation.usage);
+    }
     if (entry.helpReportId === answeredHelpReportId) {
       entry.helpReportId = undefined;
       entry.helpQuestion = undefined;
@@ -590,6 +596,9 @@ export class SubagentManager {
     generation.state = "running";
     generation.startedAt ??= this.now();
     entry.partialResult = this.emptyPartialResult();
+    if (resumingHelp && entry.helpResumeUsage) {
+      entry.partialResult.usage = structuredClone(entry.helpResumeUsage);
+    }
     this.notify();
     try {
       await running.prompt(prompt);
@@ -646,7 +655,7 @@ export class SubagentManager {
     }
     if (event.type === "telemetry") {
       const partial = entry.partialResult ?? this.emptyPartialResult();
-      partial.usage = structuredClone(event.usage);
+      partial.usage = this.totalHelpResumeUsage(entry, event.usage);
       partial.model = event.model === undefined ? undefined : truncateUtf8(event.model, CAPTURED_TEXT_MAX_BYTES).text;
       entry.session.generation.usage = structuredClone(partial.usage);
       entry.session.generation.reportedModel = partial.model;
@@ -656,7 +665,17 @@ export class SubagentManager {
     }
     if (event.type !== "settled" || !this.releaseActiveSlot(entry)) return;
 
+    const settledResult = structuredClone({
+      ...event.result,
+      usage: this.totalHelpResumeUsage(entry, event.result.usage),
+    });
     if (entry.helpReportId !== undefined && entry.session.generation.state !== "cancelling") {
+      entry.session.generation.usage = structuredClone(settledResult.usage);
+      entry.session.generation.reportedModel = settledResult.model === undefined
+        ? undefined
+        : truncateUtf8(settledResult.model, CAPTURED_TEXT_MAX_BYTES).text;
+      entry.partialResult = settledResult;
+      entry.helpResumeUsage = undefined;
       entry.session.pendingHelpReportId = entry.helpReportId;
       entry.session.pendingHelpQuestion = entry.helpQuestion;
       entry.session.generation.state = "waiting_for_parent";
@@ -669,7 +688,8 @@ export class SubagentManager {
 
     entry.helpReportId = undefined;
     entry.helpQuestion = undefined;
-    entry.session.generation.result = structuredClone(event.result);
+    entry.session.generation.result = settledResult;
+    entry.helpResumeUsage = undefined;
     entry.session.generation.usage = structuredClone(entry.session.generation.result.usage);
     entry.session.generation.reportedModel = entry.session.generation.result.model === undefined
       ? undefined
@@ -709,6 +729,19 @@ export class SubagentManager {
       stderr: "",
       usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0, turns: 0 },
       malformedEventCount: 0,
+    };
+  }
+
+  private totalHelpResumeUsage(entry: InternalSession, promptUsage: UsageStats): UsageStats {
+    const baseline = entry.helpResumeUsage;
+    if (!baseline) return structuredClone(promptUsage);
+    return {
+      input: baseline.input + promptUsage.input,
+      output: baseline.output + promptUsage.output,
+      cacheRead: baseline.cacheRead + promptUsage.cacheRead,
+      cacheWrite: baseline.cacheWrite + promptUsage.cacheWrite,
+      cost: baseline.cost + promptUsage.cost,
+      turns: baseline.turns + promptUsage.turns,
     };
   }
 
@@ -860,6 +893,7 @@ export class SubagentManager {
   private clearHelp(entry: InternalSession): void {
     entry.helpReply = undefined;
     entry.helpReportId = undefined;
+    entry.helpResumeUsage = undefined;
     entry.helpQuestion = undefined;
     entry.session.pendingHelpReportId = undefined;
     entry.session.pendingHelpQuestion = undefined;
@@ -893,6 +927,7 @@ export class SubagentManager {
         createdAt: this.now(),
       };
       entry.partialResult = undefined;
+      entry.helpResumeUsage = undefined;
       entry.session.errorMessage = undefined;
       entry.generationPrompt = entry.queuedFollowUp;
       entry.queuedFollowUp = undefined;
@@ -1032,6 +1067,16 @@ export class SubagentManager {
     }
   }
 
+  private cancellable(entry: InternalSession): boolean {
+    if (entry.session.state !== "opening" && entry.session.state !== "open") return false;
+    const generation = entry.session.generation;
+    if (generation.state === "cancelling") return true;
+    if (this.activeIds.has(entry.session.id)) return generation.state === "running" && entry.running !== undefined;
+    if (entry.helpReply !== undefined && generation.state === "waiting_for_parent") return true;
+    if (entry.queuedFollowUp !== undefined) return true;
+    return generation.state === "queued";
+  }
+
   private snapshot(entry: InternalSession): SubagentSessionSnapshot {
     const { result: _result, ...generation } = entry.session.generation;
     return structuredClone({
@@ -1039,6 +1084,7 @@ export class SubagentManager {
       generation,
       queuedFollowUp: entry.queuedFollowUp !== undefined,
       blockedByResult: entry.queuedFollowUp !== undefined && entry.session.generation.resultState === "ready",
+      cancellable: this.cancellable(entry),
     });
   }
 }

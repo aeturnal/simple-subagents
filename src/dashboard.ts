@@ -21,7 +21,7 @@ type SessionRecord = {
 type ListRecord = { kind: "heading"; label: string } | SessionRecord;
 
 const renderFingerprint = (sessions: readonly SubagentSessionSnapshot[]): string =>
-  JSON.stringify(sessions.map((session) => projectJobStatus(session, 0)));
+  JSON.stringify(sessions.map((session) => [projectJobStatus(session, 0), session.cancellable]));
 
 const durationText = (durationMs: number): string => {
   const seconds = Math.floor(Math.max(0, durationMs) / 1_000);
@@ -37,9 +37,7 @@ const workText = (status: JobStatus): string => {
 const isActiveWork = (state: WorkState | undefined): boolean =>
   state === "queued" || state === "running" || state === "cancelling";
 
-const canCancel = (session: Readonly<SubagentSessionSnapshot>): boolean =>
-  (session.state === "opening" || session.state === "open")
-  && (isActiveWork(session.generation.state) || session.queuedFollowUp);
+const canCancel = (session: Readonly<SubagentSessionSnapshot>): boolean => session.cancellable;
 
 const sectionLabel = (record: SessionRecord): string => {
   if (record.session.state === "opening" || record.session.state === "closing" || isActiveWork(record.status.workState)) return "ACTIVE";
