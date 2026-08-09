@@ -17,6 +17,7 @@ import {
   REPORT_INBOX_MAX_ITEMS,
   REPORT_MAX_BYTES,
   RESULT_PREVIEW_MAX_BYTES,
+  SESSION_TOMBSTONE_MAX_ITEMS,
   STATUS_ACTIVITY_LIMIT,
   STATUS_ACTIVITY_MAX_BYTES,
   TASK_MAX_BYTES,
@@ -206,6 +207,7 @@ export class SubagentManager {
   private readonly sessions = new Map<string, InternalSession>();
   private readonly subscribers = new Set<(sessions: readonly SubagentSessionSnapshot[]) => void>();
   private readonly eventSubscribers = new Set<(event: SubagentManagerEvent) => void>();
+  private readonly tombstoneProtections = new Map<string, number>();
   private readonly readyQueue: string[] = [];
   private readonly followUpQueue: string[] = [];
   private readonly activeIds = new Set<string>();
@@ -215,6 +217,10 @@ export class SubagentManager {
   private closeAllPromise?: Promise<void>;
   private shutdownPromise?: Promise<void>;
   private closingAll = false;
+  private notifying = false;
+  private notificationPending = false;
+  private pruning = false;
+  private prunePending = false;
 
   constructor(options: {
     runner: SessionRunner;
@@ -344,13 +350,19 @@ export class SubagentManager {
       );
     }
     if (selected.length > 0) this.notify();
-    return selected.map(({ report }) => structuredClone(report));
+    const reports = selected.map(({ report }) => structuredClone(report));
+    this.requestTombstonePrune();
+    return reports;
   }
 
   close(id: string): Promise<SubagentSessionSnapshot> {
     const entry = this.sessions.get(id);
     if (!entry) return Promise.reject(new Error(`Unknown subagent session: ${id}`));
-    if (entry.session.state === "closed") return Promise.resolve(this.snapshot(entry));
+    if (entry.session.state === "closed") {
+      const closed = this.snapshot(entry);
+      this.requestTombstonePrune();
+      return Promise.resolve(closed);
+    }
     if (entry.closePromise) return entry.closePromise;
     if (entry.session.state === "failed") return Promise.reject(new Error(`Session ${id} is failed and cannot be closed`));
 
@@ -511,6 +523,7 @@ export class SubagentManager {
     entry.session.generation.result = undefined;
     this.pump();
     this.notify();
+    this.requestTombstonePrune();
     return collected;
   }
 
@@ -522,6 +535,7 @@ export class SubagentManager {
     const discarded = this.snapshot(entry);
     this.pump();
     this.notify();
+    this.requestTombstonePrune();
     return discarded;
   }
 
@@ -550,16 +564,21 @@ export class SubagentManager {
       this.requireSession(id);
     }
 
+    const releaseTombstones = this.protectTombstones(options.ids);
     const startedAt = this.now();
     const work = this.waitSnapshots(options.ids);
     if (this.waitSatisfied(work, options.until)) {
-      return this.waitResult("completed", options, startedAt, work);
+      const result = this.waitResult("completed", options, startedAt, work);
+      releaseTombstones();
+      return result;
     }
     if (options.signal?.aborted) {
-      return this.waitResult("aborted", options, startedAt, work);
+      const result = this.waitResult("aborted", options, startedAt, work);
+      releaseTombstones();
+      return result;
     }
 
-    return new Promise<WaitResult>((resolve) => {
+    return new Promise<WaitResult>((resolve, reject) => {
       let settled = false;
       let timer: unknown;
       let hasTimer = false;
@@ -580,6 +599,7 @@ export class SubagentManager {
           abortSubscribed = false;
           options.signal?.removeEventListener("abort", onAbort);
         }
+        releaseTombstones();
       };
 
       settle = (outcome, observed?: readonly SubagentSessionSnapshot[]) => {
@@ -591,26 +611,31 @@ export class SubagentManager {
         resolve(this.waitResult(outcome, options, startedAt, current));
       };
 
-      unsubscribe = this.subscribe((sessions) => settle("completed", sessions));
-      if (settled) {
+      try {
+        unsubscribe = this.subscribe((sessions) => settle("completed", sessions));
+        if (settled) {
+          cleanup();
+          return;
+        }
+        if (options.signal?.aborted) {
+          settle("aborted");
+          return;
+        }
+        if (options.signal) {
+          abortSubscribed = true;
+          options.signal.addEventListener("abort", onAbort, { once: true });
+        }
+        if (settled) {
+          cleanup();
+          return;
+        }
+        timer = this.setTimer(() => settle("timed_out"), options.timeoutMs);
+        hasTimer = true;
+        if (settled) cleanup();
+      } catch (error) {
         cleanup();
-        return;
+        reject(error);
       }
-      if (options.signal?.aborted) {
-        settle("aborted");
-        return;
-      }
-      if (options.signal) {
-        abortSubscribed = true;
-        options.signal.addEventListener("abort", onAbort, { once: true });
-      }
-      if (settled) {
-        cleanup();
-        return;
-      }
-      timer = this.setTimer(() => settle("timed_out"), options.timeoutMs);
-      hasTimer = true;
-      if (settled) cleanup();
     });
   }
 
@@ -679,6 +704,7 @@ export class SubagentManager {
           () => {
             entry.childPotentiallyLive = false;
             this.notify();
+            this.requestTombstonePrune();
           },
           () => {
             // A rejected observation cannot prove that the child exited.
@@ -698,6 +724,7 @@ export class SubagentManager {
     }
     this.pump();
     this.notify();
+    this.requestTombstonePrune();
   }
 
   private pump(): void {
@@ -859,6 +886,7 @@ export class SubagentManager {
       this.releaseActiveSlot(entry);
       this.pump();
       this.notify();
+      this.requestTombstonePrune();
       return;
     }
     if (entry.session.state === "closing") {
@@ -971,6 +999,7 @@ export class SubagentManager {
     this.releaseActiveSlot(entry);
     this.pump();
     this.notify();
+    this.requestTombstonePrune();
   }
 
   private emitSessionFailed(entry: InternalSession): void {
@@ -1052,9 +1081,10 @@ export class SubagentManager {
     entry.session.state = "closed";
     this.releaseActiveSlot(entry);
     const closed = this.snapshot(entry);
-    entry.resolveClose?.(closed);
     this.pump();
     this.notify();
+    this.requestTombstonePrune();
+    entry.resolveClose?.(closed);
   }
 
   private failClose(entry: InternalSession, error: unknown): void {
@@ -1079,9 +1109,10 @@ export class SubagentManager {
     entry.session.failedAt = this.now();
     entry.session.errorMessage = this.normalizeFailure(error).text;
     if (!entry.childPotentiallyLive) this.releaseActiveSlot(entry);
-    entry.rejectClose?.(error);
     this.pump();
     this.notify();
+    this.requestTombstonePrune();
+    entry.rejectClose?.(error);
   }
 
   private clearHelp(entry: InternalSession): void {
@@ -1151,6 +1182,53 @@ export class SubagentManager {
       if (entry.session.state === "opening" || entry.session.state === "closing" || entry.childPotentiallyLive) count += 1;
     }
     return count;
+  }
+
+  private protectTombstones(ids: readonly string[]): () => void {
+    for (const id of ids) {
+      this.tombstoneProtections.set(id, (this.tombstoneProtections.get(id) ?? 0) + 1);
+    }
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      for (const id of ids) {
+        const count = this.tombstoneProtections.get(id) ?? 0;
+        if (count <= 1) this.tombstoneProtections.delete(id);
+        else this.tombstoneProtections.set(id, count - 1);
+      }
+      this.requestTombstonePrune();
+    };
+  }
+
+  private requestTombstonePrune(): void {
+    this.prunePending = true;
+    this.flushTombstonePrune();
+  }
+
+  private flushTombstonePrune(): void {
+    if (this.notifying || this.pruning) return;
+    this.pruning = true;
+    try {
+      while (this.prunePending) {
+        this.prunePending = false;
+        const tombstones = [...this.sessions.values()].filter((entry) =>
+          !entry.childPotentiallyLive && (entry.session.state === "closed" || entry.session.state === "failed")
+        );
+        let excess = tombstones.length - SESSION_TOMBSTONE_MAX_ITEMS;
+        let removed = false;
+        for (const entry of tombstones) {
+          if (excess <= 0) break;
+          if (this.tombstoneProtections.has(entry.session.id)) continue;
+          this.sessions.delete(entry.session.id);
+          excess -= 1;
+          removed = true;
+        }
+        if (removed) this.notify();
+      }
+    } finally {
+      this.pruning = false;
+    }
   }
 
   private waitForNoOpenChildren(): Promise<void> {
@@ -1287,14 +1365,26 @@ export class SubagentManager {
   }
 
   private notify(): void {
-    const sessions = this.list();
-    for (const listener of this.subscribers) {
-      try {
-        listener(structuredClone(sessions));
-      } catch {
-        // A listener cannot disrupt the manager or later listeners.
+    this.notificationPending = true;
+    if (this.notifying) return;
+
+    this.notifying = true;
+    try {
+      while (this.notificationPending) {
+        this.notificationPending = false;
+        const sessions = this.list();
+        for (const listener of this.subscribers) {
+          try {
+            listener(structuredClone(sessions));
+          } catch {
+            // A listener cannot disrupt the manager or later listeners.
+          }
+        }
       }
+    } finally {
+      this.notifying = false;
     }
+    this.flushTombstonePrune();
   }
 
   private cancellable(entry: InternalSession): boolean {

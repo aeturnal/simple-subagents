@@ -10,6 +10,8 @@ export type WorkState = "queued" | "running" | "cancelling" | "completed" | "wai
 export type ResultState = "none" | "ready" | "collected" | "discarded";
 export type AccessMode = "read-only" | "write";
 export type ReportKind = "progress" | "help_request";
+/** Maximum recent non-live closed or failed session records retained by the manager. */
+export const SESSION_TOMBSTONE_MAX_ITEMS = 64;
 export const TASK_MAX_BYTES = 32 * 1024;
 export const REPORT_MAX_BYTES = 4 * 1024;
 export const REPORT_ID_MAX_BYTES = 256;

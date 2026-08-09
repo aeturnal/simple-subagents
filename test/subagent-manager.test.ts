@@ -14,6 +14,7 @@ import {
   REPORT_INBOX_MAX_ITEMS,
   REPORT_MAX_BYTES,
   REPORT_RECORD_FIXED_BYTES,
+  SESSION_TOMBSTONE_MAX_ITEMS,
   TASK_MAX_BYTES,
   type AgentProfile,
   type JobRequest,
@@ -1391,6 +1392,184 @@ test("rejected redirect leaves running work unchanged", async () => {
     startedAt: 100,
   });
   assert.equal(manager.get("job-1")?.request.task, "Task 1");
+});
+
+test("sequential closes retain only the newest bounded tombstones without reusing IDs or capacity", async () => {
+  const runner = new ControlledSessionRunner();
+  const manager = new SubagentManager({ runner });
+  const total = SESSION_TOMBSTONE_MAX_ITEMS + 3;
+
+  for (let index = 1; index <= total; index += 1) {
+    const [opened] = await manager.enqueue(requests(1), profiles, defaults);
+    assert.equal(opened?.id, `job-${index}`);
+    const closed = await manager.close(opened!.id);
+    assert.equal(closed.id, `job-${index}`);
+    assert.equal(closed.state, "closed");
+  }
+
+  assert.equal(manager.list().length, SESSION_TOMBSTONE_MAX_ITEMS);
+  assert.equal(manager.get("job-3"), undefined);
+  assert.equal(manager.get("job-4")?.state, "closed");
+  assert.equal(manager.get(`job-${total}`)?.state, "closed");
+  await assert.rejects(manager.close("job-1"), /Unknown subagent session: job-1/u);
+
+  const retained = await manager.close(`job-${total}`);
+  assert.equal(retained.id, `job-${total}`);
+  assert.equal(runner.sessions.at(-1)?.closeCalls, 1);
+
+  const replacements = await manager.enqueue(requests(8), profiles, defaults);
+  assert.deepEqual(
+    replacements.map((session) => session.id),
+    Array.from({ length: 8 }, (_, index) => `job-${total + index + 1}`),
+  );
+  assert.equal(manager.list().length, SESSION_TOMBSTONE_MAX_ITEMS + 8);
+  await manager.closeAll();
+
+  assert.equal(manager.list().length, SESSION_TOMBSTONE_MAX_ITEMS);
+  assert.equal(manager.hasOpenChildren(), false);
+  assert.ok(runner.sessions.every((session) => session.closeCalls === 1));
+});
+
+test("dead failures retain bounded reports and partial results only for the newest tombstones", async () => {
+  const runner = new ControlledSessionRunner();
+  const manager = new SubagentManager({ runner });
+  const total = SESSION_TOMBSTONE_MAX_ITEMS + 2;
+
+  for (let index = 1; index <= total; index += 1) {
+    const [opened] = await manager.enqueue(
+      [{ task: `Failure ${index}`, agent: profile.name, writeAccess: false }],
+      profiles,
+      defaults,
+    );
+    const child = runner.sessions[index - 1];
+    assert.ok(opened && child);
+    child.emit({
+      type: "report",
+      reportId: `report-${index}`,
+      kind: "progress",
+      message: `partial report ${index}`,
+      timestamp: index,
+    });
+    child.emit({ type: "output", text: `partial result ${index}` });
+    child.exit({ exitCode: 1, expected: false, error: `failure ${index}`, stderr: `stderr ${index}` });
+    await flush();
+  }
+
+  assert.equal(manager.list().length, SESSION_TOMBSTONE_MAX_ITEMS);
+  assert.equal(manager.get("job-2"), undefined);
+  assert.equal(manager.get("job-3")?.reports[0]?.message, "partial report 3");
+  const newest = manager.get(`job-${total}`);
+  assert.equal(newest?.state, "failed");
+  assert.equal(newest?.generation.resultState, "ready");
+  assert.equal(newest?.reports[0]?.message, `partial report ${total}`);
+  assert.equal(manager.collect(`job-${total}`).generation.result?.output, `partial result ${total}`);
+  assert.equal(manager.list().length, SESSION_TOMBSTONE_MAX_ITEMS);
+  assert.equal(manager.hasOpenChildren(), false);
+  assert.ok(runner.sessions.every((session) => session.closeCalls === 0));
+});
+
+test("an old close returns its snapshot before eviction at the tombstone boundary", async () => {
+  const runner = new ControlledSessionRunner();
+  const manager = new SubagentManager({ runner });
+  const [oldest] = await manager.enqueue(requests(1), profiles, defaults);
+  assert.ok(oldest);
+
+  for (let index = 0; index < SESSION_TOMBSTONE_MAX_ITEMS; index += 1) {
+    const [opened] = await manager.enqueue(requests(1), profiles, defaults);
+    await manager.close(opened!.id);
+  }
+
+  const closed = await manager.close(oldest.id);
+
+  assert.equal(closed.id, oldest.id);
+  assert.equal(closed.state, "closed");
+  assert.equal(manager.get(oldest.id), undefined);
+  assert.equal(manager.list().length, SESSION_TOMBSTONE_MAX_ITEMS);
+  assert.equal(runner.sessions[0]?.closeCalls, 1);
+});
+
+test("wait protects an eviction-boundary ID through throwing and reentrant terminal subscribers", async () => {
+  const runner = new ControlledSessionRunner();
+  const manager = new SubagentManager({ runner });
+  const [oldest] = await manager.enqueue(requests(1), profiles, defaults);
+  assert.ok(oldest);
+
+  for (let index = 0; index < SESSION_TOMBSTONE_MAX_ITEMS; index += 1) {
+    const [opened] = await manager.enqueue(requests(1), profiles, defaults);
+    await manager.close(opened!.id);
+  }
+
+  const observed: string[] = [];
+  let reentered = false;
+  manager.subscribe((sessions) => {
+    if (sessions.find((session) => session.id === oldest.id)?.state === "failed") {
+      throw new Error("terminal subscriber failed");
+    }
+  });
+  manager.subscribe((sessions) => {
+    if (reentered || sessions.find((session) => session.id === oldest.id)?.state !== "failed") return;
+    reentered = true;
+    void manager.close("job-2");
+  });
+  manager.subscribe((sessions) => {
+    const target = sessions.find((session) => session.id === oldest.id);
+    if (target?.state === "failed") observed.push("failed");
+    else if (!target && observed.at(-1) === "failed") observed.push("removed");
+  });
+
+  const waiting = manager.waitFor({ ids: [oldest.id], until: "all", timeoutMs: 1_000 });
+  runner.sessions[0]?.exit({ exitCode: 1, expected: false, error: "oldest failed", stderr: "" });
+  const result = await waiting;
+
+  assert.equal(result.outcome, "completed");
+  assert.deepEqual(result.jobs, [{
+    id: oldest.id,
+    generation: 1,
+    state: "failed",
+    resultReady: true,
+    queuedFollowUp: false,
+    blockedByResult: false,
+  }]);
+  assert.deepEqual(observed, ["failed", "removed"]);
+  assert.equal(manager.get(oldest.id), undefined);
+  assert.equal(manager.list().length, SESSION_TOMBSTONE_MAX_ITEMS);
+  assert.equal(manager.hasOpenChildren(), false);
+});
+
+test("a wait-protected terminal tombstone does not let later closed records exceed the global bound", async () => {
+  const runner = new ControlledSessionRunner();
+  const manager = new SubagentManager({ runner });
+  const [oldest, blocker] = await manager.enqueue(requests(2), profiles, defaults);
+  assert.ok(oldest && blocker);
+
+  for (let index = 0; index < SESSION_TOMBSTONE_MAX_ITEMS; index += 1) {
+    const [opened] = await manager.enqueue(requests(1), profiles, defaults);
+    await manager.close(opened!.id);
+  }
+
+  let resolved = false;
+  const waiting = manager.waitFor({ ids: [oldest.id, blocker.id], until: "all", timeoutMs: 1_000 });
+  void waiting.then(() => { resolved = true; });
+  runner.sessions[0]?.exit({ exitCode: 1, expected: false, error: "oldest failed", stderr: "" });
+  await flush();
+  assert.equal(resolved, false);
+  assert.equal(manager.get(oldest.id)?.state, "failed");
+
+  for (let index = 0; index < 10; index += 1) {
+    const [opened] = await manager.enqueue(requests(1), profiles, defaults);
+    await manager.close(opened!.id);
+    assert.ok(manager.list().length <= SESSION_TOMBSTONE_MAX_ITEMS + 1);
+  }
+
+  runner.sessions[1]?.exit({ exitCode: 1, expected: false, error: "blocker failed", stderr: "" });
+  const result = await waiting;
+
+  assert.deepEqual(result.jobs.map((job) => [job.id, job.state]), [
+    [oldest.id, "failed"],
+    [blocker.id, "failed"],
+  ]);
+  assert.equal(manager.list().length, SESSION_TOMBSTONE_MAX_ITEMS);
+  assert.equal(manager.hasOpenChildren(), false);
 });
 
 test("explicit close of an open session with a failed generation closes the session", async () => {
