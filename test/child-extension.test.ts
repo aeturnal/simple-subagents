@@ -22,6 +22,7 @@ test("child extension exposes only the controlled report tool and shutdown comma
   assert.deepEqual([...pi.commands.keys()], ["simple-subagent-shutdown"]);
   const report = pi.tools.get("subagent_report");
   assert.ok(report);
+  assert.equal(report.description, "Use subagent_report with kind=progress only at meaningful milestones, not routine chatter; when blocked, call kind=help_request alone, then stop/settle; do not combine help with other tool calls.");
   assert.equal(Check(report.parameters, { kind: "progress", message: "working" }), true);
   assert.equal(Check(report.parameters, { kind: "progress", message: "x".repeat(REPORT_MAX_BYTES + 1) }), false);
   assert.equal(Check(report.parameters, { kind: "progress", message: "working", extra: true }), false);

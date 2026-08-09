@@ -31,6 +31,12 @@ const SESSION_CHANNEL_FAILURE_MESSAGE = "Child Pi RPC channel failed";
 /** Includes room for a 50 KiB assistant message, bounded diagnostic metadata, and its JSONL envelope. */
 const RPC_WIRE_RECORD_MAX_BYTES = 128 * 1024;
 const SAFE_TOOL_NAMES = new Set(["read", "grep", "find", "ls", "bash", "edit", "write", "subagent_report"]);
+const CHILD_REPORTING_GUIDANCE = [
+  "Child reporting protocol:",
+  "- Use subagent_report with kind=progress only at meaningful milestones, not routine chatter.",
+  "- When blocked, call subagent_report with kind=help_request alone, then stop/settle.",
+  "- Do not combine a help_request with other tool calls.",
+].join("\n");
 let nextCommandId = 0;
 
 const hashedReportId = (reportId: string): string =>
@@ -304,15 +310,13 @@ const getPiInvocation = (args: string[], fileExists: (path: string) => boolean):
   return { command: "pi", args };
 };
 
-const writePrompt = (profile: AgentProfile): { dir: string; path: string } | undefined => {
-  if (!profile.systemPrompt.trim()) return undefined;
-
+const writePrompt = (profile: AgentProfile): { dir: string; path: string } => {
   let dir: string | undefined;
   try {
     dir = mkdtempSync(join(tmpdir(), "simple-subagents-"));
     const safeName = profile.name.replace(/[^\w.-]+/g, "_");
     const path = join(dir, `prompt-${safeName}.md`);
-    writeFileSync(path, profile.systemPrompt, { encoding: "utf8", mode: 0o600 });
+    writeFileSync(path, `${profile.systemPrompt}\n\n${CHILD_REPORTING_GUIDANCE}`, { encoding: "utf8", mode: 0o600 });
     return { dir, path };
   } catch (error) {
     if (dir) {

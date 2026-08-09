@@ -78,6 +78,13 @@ class FakeChildProcess extends EventEmitter {
   }
 }
 
+const CHILD_REPORTING_GUIDANCE = [
+  "Child reporting protocol:",
+  "- Use subagent_report with kind=progress only at meaningful milestones, not routine chatter.",
+  "- When blocked, call subagent_report with kind=help_request alone, then stop/settle.",
+  "- Do not combine a help_request with other tool calls.",
+].join("\n");
+
 const profile = (overrides: Partial<AgentProfile> = {}): AgentProfile => ({
   name: "reviewer",
   description: "Reviews code",
@@ -156,7 +163,7 @@ test("opens an isolated RPC child only after get_state readiness succeeds", asyn
 
   const promptPath = argumentValue(child.args, "--append-system-prompt");
   assert.ok(promptPath);
-  assert.equal(readFileSync(promptPath, "utf8"), "Review carefully.");
+  assert.equal(readFileSync(promptPath, "utf8"), `Review carefully.\n\n${CHILD_REPORTING_GUIDANCE}`);
   assert.equal(existsSync(promptPath), true);
   assert.equal(opened, false);
 
@@ -175,6 +182,54 @@ test("opens an isolated RPC child only after get_state readiness succeeds", asyn
   assert.equal(opened, true);
   assert.equal(existsSync(promptPath), false);
   assertSessionListenerCounts(child, 1);
+});
+
+test("appends fixed reporting guidance once for named and generic profiles", async () => {
+  const children = [new FakeChildProcess(), new FakeChildProcess()];
+  const spawnedChildren: FakeChildProcess[] = [];
+  const prompts = [
+    "  Named profile instructions exactly.\n",
+    "You are a helpful coding agent.",
+  ];
+  const profiles = [
+    profile({ name: "named", systemPrompt: prompts[0] }),
+    profile({ name: "generic", systemPrompt: prompts[1] }),
+  ];
+  const runner = new PiRpcSessionRunner({
+    spawnProcess(_command, args) {
+      const child = children.shift();
+      assert.ok(child);
+      spawnedChildren.push(child);
+      child.args = [...args];
+      return child;
+    },
+  });
+
+  for (const [index, selectedProfile] of profiles.entries()) {
+    const opening = runner.open(openOptions({ profile: selectedProfile }));
+    const child = spawnedChildren[index];
+    assert.ok(child);
+    const promptPath = argumentValue(child.args, "--append-system-prompt");
+    assert.ok(promptPath);
+    assert.equal(readFileSync(promptPath, "utf8"), `${prompts[index]}\n\n${CHILD_REPORTING_GUIDANCE}`);
+    assert.equal((child.args.filter((arg) => arg === "--append-system-prompt")).length, 1);
+
+    child.stdout.emit("data", Buffer.from('{"id":"readiness","type":"response","command":"get_state","success":true}\n'));
+    const session = await opening;
+    const followUp = session.prompt("Continue");
+    const command = JSON.parse(child.stdin.writes[1] ?? "") as { id: string; type: string };
+    assert.equal(command.type, "prompt");
+    child.stdout.emit("data", Buffer.from(`${JSON.stringify({
+      id: command.id,
+      type: "response",
+      command: "prompt",
+      success: true,
+    })}\n`));
+    await followUp;
+    assert.equal((child.args.filter((arg) => arg === "--append-system-prompt")).length, 1);
+    child.close(0);
+    await session.closed;
+  }
 });
 
 test("uses PATH pi without a missing current script path", async () => {

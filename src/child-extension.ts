@@ -13,7 +13,7 @@ export default function registerChildExtension(pi: ExtensionAPI): void {
   pi.registerTool({
     name: "subagent_report",
     label: "Subagent Report",
-    description: "Report progress or request help from the parent.",
+    description: "Use subagent_report with kind=progress only at meaningful milestones, not routine chatter; when blocked, call kind=help_request alone, then stop/settle; do not combine help with other tool calls.",
     parameters: ReportParams,
     execute: async (_id, input) => {
       const message = truncateUtf8(input.message, REPORT_MAX_BYTES).text;
