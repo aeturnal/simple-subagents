@@ -141,12 +141,14 @@ const projectSessionStatus = (session: Readonly<SubagentSessionSnapshot>, now: n
     const summary = boundedPreview(item.text);
     return summary ? [{ timestamp: item.timestamp, kind: item.type, summary }] : [];
   });
-  const reportActivity = session.reports.map((report): StatusActivity => ({
-    timestamp: report.timestamp,
-    kind: report.kind === "help_request" ? "help" : "progress",
-    // Report bodies belong to subagent_inbox, not status.
-    summary: report.kind === "help_request" ? "Help requested" : "Progress reported",
-  }));
+  const reportActivity = session.reports
+    .filter((report) => report.generation === generation?.number)
+    .map((report): StatusActivity => ({
+      timestamp: report.timestamp,
+      kind: report.kind === "help_request" ? "help" : "progress",
+      // Report bodies belong to subagent_inbox, not status.
+      summary: report.kind === "help_request" ? "Help requested" : "Progress reported",
+    }));
   const recentActivity = [...safeActivity, ...reportActivity]
     .sort((left, right) => left.timestamp - right.timestamp)
     .slice(-STATUS_ACTIVITY_LIMIT);

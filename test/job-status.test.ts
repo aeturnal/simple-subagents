@@ -131,6 +131,30 @@ test("merges safe generation activity with report summaries chronologically and 
   assert.doesNotMatch(JSON.stringify(status), /PRIVATE_REPORT/u);
 });
 
+test("filters report activity to the current generation while retaining all unread reports", () => {
+  const status = projectJobStatus(session({
+    reports: [
+      { sessionId: "session-1", generation: 1, reportId: "old-progress", kind: "progress", message: "PRIVATE_OLD_REPORT", timestamp: 2_100 },
+      { sessionId: "session-1", generation: 2, reportId: "current-progress", kind: "progress", message: "PRIVATE_CURRENT_REPORT", timestamp: 2_200 },
+    ],
+    omittedReports: 3,
+    pendingHelpQuestion: "Current help remains pending",
+    generation: {
+      number: 2,
+      activity: [{ type: "model", text: "Current generation activity", timestamp: 2_300 }],
+    },
+  }), 6_000);
+
+  assert.equal(status.unreadReportCount, 2);
+  assert.equal(status.omittedReports, 3);
+  assert.equal(status.pendingHelpQuestion, "Current help remains pending");
+  assert.deepEqual(status.recentActivity, [
+    { timestamp: 2_200, kind: "progress", summary: "Progress reported" },
+    { timestamp: 2_300, kind: "model", summary: "Current generation activity" },
+  ]);
+  assert.doesNotMatch(JSON.stringify(status), /PRIVATE_(?:OLD|CURRENT)_REPORT/u);
+});
+
 test("projects safe session telemetry, queue barriers, and report omissions without report text", () => {
   const status = projectJobStatus(session({
     queuedFollowUp: true,
