@@ -134,26 +134,89 @@ test("opens an isolated RPC child only after get_state readiness succeeds", asyn
   assertSessionListenerCounts(child, 1);
 });
 
-test("rejects opening when get_state readiness times out", async () => {
+test("readiness timeout tracks a TERM/KILL-resistant child until its later close", async () => {
   const child = new FakeChildProcess();
-  let timeout: (() => void) | undefined;
-  let timeoutDelay: number | undefined;
+  const timers: Array<{ callback: () => void; delay: number; cleared: boolean }> = [];
   const runner = new PiRpcSessionRunner({
     spawnProcess: () => child,
     setTimer(callback, delay) {
-      timeout = callback;
-      timeoutDelay = delay;
-      return "readiness-timeout";
+      const timer = { callback, delay, cleared: false };
+      timers.push(timer);
+      return timer;
     },
-    clearTimer() {},
+    clearTimer(timer) {
+      (timer as { cleared: boolean }).cleared = true;
+    },
   });
 
   const opening = runner.open(openOptions({ profile: profile({ systemPrompt: "" }) }));
-  assert.ok(timeoutDelay && timeoutDelay > 0);
-  timeout?.();
+  const readinessTimer = timers[0];
+  assert.ok(readinessTimer);
+  assert.equal(readinessTimer.delay, 10_000);
+  readinessTimer.callback();
 
-  await assert.rejects(opening, /Timed out waiting for child Pi RPC readiness/u);
+  let failure: (Error & { processExit?: Promise<void> }) | undefined;
+  await assert.rejects(opening, (error: unknown) => {
+    assert.ok(error instanceof Error);
+    const tracked = error as Error & { processExit?: Promise<void> };
+    failure = tracked;
+    return tracked.name === "TrackedSessionOpenError"
+      && tracked.message.includes("Timed out waiting for child Pi RPC readiness")
+      && tracked.processExit instanceof Promise;
+  });
+  assert.ok(failure?.processExit);
   assert.deepEqual(child.signals, ["SIGTERM"]);
+  assert.equal(child.stdout.listenerCount("data"), 0);
+  assert.equal(child.stderr.listenerCount("data"), 0);
+  assert.equal(child.listenerCount("close"), 1);
+  assert.equal(child.listenerCount("error"), 1);
+
+  let exited = false;
+  void failure.processExit.then(() => { exited = true; });
+  await Promise.resolve();
+  assert.equal(exited, false);
+
+  const killTimer = timers.find((timer) => !timer.cleared);
+  assert.ok(killTimer);
+  assert.equal(killTimer.delay, 5_000);
+  killTimer.callback();
+  assert.deepEqual(child.signals, ["SIGTERM", "SIGKILL"]);
+  assert.doesNotThrow(() => child.emit("error", new Error("signal transport error")));
+  await Promise.resolve();
+  assert.equal(exited, false);
+
+  child.close(0);
+  await failure.processExit;
+  assert.equal(exited, true);
+  assertSessionListenerCounts(child, 0);
+});
+
+test("negative readiness response rejects with tracked child exit", async () => {
+  const child = new FakeChildProcess();
+  const runner = new PiRpcSessionRunner({
+    spawnProcess: () => child,
+    setTimer: () => "timer",
+    clearTimer() {},
+  });
+
+  let failure: (Error & { processExit?: Promise<void> }) | undefined;
+  const opening = runner.open(openOptions({ profile: profile({ systemPrompt: "" }) }));
+  void opening.catch((error: unknown) => { failure = error as Error & { processExit?: Promise<void> }; });
+  child.stdout.emit("data", Buffer.from(`${JSON.stringify({
+    id: "readiness",
+    type: "response",
+    command: "get_state",
+    success: false,
+    error: "RPC unavailable",
+  })}\n`));
+  await Promise.resolve();
+
+  assert.equal(failure?.name, "TrackedSessionOpenError");
+  assert.match(failure?.message ?? "", /readiness.*RPC unavailable/u);
+  assert.ok(failure?.processExit);
+  assert.deepEqual(child.signals, ["SIGTERM"]);
+  child.close(1);
+  await failure.processExit;
 });
 
 test("rejects opening on unexpected exit during readiness", async () => {
@@ -548,7 +611,7 @@ test("unexpected exit resolves closed once with a nonzero code", async () => {
   assertSessionListenerCounts(child, 0);
 });
 
-test("unexpected exit normalizes a signal and child error", async () => {
+test("unexpected close normalizes a signal and an error event does not confirm exit", async () => {
   const signalChild = new FakeChildProcess();
   const signalSession = await openReadySession(signalChild);
   signalChild.close(null, "SIGTERM");
@@ -565,13 +628,19 @@ test("unexpected exit normalizes a signal and child error", async () => {
   const errorSession = await openReadySession(errorChild, dependencies);
   const closing = errorSession.close();
   const fallbackTimer = activeCloseTimer(timers);
+  let observedExit = false;
+  void errorSession.closed.then(() => { observedExit = true; });
   errorChild.emit("error", new Error("transport lost"));
+  await Promise.resolve();
+  assert.equal(observedExit, false);
+  assert.equal(fallbackTimer.cleared, false);
+
+  errorChild.close(0);
   await closing;
   assert.equal(fallbackTimer.cleared, true);
   assert.deepEqual(await errorSession.closed, {
-    exitCode: 1,
-    expected: false,
-    error: "transport lost",
+    exitCode: 0,
+    expected: true,
     stderr: "",
   });
   assertSessionListenerCounts(errorChild, 0);
@@ -582,6 +651,7 @@ test("unexpected exit retains bounded error and stderr truncation metadata", asy
   const session = await openReadySession(child);
   child.stderr.emit("data", Buffer.from("x".repeat(60 * 1024)));
   child.emit("error", new Error("e".repeat(60 * 1024)));
+  child.close(1);
 
   const exit = await session.closed;
   assert.equal(exit.error, "e".repeat(50 * 1024));
@@ -687,14 +757,26 @@ test("graceful close requests internal shutdown and resolves after a clean exit"
   assertSessionListenerCounts(child, 0);
 });
 
-test("graceful close sends TERM, KILL, and rejects on schedule when shutdown RPC never responds", async () => {
+test("failed KILL timeout rejects close but tracks actual exit with minimal resources", async () => {
   const child = new FakeChildProcess();
   const { timers, dependencies } = closeTimers();
   const session = await openReadySession(child, dependencies);
+  const events: unknown[] = [];
+  session.subscribe((event) => events.push(event));
+  let pendingPromptError: unknown;
+  const pendingPrompt = session.prompt("pending work");
+  void pendingPrompt.catch((error: unknown) => { pendingPromptError = error; });
 
   const closing = session.close();
   void closing.catch(() => {});
-  assert.equal(child.stdin.writes.length, 2, "close must write an RPC shutdown command");
+  assert.equal(child.stdin.writes.length, 3, "close must write one RPC shutdown command");
+
+  let actualExit: unknown;
+  let actualExitRejection: unknown;
+  void session.closed.then(
+    (exit) => { actualExit = exit; },
+    (error: unknown) => { actualExitRejection = error; },
+  );
 
   const termTimer = activeCloseTimer(timers);
   assert.equal(termTimer.delay, 5_000);
@@ -710,6 +792,29 @@ test("graceful close sends TERM, KILL, and rejects on schedule when shutdown RPC
   assert.equal(finalTimer.delay, 5_000);
   finalTimer.callback();
   await assert.rejects(closing, /did not exit after SIGKILL/u);
+  await Promise.resolve();
+  assert.match(pendingPromptError instanceof Error ? pendingPromptError.message : "", /did not exit after SIGKILL/u);
+  assert.equal(actualExit, undefined);
+  assert.equal(actualExitRejection, undefined);
+  assert.equal(child.stdout.listenerCount("data"), 0);
+  assert.equal(child.stderr.listenerCount("data"), 0);
+  assert.equal(child.listenerCount("close"), 1);
+  assert.equal(child.listenerCount("error"), 1);
+
+  const repeated = session.close();
+  assert.strictEqual(repeated, closing);
+  await assert.rejects(repeated, /did not exit after SIGKILL/u);
+  assert.deepEqual(child.signals, ["SIGTERM", "SIGKILL"]);
+  assert.doesNotThrow(() => child.emit("error", new Error("late transport error")));
+  child.stdout.emit("data", Buffer.from('{"type":"agent_settled"}\n'));
+  assert.deepEqual(events, []);
+  await Promise.resolve();
+  assert.equal(actualExit, undefined);
+  assert.equal(actualExitRejection, undefined);
+
+  child.close(0);
+  assert.deepEqual(await session.closed, { exitCode: 0, expected: true, stderr: "" });
+  assertSessionListenerCounts(child, 0);
 });
 
 test("graceful close sends TERM when internal shutdown does not exit", async () => {

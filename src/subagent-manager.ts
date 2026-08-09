@@ -1,6 +1,6 @@
 import { resolveLaunchOptions, type LaunchDefaults, type LaunchOptions } from "./launch-options.js";
 import { CAPTURED_TEXT_MAX_BYTES, truncateUtf8 } from "./output.js";
-import type { RunningSubagentSession, SessionEvent, SessionExit, SessionResult, SessionRunner } from "./session-runner.js";
+import { TrackedSessionOpenError, type RunningSubagentSession, type SessionEvent, type SessionExit, type SessionResult, type SessionRunner } from "./session-runner.js";
 import {
   REPORT_INBOX_MAX_BYTES,
   REPORT_MAX_BYTES,
@@ -560,7 +560,20 @@ export class SubagentManager {
         entry.session.openedAt = this.now();
       }
     } catch (error) {
-      if (!entry.running) entry.childPotentiallyLive = false;
+      if (error instanceof TrackedSessionOpenError) {
+        entry.childPotentiallyLive = true;
+        void error.processExit.then(
+          () => {
+            entry.childPotentiallyLive = false;
+            this.notify();
+          },
+          () => {
+            // A rejected observation cannot prove that the child exited.
+          },
+        );
+      } else if (!entry.running) {
+        entry.childPotentiallyLive = false;
+      }
       entry.session.state = "failed";
       entry.session.failedAt = this.now();
       entry.session.generation.state = "failed";

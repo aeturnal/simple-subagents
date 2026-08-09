@@ -1,10 +1,11 @@
 import assert from "node:assert/strict";
+import { EventEmitter } from "node:events";
 import test from "node:test";
 import { projectJobStatus } from "../src/job-status.js";
 import { SubagentManager } from "../src/subagent-manager.js";
 import { CAPTURED_TEXT_MAX_BYTES, truncateUtf8 } from "../src/output.js";
 import { ControlledSession, ControlledSessionRunner } from "./helpers/controlled-session.ts";
-import type { SessionOpenOptions, SessionRunner } from "../src/session-runner.ts";
+import { PiRpcSessionRunner, type SessionOpenOptions, type SessionRunner } from "../src/session-runner.ts";
 import { REPORT_INBOX_MAX_BYTES, REPORT_MAX_BYTES, type AgentProfile, type JobRequest, type SubagentSession, type UsageStats } from "../src/types.ts";
 
 const profile: AgentProfile = {
@@ -1315,6 +1316,59 @@ test("hasOpenChildren treats opening and close-rejected children as potentially 
   child.exit({ exitCode: 0, expected: true, stderr: "" });
   await flush();
   assert.equal(manager.hasOpenChildren(), false);
+});
+
+test("tracked readiness failure keeps manager liveness until close and notifies when cleared", async () => {
+  class ReadinessChild extends EventEmitter {
+    readonly stdin = { write: (_data: string) => true };
+    readonly stdout = new EventEmitter();
+    readonly stderr = new EventEmitter();
+    readonly signals: NodeJS.Signals[] = [];
+
+    kill(signal: NodeJS.Signals): boolean {
+      this.signals.push(signal);
+      return true;
+    }
+  }
+
+  const child = new ReadinessChild();
+  const timers: Array<{ callback: () => void; cleared: boolean }> = [];
+  const runner = new PiRpcSessionRunner({
+    spawnProcess: () => child,
+    setTimer(callback) {
+      const timer = { callback, cleared: false };
+      timers.push(timer);
+      return timer;
+    },
+    clearTimer(timer) {
+      (timer as { cleared: boolean }).cleared = true;
+    },
+  });
+  const manager = new SubagentManager({ runner });
+  let notifications = 0;
+  manager.subscribe(() => { notifications += 1; });
+
+  const opening = manager.enqueue(requests(1), profiles, defaults);
+  const readinessTimer = timers[0];
+  assert.ok(readinessTimer);
+  readinessTimer.callback();
+  const [failed] = await opening;
+
+  assert.equal(failed?.state, "failed");
+  assert.equal(manager.hasOpenChildren(), true);
+  assert.deepEqual(child.signals, ["SIGTERM"]);
+  const notificationsBeforeExit = notifications;
+  const killTimer = timers.find((timer) => !timer.cleared);
+  assert.ok(killTimer);
+  killTimer.callback();
+  assert.deepEqual(child.signals, ["SIGTERM", "SIGKILL"]);
+  assert.doesNotThrow(() => child.emit("error", new Error("late transport error")));
+  assert.equal(manager.hasOpenChildren(), true);
+
+  child.emit("close", 0, null);
+  await flush();
+  assert.equal(manager.hasOpenChildren(), false);
+  assert.ok(notifications > notificationsBeforeExit);
 });
 
 test("hasOpenChildren clears on open failure and successful close", async () => {

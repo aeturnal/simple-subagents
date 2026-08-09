@@ -137,6 +137,15 @@ export interface SessionRunner {
   open(options: SessionOpenOptions): Promise<RunningSubagentSession>;
 }
 
+/** Internal signal to lifecycle owners that a failed open still has a child awaiting close. */
+export class TrackedSessionOpenError extends Error {
+  override readonly name = "TrackedSessionOpenError";
+
+  constructor(message: string, readonly processExit: Promise<void>) {
+    super(message);
+  }
+}
+
 export interface SessionSpawnOptions {
   cwd: string;
   shell: false;
@@ -269,6 +278,14 @@ export class PiRpcSessionRunner implements SessionRunner {
       const resetStderrCapture = () => {
         stderrCapture = { text: "", originalBytes: 0 };
       };
+      const discardPersistentData = () => {
+        stdoutParser.decoder = new StringDecoder("utf8");
+        stdoutParser.buffer = "";
+        stdoutParser.discardUntilLineFeed = false;
+        stderrDecoder = new StringDecoder("utf8");
+        stderrCapture = { text: "", originalBytes: 0 };
+        stderrFinished = true;
+      };
       const cleanupPrompt = () => {
         if (!prompt) return;
         try {
@@ -277,26 +294,23 @@ export class PiRpcSessionRunner implements SessionRunner {
           // Cleanup must not prevent readiness from settling.
         }
       };
-      const settle = (error?: Error, terminateChild = true) => {
+      const settle = (error?: Error, childExitConfirmed = false) => {
         if (settled) return;
         settled = true;
         this.clearTimer(timer);
+        let failure = error;
         if (error) {
+          const processExit = child && !childExitConfirmed ? this.terminateFailedOpen(child) : undefined;
           removeReadinessListeners();
           removePersistentListeners();
+          discardPersistentData();
+          if (processExit) failure = new TrackedSessionOpenError(error.message, processExit);
         } else {
           removeReadinessListeners();
         }
-        if (error && terminateChild && child) {
-          try {
-            child.kill("SIGTERM");
-          } catch {
-            // A failed cleanup signal must not prevent rejection.
-          }
-        }
         cleanupPrompt();
-        if (error) reject(error);
-        else if (child) resolve(this.session(child, finishStderr, getStderrCapture, resetStderrCapture, removePersistentListeners));
+        if (failure) reject(failure);
+        else if (child) resolve(this.session(child, finishStderr, getStderrCapture, resetStderrCapture, discardPersistentData, removePersistentListeners));
         else reject(new Error("Child Pi RPC process was not started"));
       };
       const removePersistentListeners = () => {
@@ -316,8 +330,9 @@ export class PiRpcSessionRunner implements SessionRunner {
             continue;
           }
           const response = record.value;
-          if (!settled && isSuccessfulStateResponse(response)) {
-            settle();
+          if (!settled && isReadinessResponse(response)) {
+            if (isSuccessfulStateResponse(response)) settle();
+            else settle(new Error(readinessFailureMessage(response)));
             continue;
           }
           if (child) {
@@ -329,10 +344,10 @@ export class PiRpcSessionRunner implements SessionRunner {
       const onStderr = (data: Buffer) => appendStderr(stderrDecoder.write(data), data.byteLength);
       const onReadinessClose = (code: number | null, signal: NodeJS.Signals | null) => {
         const exitReason = signal ? `signal ${signal}` : `code ${code ?? 1}`;
-        settle(new Error(`Child Pi RPC process exited unexpectedly (${exitReason})`), false);
+        settle(new Error(`Child Pi RPC process exited unexpectedly (${exitReason})`), true);
       };
       const onReadinessError = (error: Error) => {
-        settle(new Error(`Child Pi RPC process failed: ${truncateUtf8(error.message, CAPTURED_TEXT_MAX_BYTES).text}`), false);
+        settle(new Error(`Child Pi RPC process failed: ${truncateUtf8(error.message, CAPTURED_TEXT_MAX_BYTES).text}`), true);
       };
 
       try {
@@ -357,11 +372,48 @@ export class PiRpcSessionRunner implements SessionRunner {
     });
   }
 
+  private terminateFailedOpen(child: SpawnedSessionProcess): Promise<void> {
+    return new Promise<void>((resolve) => {
+      let exited = false;
+      let killTimer: unknown;
+      const removeListeners = () => {
+        child.removeListener("close", onClose);
+        child.removeListener("error", onError);
+      };
+      const onClose = () => {
+        if (exited) return;
+        exited = true;
+        if (killTimer !== undefined) this.clearTimer(killTimer);
+        removeListeners();
+        resolve();
+      };
+      const onError = () => {
+        // An error event does not prove that the already-spawned process exited.
+      };
+      const signal = (value: NodeJS.Signals) => {
+        try {
+          child.kill(value);
+        } catch {
+          // Liveness remains tracked until the process emits close.
+        }
+      };
+
+      child.on("close", onClose);
+      child.on("error", onError);
+      signal("SIGTERM");
+      if (exited) return;
+      killTimer = this.setTimer(() => {
+        if (!exited) signal("SIGKILL");
+      }, SESSION_CLOSE_GRACE_MS);
+    });
+  }
+
   private session(
     child: SpawnedSessionProcess,
     finishStderr: () => string,
     getStderrCapture: () => StderrCapture,
     resetStderrCapture: () => void,
+    discardPersistentData: () => void,
     removePersistentListeners: () => void,
   ): RunningSubagentSession {
     this.pendingCommands.set(child, new Map());
@@ -373,28 +425,19 @@ export class PiRpcSessionRunner implements SessionRunner {
     let exited = false;
     let closeTimer: unknown;
     let closePromise: Promise<void> | undefined;
+    let closeAttemptSettled = false;
+    let resourcesReleased = false;
+    let processError: ReturnType<typeof truncateUtf8> | undefined;
     let resolveClosed: (exit: SessionExit) => void = () => {};
-    let rejectClosed: (error: Error) => void = () => {};
-    const closed = new Promise<SessionExit>((resolve, reject) => {
+    let resolveCloseAttempt: () => void = () => {};
+    let rejectCloseAttempt: (error: Error) => void = () => {};
+    const closed = new Promise<SessionExit>((resolve) => {
       resolveClosed = resolve;
-      rejectClosed = reject;
     });
     const clearCloseTimer = () => {
       if (closeTimer === undefined) return;
       this.clearTimer(closeTimer);
       closeTimer = undefined;
-    };
-    const removeListeners = () => {
-      removePersistentListeners();
-      child.removeListener("close", onClose);
-      child.removeListener("error", onError);
-      this.subscribers.get(child)?.clear();
-      this.subscribers.delete(child);
-      this.outputCaptures.delete(child);
-      this.telemetryCaptures.delete(child);
-      this.generationCaptures.delete(child);
-      this.activeReasoning.delete(child);
-      this.reportedToolCallIds.delete(child);
     };
     const rejectPendingCommands = (error: Error) => {
       const pendingCommands = this.pendingCommands.get(child);
@@ -405,71 +448,104 @@ export class PiRpcSessionRunner implements SessionRunner {
         pending.reject(error);
       }
     };
-    const unexpectedExit = (code: number | null, signal: NodeJS.Signals | null, error?: Error) => {
+    const releaseSessionResources = (error: Error, discardData: boolean) => {
+      if (resourcesReleased) return;
+      resourcesReleased = true;
+      rejectPendingCommands(error);
+      removePersistentListeners();
+      if (discardData) discardPersistentData();
+      this.subscribers.get(child)?.clear();
+      this.subscribers.delete(child);
+      this.outputCaptures.delete(child);
+      this.telemetryCaptures.delete(child);
+      this.generationCaptures.delete(child);
+      this.activeReasoning.delete(child);
+      this.reportedToolCallIds.delete(child);
+    };
+    const removeExitListeners = () => {
+      child.removeListener("close", onClose);
+      child.removeListener("error", onError);
+    };
+    const removeMinimalExitListeners = () => {
+      child.removeListener("close", onLateClose);
+      child.removeListener("error", onLateError);
+    };
+    const onLateClose = (code: number | null, signal: NodeJS.Signals | null) => {
       if (exited) return;
       exited = true;
-      clearCloseTimer();
-      const capturedError = error
-        ? truncateUtf8(error.message, CAPTURED_TEXT_MAX_BYTES)
-        : truncateUtf8(`Child Pi RPC process exited unexpectedly (${signal ? `signal ${signal}` : `code ${code ?? 1}`})`, CAPTURED_TEXT_MAX_BYTES);
-      finishStderr();
-      const capturedStderr = getStderrCapture();
-      rejectPendingCommands(new Error(capturedError.text));
-      removeListeners();
+      removeMinimalExitListeners();
       resolveClosed({
         exitCode: code ?? 1,
         ...(signal ? { signal } : {}),
-        expected: false,
-        error: capturedError.text,
-        ...(capturedError.truncation ? { errorTruncation: capturedError.truncation } : {}),
-        stderr: capturedStderr.text,
-        ...(capturedStderr.truncation ? { stderrTruncation: capturedStderr.truncation } : {}),
+        expected: true,
+        stderr: "",
       });
     };
-    const failClose = (error: Error) => {
-      if (exited) return;
-      exited = true;
+    const onLateError = () => {
+      // Only close confirms that the process is no longer live.
+    };
+    const retainMinimalExitObservation = () => {
+      removeExitListeners();
+      child.on("close", onLateClose);
+      child.on("error", onLateError);
+    };
+    const failCloseAttempt = (error: Error) => {
+      if (exited || closeAttemptSettled) return;
+      closeAttemptSettled = true;
       clearCloseTimer();
-      removeListeners();
-      rejectClosed(error);
+      releaseSessionResources(error, true);
+      processError = undefined;
+      retainMinimalExitObservation();
+      rejectCloseAttempt(error);
     };
     const sendSignal = (signal: NodeJS.Signals): boolean => {
       try {
         if (child.kill(signal)) return true;
       } catch {
-        // The failure below tells the close caller that exit can no longer be confirmed.
+        // The failure below tells the close caller that exit is still unconfirmed.
       }
-      failClose(new Error(`Failed to send ${signal} to child Pi RPC process`));
+      failCloseAttempt(new Error(`Failed to send ${signal} to child Pi RPC process`));
       return false;
     };
     const schedule = (callback: () => void) => {
-      if (exited) return;
+      if (exited || closeAttemptSettled) return;
       clearCloseTimer();
       closeTimer = this.setTimer(callback, SESSION_CLOSE_GRACE_MS);
     };
     const onClose = (code: number | null, signal: NodeJS.Signals | null) => {
-      if (closePromise === undefined) {
-        unexpectedExit(code, signal);
-        return;
-      }
       if (exited) return;
       exited = true;
       clearCloseTimer();
       finishStderr();
       const capturedStderr = getStderrCapture();
-      removeListeners();
+      const expected = closePromise !== undefined;
+      const capturedError = expected
+        ? undefined
+        : processError ?? truncateUtf8(`Child Pi RPC process exited unexpectedly (${signal ? `signal ${signal}` : `code ${code ?? 1}`})`, CAPTURED_TEXT_MAX_BYTES);
+      const commandError = new Error(capturedError?.text ?? "Child Pi RPC process exited during close");
+      releaseSessionResources(commandError, false);
+      removeExitListeners();
       resolveClosed({
         exitCode: code ?? 1,
         ...(signal ? { signal } : {}),
-        expected: true,
+        expected,
+        ...(capturedError ? { error: capturedError.text } : {}),
+        ...(capturedError?.truncation ? { errorTruncation: capturedError.truncation } : {}),
         stderr: capturedStderr.text,
         ...(capturedStderr.truncation ? { stderrTruncation: capturedStderr.truncation } : {}),
       });
+      if (closePromise && !closeAttemptSettled) {
+        closeAttemptSettled = true;
+        resolveCloseAttempt();
+      }
     };
-    const onError = (error: Error) => unexpectedExit(1, null, error);
+    const onError = (error: Error) => {
+      // Retain a bounded diagnostic, but only close confirms process exit.
+      processError ??= truncateUtf8(error.message, CAPTURED_TEXT_MAX_BYTES);
+    };
     const sendKill = () => {
       if (exited || !sendSignal("SIGKILL")) return;
-      schedule(() => failClose(new Error("Child Pi RPC process did not exit after SIGKILL")));
+      schedule(() => failCloseAttempt(new Error("Child Pi RPC process did not exit after SIGKILL")));
     };
     const sendTerm = () => {
       if (exited || !sendSignal("SIGTERM")) return;
@@ -477,7 +553,14 @@ export class PiRpcSessionRunner implements SessionRunner {
     };
     const close = (): Promise<void> => {
       if (closePromise) return closePromise;
-      closePromise = closed.then(() => {});
+      if (exited) {
+        closePromise = Promise.resolve();
+        return closePromise;
+      }
+      closePromise = new Promise<void>((resolve, reject) => {
+        resolveCloseAttempt = resolve;
+        rejectCloseAttempt = reject;
+      });
       schedule(sendTerm);
       try {
         child.stdin.write(`${JSON.stringify({
@@ -760,6 +843,19 @@ export class PiRpcSessionRunner implements SessionRunner {
     } else pending.reject(new Error(typeof response.error === "string" ? response.error : `Child Pi RPC ${pending.command} was rejected`));
   }
 }
+
+const isReadinessResponse = (value: unknown): boolean => {
+  if (value === null || typeof value !== "object" || Array.isArray(value)) return false;
+  return (value as Record<string, unknown>).id === "readiness";
+};
+
+const readinessFailureMessage = (value: unknown): string => {
+  const response = value as Record<string, unknown>;
+  const detail = typeof response.error === "string" && response.error.length > 0
+    ? `: ${truncateUtf8(response.error, CAPTURED_TEXT_MAX_BYTES).text}`
+    : "";
+  return `Child Pi RPC readiness protocol failed${detail}`;
+};
 
 const isSuccessfulStateResponse = (value: unknown): boolean => {
   if (value === null || typeof value !== "object" || Array.isArray(value)) return false;
