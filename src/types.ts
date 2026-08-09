@@ -6,6 +6,9 @@ export interface SimpleSubagentsConfig {
 }
 
 export type JobState = "queued" | "running" | "completed" | "failed" | "cancelled" | "collected" | "discarded";
+export type SessionState = "opening" | "open" | "closing" | "closed" | "failed";
+export type WorkState = "queued" | "running" | "completed" | "waiting_for_parent" | "cancelled" | "failed";
+export type ResultState = "none" | "ready" | "collected" | "discarded";
 export type AccessMode = "read-only" | "write";
 export type ReportKind = "progress" | "help_request";
 export const REPORT_MAX_BYTES = 4 * 1024;
@@ -36,6 +39,30 @@ export interface JobRequest {
   cwd?: string;
   model?: string;
   thinkingLevel?: ThinkingLevel;
+}
+
+export interface SubagentGeneration {
+  number: number;
+  state: WorkState;
+  resultState: ResultState;
+  createdAt: number;
+  startedAt?: number;
+  finishedAt?: number;
+}
+
+export interface SubagentSession {
+  id: string;
+  request: JobRequest;
+  profile: AgentProfile;
+  state: SessionState;
+  createdAt: number;
+  openedAt?: number;
+  failedAt?: number;
+  errorMessage?: string;
+  generation: SubagentGeneration;
+  launchModel?: string;
+  launchThinkingLevel?: ThinkingLevel;
+  launchThinkingSource?: LaunchThinkingSource;
 }
 
 export interface UsageStats {
