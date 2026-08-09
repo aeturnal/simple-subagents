@@ -3,11 +3,14 @@ import type {
   SessionEvent,
   SessionExit,
   SessionOpenOptions,
+  SessionResult,
   SessionRunner,
 } from "../../src/session-runner.ts";
 
 export class ControlledSession implements RunningSubagentSession {
   readonly prompts: string[] = [];
+
+  constructor(private readonly settleOnPrompt?: SessionResult) {}
   readonly steers: string[] = [];
   abortCalls = 0;
   closeCalls = 0;
@@ -19,6 +22,7 @@ export class ControlledSession implements RunningSubagentSession {
 
   async prompt(message: string): Promise<void> {
     this.prompts.push(message);
+    if (this.settleOnPrompt) this.emitUncloned({ type: "settled", result: this.settleOnPrompt });
   }
 
   async steer(message: string): Promise<void> {
@@ -40,7 +44,12 @@ export class ControlledSession implements RunningSubagentSession {
   }
 
   emit(event: SessionEvent): void {
-    for (const listener of this.listeners) listener(structuredClone(event));
+    this.emitUncloned(structuredClone(event));
+  }
+
+  // This test-only path checks that consumers retain event payloads independently.
+  emitUncloned(event: SessionEvent): void {
+    for (const listener of this.listeners) listener(event);
   }
 
   exit(exit: SessionExit): void {
@@ -59,9 +68,11 @@ export class ControlledSessionRunner implements SessionRunner {
   private readonly openFailures: Error[] = [];
   private readonly deferredOpens: Array<DeferredOpen | undefined> = [];
   private readonly deferOpens: boolean;
+  private readonly settleOnPrompt?: SessionResult;
 
-  constructor(options: { deferOpens?: boolean } = {}) {
+  constructor(options: { deferOpens?: boolean; settleOnPrompt?: SessionResult } = {}) {
     this.deferOpens = options.deferOpens ?? false;
+    this.settleOnPrompt = options.settleOnPrompt;
   }
 
   failNextOpen(error: Error): void {
@@ -70,7 +81,7 @@ export class ControlledSessionRunner implements SessionRunner {
 
   resolveOpen(index: number): ControlledSession {
     const deferred = this.takeDeferredOpen(index);
-    const session = new ControlledSession();
+    const session = new ControlledSession(this.settleOnPrompt);
     this.sessions.push(session);
     deferred.resolve(session);
     return session;
@@ -86,7 +97,7 @@ export class ControlledSessionRunner implements SessionRunner {
     if (error) return Promise.reject(error);
 
     if (!this.deferOpens) {
-      const session = new ControlledSession();
+      const session = new ControlledSession(this.settleOnPrompt);
       this.sessions.push(session);
       return Promise.resolve(session);
     }

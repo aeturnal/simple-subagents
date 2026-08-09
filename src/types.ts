@@ -1,4 +1,5 @@
 import { inspectJobState } from "./job-lifecycle.js";
+import type { SessionResult } from "./session-runner.js";
 
 export interface SimpleSubagentsConfig {
   confirmWrites: boolean;
@@ -45,6 +46,7 @@ export interface SubagentGeneration {
   number: number;
   state: WorkState;
   resultState: ResultState;
+  result?: SessionResult;
   createdAt: number;
   startedAt?: number;
   finishedAt?: number;

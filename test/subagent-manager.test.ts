@@ -57,19 +57,19 @@ class PromptFailingSession extends ControlledSession {
   }
 
   override async prompt(message: string): Promise<void> {
-    if (this.promptError) throw this.promptError;
     await super.prompt(message);
+    if (this.promptError) throw this.promptError;
   }
 }
 
 class PromptFailingRunner implements SessionRunner {
   readonly sessions: PromptFailingSession[] = [];
 
-  constructor(private readonly failedSessionIndex: number) {}
+  constructor(private readonly failedSessionIndexes: readonly number[]) {}
 
   async open(_options: SessionOpenOptions): Promise<PromptFailingSession> {
     const session = new PromptFailingSession(
-      this.sessions.length === this.failedSessionIndex ? new Error("child rejected prompt") : undefined,
+      this.failedSessionIndexes.includes(this.sessions.length) ? new Error("child rejected prompt") : undefined,
     );
     this.sessions.push(session);
     return session;
@@ -109,20 +109,24 @@ test("active limit starts four generation prompts in original FIFO order after o
   ]);
 });
 
-test("settlement releases one active slot for the next FIFO generation", async () => {
+test("settlement retains an independent complete generation result before marking it ready", async () => {
   const runner = new ControlledSessionRunner();
   const manager = new SubagentManager({ runner, now: () => 100 });
+  const result = {
+    output: "done",
+    stderr: "warning",
+    usage: { input: 1, output: 2, cacheRead: 3, cacheWrite: 4, cost: 5, turns: 6 },
+    model: "openai/test",
+    stopReason: "stop",
+    errorMessage: "partial failure",
+    errorTruncation: { originalBytes: 20, keptBytes: 10 },
+    malformedEventCount: 7,
+    outputTruncation: { originalBytes: 30, keptBytes: 15 },
+    stderrTruncation: { originalBytes: 40, keptBytes: 20 },
+  };
 
   await manager.enqueue(requests(5), profiles, defaults);
-  runner.sessions[0]?.emit({
-    type: "settled",
-    result: {
-      output: "done",
-      stderr: "",
-      usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0, turns: 1 },
-      malformedEventCount: 0,
-    },
-  });
+  runner.sessions[0]?.emitUncloned({ type: "settled", result });
   await flush();
 
   assert.deepEqual(runner.sessions.map((session) => session.prompts), [
@@ -132,25 +136,51 @@ test("settlement releases one active slot for the next FIFO generation", async (
     number: 1,
     state: "completed",
     resultState: "ready",
+    result,
     createdAt: 100,
     startedAt: 100,
     finishedAt: 100,
   });
+
+  result.usage.input = 99;
+  result.outputTruncation.originalBytes = 99;
+  assert.equal(manager.get("job-1")?.generation.result?.usage.input, 1);
+  assert.equal(manager.get("job-1")?.generation.result?.outputTruncation?.originalBytes, 30);
 });
 
-test("prompt failure releases one active slot for the next FIFO generation", async () => {
-  const runner = new PromptFailingRunner(1);
+test("prompt rejections keep eight opened sessions at capacity", async () => {
+  const runner = new PromptFailingRunner(Array.from({ length: 8 }, (_, index) => index));
   const manager = new SubagentManager({ runner, now: () => 100 });
 
-  await manager.enqueue(requests(5), profiles, defaults);
+  await manager.enqueue(requests(8), profiles, defaults);
   await flush();
 
   assert.deepEqual(runner.sessions.map((session) => session.prompts), [
-    ["Task 1"], [], ["Task 3"], ["Task 4"], ["Task 5"],
+    ["Task 1"], ["Task 2"], ["Task 3"], ["Task 4"], ["Task 5"], ["Task 6"], ["Task 7"], ["Task 8"],
   ]);
-  assert.equal(manager.get("job-2")?.state, "failed");
-  assert.equal(manager.get("job-2")?.generation.state, "failed");
-  assert.equal(manager.get("job-2")?.errorMessage, "child rejected prompt");
+  assert.deepEqual(manager.list().map((session) => session.state), Array(8).fill("open"));
+  assert.deepEqual(manager.list().map((session) => session.generation.state), Array(8).fill("failed"));
+  await assert.rejects(manager.enqueue(requests(1), profiles, defaults), /eight open sessions/i);
+  assert.equal(runner.sessions.length, 8);
+});
+
+test("synchronous prompt settlement records a started generation before completion", async () => {
+  const result = {
+    output: "done",
+    stderr: "",
+    usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0, turns: 1 },
+    malformedEventCount: 0,
+  };
+  const runner = new ControlledSessionRunner({ settleOnPrompt: result });
+  const manager = new SubagentManager({ runner, now: () => 100 });
+
+  await manager.enqueue(requests(1), profiles, defaults);
+
+  const generation = manager.get("job-1")?.generation;
+  assert.equal(generation?.state, "completed");
+  assert.equal(generation?.resultState, "ready");
+  assert.equal(generation?.startedAt, 100);
+  assert.equal(generation?.finishedAt, 100);
 });
 
 test("cancelling active generation retains its slot until it settles", async () => {

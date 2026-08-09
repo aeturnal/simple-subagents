@@ -140,16 +140,15 @@ export class SubagentManager {
 
   private async promptGeneration(entry: InternalSession): Promise<void> {
     const { session, running } = entry;
+    if (!running) return;
+
+    session.generation.state = "running";
+    session.generation.startedAt = this.now();
+    this.notify();
     try {
-      await running?.prompt(session.request.task);
-      if (!this.activeIds.has(session.id) || session.generation.state !== "queued") return;
-      session.generation.state = "running";
-      session.generation.startedAt = this.now();
-      this.notify();
+      await running.prompt(session.request.task);
     } catch (error) {
       if (!this.activeIds.delete(session.id)) return;
-      session.state = "failed";
-      session.failedAt = this.now();
       session.generation.state = "failed";
       session.errorMessage = error instanceof Error ? error.message : String(error);
       this.pump();
@@ -160,6 +159,7 @@ export class SubagentManager {
   private handleEvent(entry: InternalSession, event: SessionEvent): void {
     if (event.type !== "settled" || !this.activeIds.delete(entry.session.id)) return;
 
+    entry.session.generation.result = structuredClone(event.result);
     entry.session.generation.state = "completed";
     entry.session.generation.resultState = "ready";
     entry.session.generation.finishedAt = this.now();
