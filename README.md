@@ -27,20 +27,23 @@ pi -e ./src/index.ts
 
 Ask Pi naturally: “start three parallel subagents to review the tests, dependencies, and docs”; “show subagent status”; “wait for job-1 and job-3”; “cancel job-2”; or “collect job-1 and job-3.” `/subagents` opens a read-only inspection dashboard: arrows select jobs, Enter toggles compact details, `v` opens or closes the scrollable full view, Page Up/Page Down and Home/End scroll full details, `c` cancels queued or running work, and Escape returns from full view or closes the dashboard.
 
-While jobs are queued or running, an above-editor tree shows each active subagent, its latest bounded activity, turns, tool uses, tokens, short model name, thinking level, and elapsed time. Running usage updates after each completed assistant response. On narrow terminals, task text shrinks before the ending details. Running rows use an animated spinner. Completed, failed, and cancelled rows remain visible for five seconds; `/subagents` remains the durable inspection view. A completed or cancelled generation does not close its session; explicitly close an open session when no further work is needed.
+While jobs are queued or running, an above-editor tree shows each active subagent, its latest bounded activity, turns, tool uses, tokens, short model name, thinking level, and elapsed time. Running usage updates after each completed assistant response. On narrow terminals, activity and telemetry details drop away before the core lifecycle facts. Running rows use an animated spinner. Completed, failed, and cancelled rows remain visible for five seconds; `/subagents` remains the durable inspection view. A completed or cancelled generation does not close its session; explicitly close an open session when no further work is needed.
 
 Model-turn and reasoning events appear as fixed activity such as `Model turn started` and `Model reasoning`. During a long reasoning stream, the extension refreshes one bounded activity timestamp at most every five seconds. It never captures or displays the model's reasoning text. Heartbeats depend on the selected provider and model emitting Pi reasoning events; the extension does not invent activity when no event arrives.
 
-`subagent_status` reports bounded task, state, timing, profile, access, launch/reported model, usage, and up to three recent activity previews. It never returns the complete captured answer, stderr, error body, malformed protocol samples, or profile prompt. A completed status points the parent to `subagent_control` to collect the result.
+`subagent_status` exposes safe lifecycle metadata: state, timing, profile identity, access, launch/reported model, usage, and up to three recent activity summaries. It withholds the submitted task and child prompt, and never exposes complete captured output; after collection it may show only a bounded result preview. It also never returns stderr, error body, malformed protocol samples, or the profile prompt. A completed status points the parent to `subagent_control` to collect the result.
 
 Tool-result details contain only bounded renderer metadata and never store complete job snapshots. Malformed protocol records are counted, but their raw text is discarded.
 
 ```text
 job-2 — running · running for 2m 14s
-Task: Review authentication changes
+Task: Task details withheld.
 Agent: reviewer · Access: read-only
-Model: openai-codex/gpt-5.6-terra · Thinking: medium (profile)
-Usage: 28000 input · 3000 output · 6 turns · $0.08
+Launch model: openai-codex/gpt-5.6-terra
+Launch thinking: medium (profile)
+Usage: input 28000, output 3000, cache read 0, cache write 0, cost 0.08, turns 6
+Session: open · Generation: 1 · Work: running
+Queued: no · Queued follow-up: no · Blocked by result: no · Unread reports: 0
 Recent activity:
   4s ago   Completed read
   2s ago   Started lsp_diagnostics
