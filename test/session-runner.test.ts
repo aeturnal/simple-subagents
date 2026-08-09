@@ -24,6 +24,7 @@ class FakeChildProcess extends EventEmitter {
   readonly stderr = new EventEmitter();
   readonly stderrText: string[] = [];
   readonly signals: NodeJS.Signals[] = [];
+  readonly signalResults: boolean[] = [];
   readonly exits: Array<{ code: number | null; signal?: NodeJS.Signals }> = [];
 
   constructor() {
@@ -33,7 +34,7 @@ class FakeChildProcess extends EventEmitter {
 
   kill(signal: NodeJS.Signals): boolean {
     this.signals.push(signal);
-    return true;
+    return this.signalResults.shift() ?? true;
   }
 
   close(code: number | null = 0, signal?: NodeJS.Signals): void {
@@ -530,15 +531,42 @@ test("graceful close requests internal shutdown and resolves after a clean exit"
   })}\n`));
   await Promise.resolve();
   assert.equal(child.signals.length, 0);
-  assert.equal(activeCloseTimer(timers).delay, 5_000);
+  const fallbackTimer = activeCloseTimer(timers);
+  assert.equal(fallbackTimer.delay, 5_000);
 
   child.close(0);
   await closing;
+  assert.equal(fallbackTimer.cleared, true);
   assert.deepEqual(await session.closed, {
     exitCode: 0,
     expected: true,
     stderr: "",
   });
+});
+
+test("graceful close sends TERM, KILL, and rejects on schedule when shutdown RPC never responds", async () => {
+  const child = new FakeChildProcess();
+  const { timers, dependencies } = closeTimers();
+  const session = await openReadySession(child, dependencies);
+
+  const closing = session.close();
+  void closing.catch(() => {});
+  assert.equal(child.stdin.writes.length, 2, "close must write an RPC shutdown command");
+
+  const termTimer = activeCloseTimer(timers);
+  assert.equal(termTimer.delay, 5_000);
+  termTimer.callback();
+  assert.deepEqual(child.signals, ["SIGTERM"]);
+
+  const killTimer = activeCloseTimer(timers);
+  assert.equal(killTimer.delay, 5_000);
+  killTimer.callback();
+  assert.deepEqual(child.signals, ["SIGTERM", "SIGKILL"]);
+
+  const finalTimer = activeCloseTimer(timers);
+  assert.equal(finalTimer.delay, 5_000);
+  finalTimer.callback();
+  await assert.rejects(closing, /did not exit after SIGKILL/u);
 });
 
 test("graceful close sends TERM when internal shutdown does not exit", async () => {
@@ -562,6 +590,19 @@ test("graceful close sends TERM when internal shutdown does not exit", async () 
   assert.deepEqual(child.signals, ["SIGTERM"]);
   child.close(143, "SIGTERM");
   await closing;
+});
+
+test("graceful close rejects when TERM delivery fails", async () => {
+  const child = new FakeChildProcess();
+  child.signalResults.push(false);
+  const { timers, dependencies } = closeTimers();
+  const session = await openReadySession(child, dependencies);
+
+  const closing = session.close();
+  void closing.catch(() => {});
+  activeCloseTimer(timers).callback();
+  await assert.rejects(closing, /Failed to send SIGTERM/u);
+  assert.deepEqual(child.signals, ["SIGTERM"]);
 });
 
 test("graceful close sends KILL after TERM does not exit", async () => {

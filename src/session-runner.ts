@@ -279,10 +279,16 @@ export class PiRpcSessionRunner implements SessionRunner {
     const close = (): Promise<void> => {
       if (closePromise) return closePromise;
       closePromise = closed.then(() => {});
-      void this.sendCommand(child, "prompt", `/${CHILD_SHUTDOWN_COMMAND}`).then(
-        () => schedule(sendTerm),
-        () => schedule(sendTerm),
-      );
+      schedule(sendTerm);
+      try {
+        child.stdin.write(`${JSON.stringify({
+          id: `prompt-${++nextCommandId}`,
+          type: "prompt",
+          message: `/${CHILD_SHUTDOWN_COMMAND}`,
+        })}\n`);
+      } catch {
+        // Escalation remains active when the best-effort shutdown prompt cannot be delivered.
+      }
       return closePromise;
     };
 
