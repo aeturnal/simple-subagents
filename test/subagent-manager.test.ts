@@ -275,6 +275,180 @@ test("open session failure marks only that session failed and releases its open 
   assert.equal(runner.openCalls.length, 9);
 });
 
+test("follow-up starts the next numbered generation only after its result barrier is released", async () => {
+  const runner = new ControlledSessionRunner();
+  const manager = new SubagentManager({ runner, now: () => 100 });
+
+  await manager.enqueue(requests(1), profiles, defaults);
+  await manager.send("job-1", "Review the error path next");
+  runner.sessions[0]?.emit({
+    type: "settled",
+    result: {
+      output: "first result",
+      stderr: "",
+      usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0, turns: 1 },
+      malformedEventCount: 0,
+    },
+  });
+  await flush();
+
+  assert.equal(manager.get("job-1")?.generation.number, 1);
+  assert.equal(manager.get("job-1")?.generation.resultState, "ready");
+  assert.deepEqual(runner.sessions[0]?.prompts, ["Task 1"]);
+
+  const internals = manager as unknown as {
+    sessions: Map<string, { session: SubagentSession }>;
+    pump(): void;
+  };
+  const entry = internals.sessions.get("job-1");
+  assert.ok(entry);
+  entry.session.generation.resultState = "discarded";
+  internals.pump();
+  await flush();
+
+  assert.equal(manager.get("job-1")?.generation.number, 2);
+  assert.equal(manager.get("job-1")?.generation.state, "running");
+  assert.deepEqual(runner.sessions[0]?.prompts, ["Task 1", "Review the error path next"]);
+});
+
+test("follow-up retains only one queued prompt", async () => {
+  const runner = new ControlledSessionRunner();
+  const manager = new SubagentManager({ runner });
+
+  await manager.enqueue(requests(1), profiles, defaults);
+  await manager.send("job-1", "First follow-up");
+
+  await assert.rejects(
+    manager.send("job-1", "Second follow-up"),
+    /queued follow-up/i,
+  );
+  assert.deepEqual(runner.sessions[0]?.prompts, ["Task 1"]);
+});
+
+test("follow-up waits for scheduler capacity behind earlier queued work", async () => {
+  const runner = new ControlledSessionRunner({ deferOpens: true });
+  const manager = new SubagentManager({ runner });
+
+  const enqueued = manager.enqueue(requests(5), profiles, defaults);
+  for (let index = 0; index < 5; index += 1) runner.resolveOpen(index);
+  await enqueued;
+  await manager.send("job-1", "Follow up after the first result");
+  runner.sessions[0]?.emit({
+    type: "settled",
+    result: {
+      output: "done",
+      stderr: "",
+      usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0, turns: 1 },
+      malformedEventCount: 0,
+    },
+  });
+  await flush();
+
+  const internals = manager as unknown as {
+    sessions: Map<string, { session: SubagentSession }>;
+    pump(): void;
+  };
+  const first = internals.sessions.get("job-1");
+  assert.ok(first);
+  first.session.generation.resultState = "discarded";
+  internals.pump();
+  await flush();
+
+  assert.deepEqual(runner.sessions[4]?.prompts, ["Task 5"]);
+  assert.equal(manager.get("job-1")?.generation.state, "queued");
+  assert.deepEqual(runner.sessions[0]?.prompts, ["Task 1"]);
+
+  runner.sessions[1]?.emit({
+    type: "settled",
+    result: {
+      output: "done",
+      stderr: "",
+      usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0, turns: 1 },
+      malformedEventCount: 0,
+    },
+  });
+  await flush();
+
+  assert.equal(manager.get("job-1")?.generation.state, "running");
+  assert.deepEqual(runner.sessions[0]?.prompts, ["Task 1", "Follow up after the first result"]);
+});
+
+test("redirect steers running work without changing its generation or instruction", async () => {
+  const runner = new ControlledSessionRunner();
+  const manager = new SubagentManager({ runner, now: () => 100 });
+
+  await manager.enqueue(requests(1), profiles, defaults);
+  await manager.send("job-1", "Prioritize the failing test", "redirect");
+
+  const session = manager.get("job-1");
+  assert.equal(session?.generation.number, 1);
+  assert.equal(session?.generation.state, "running");
+  assert.equal(session?.request.task, "Task 1");
+  assert.equal(session?.generation.result, undefined);
+  assert.deepEqual(runner.sessions[0]?.steers, ["Prioritize the failing test"]);
+});
+
+test("redirect rejects queued and completed work with follow_up guidance", async () => {
+  const runner = new ControlledSessionRunner({ deferOpens: true });
+  const manager = new SubagentManager({ runner });
+
+  const enqueued = manager.enqueue(requests(5), profiles, defaults);
+  for (let index = 0; index < 5; index += 1) runner.resolveOpen(index);
+  await enqueued;
+
+  await assert.rejects(manager.send("job-5", "Change course", "redirect"), /follow_up/i);
+  runner.sessions[0]?.emit({
+    type: "settled",
+    result: {
+      output: "done",
+      stderr: "",
+      usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0, turns: 1 },
+      malformedEventCount: 0,
+    },
+  });
+  await flush();
+
+  await assert.rejects(manager.send("job-1", "Change course", "redirect"), /follow_up/i);
+  assert.deepEqual(runner.sessions[0]?.steers, []);
+  assert.deepEqual(runner.sessions[4]?.steers, []);
+});
+
+test("rejected redirect leaves running work unchanged", async () => {
+  const runner = new ControlledSessionRunner();
+  const manager = new SubagentManager({ runner, now: () => 100 });
+
+  await manager.enqueue(requests(1), profiles, defaults);
+  const running = runner.sessions[0];
+  assert.ok(running);
+  running.steer = async () => {
+    throw new Error("child rejected steer");
+  };
+
+  await assert.rejects(manager.send("job-1", "Change course", "redirect"), /child rejected steer/);
+  assert.deepEqual(manager.get("job-1")?.generation, {
+    number: 1,
+    state: "running",
+    resultState: "none",
+    createdAt: 100,
+    startedAt: 100,
+  });
+  assert.equal(manager.get("job-1")?.request.task, "Task 1");
+});
+
+test("send rejects closing, closed, and failed sessions", async () => {
+  const runner = new ControlledSessionRunner();
+  const manager = new SubagentManager({ runner });
+  await manager.enqueue(requests(1), profiles, defaults);
+
+  const internals = manager as unknown as { sessions: Map<string, { session: SubagentSession }> };
+  const entry = internals.sessions.get("job-1");
+  assert.ok(entry);
+  for (const state of ["closing", "closed", "failed"] as const) {
+    entry.session.state = state;
+    await assert.rejects(manager.send("job-1", "Continue"), new RegExp(state));
+  }
+});
+
 test("snapshot APIs return independent structured clones", async () => {
   const runner = new ControlledSessionRunner();
   const manager = new SubagentManager({ runner });

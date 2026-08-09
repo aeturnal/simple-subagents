@@ -8,6 +8,8 @@ interface InternalSession {
   session: SubagentSession;
   launchOptions: LaunchOptions;
   running?: RunningSubagentSession;
+  queuedFollowUp?: string;
+  generationPrompt?: string;
 }
 
 export class SubagentManager {
@@ -16,6 +18,7 @@ export class SubagentManager {
   private readonly sessions = new Map<string, InternalSession>();
   private readonly subscribers = new Set<(sessions: readonly SubagentSession[]) => void>();
   private readonly readyQueue: string[] = [];
+  private readonly followUpQueue: string[] = [];
   private readonly activeIds = new Set<string>();
   private nextId = 1;
   private nextReadyId = 1;
@@ -93,6 +96,32 @@ export class SubagentManager {
     return () => this.subscribers.delete(listener);
   }
 
+  async send(id: string, message: string, delivery: "follow_up" | "redirect" = "follow_up"): Promise<void> {
+    const entry = this.sessions.get(id);
+    if (!entry) throw new Error(`Unknown subagent session: ${id}`);
+    if (entry.session.state !== "open") {
+      throw new Error(`Session ${id} is ${entry.session.state} and cannot receive messages`);
+    }
+
+    if (delivery === "follow_up") {
+      if (entry.queuedFollowUp !== undefined) {
+        throw new Error(`Session ${id} already has a queued follow-up`);
+      }
+      entry.queuedFollowUp = message;
+      this.followUpQueue.push(id);
+      this.pump();
+      this.notify();
+      return;
+    }
+
+    if (delivery !== "redirect") throw new Error(`Unknown delivery: ${delivery}`);
+    if (entry.session.generation.state !== "running" || !this.activeIds.has(id)) {
+      throw new Error(`Session ${id} is not running; use follow_up instead`);
+    }
+    if (!entry.running) throw new Error(`Session ${id} has no running child`);
+    await entry.running.steer(message);
+  }
+
   private async open(entry: InternalSession, defaults: LaunchDefaults & { cwd: string }): Promise<void> {
     try {
       entry.running = await this.runner.open({
@@ -119,6 +148,7 @@ export class SubagentManager {
     this.pumping = true;
     try {
       this.moveOpenedSessionsToReadyQueue();
+      this.scheduleEligibleFollowUps();
       while (this.activeIds.size < 4) {
         const id = this.readyQueue[0];
         if (!id) return;
@@ -142,11 +172,13 @@ export class SubagentManager {
     const { session, running } = entry;
     if (!running) return;
 
+    const prompt = entry.generationPrompt ?? session.request.task;
+    entry.generationPrompt = undefined;
     session.generation.state = "running";
     session.generation.startedAt = this.now();
     this.notify();
     try {
-      await running.prompt(session.request.task);
+      await running.prompt(prompt);
     } catch (error) {
       if (!this.activeIds.delete(session.id)) return;
       session.generation.state = "failed";
@@ -165,6 +197,35 @@ export class SubagentManager {
     entry.session.generation.finishedAt = this.now();
     this.pump();
     this.notify();
+  }
+
+  private scheduleEligibleFollowUps(): void {
+    for (;;) {
+      const id = this.followUpQueue[0];
+      if (!id) return;
+      const entry = this.sessions.get(id);
+      if (!entry || entry.queuedFollowUp === undefined || entry.session.state !== "open") {
+        this.followUpQueue.shift();
+        continue;
+      }
+
+      const generation = entry.session.generation;
+      if (
+        generation.resultState === "ready"
+        || (generation.state !== "completed" && generation.state !== "failed" && generation.state !== "cancelled")
+      ) return;
+
+      entry.session.generation = {
+        number: generation.number + 1,
+        state: "queued",
+        resultState: "none",
+        createdAt: this.now(),
+      };
+      entry.generationPrompt = entry.queuedFollowUp;
+      entry.queuedFollowUp = undefined;
+      this.followUpQueue.shift();
+      this.readyQueue.push(id);
+    }
   }
 
   private moveOpenedSessionsToReadyQueue(): void {
