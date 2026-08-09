@@ -147,6 +147,68 @@ test("uses an actionable heading only for visible actionable row kinds", () => {
   assert.equal(plain(render([session("job-idle", "open", "completed", { generation: { finishedAt: 4_999 } })])[0] ?? ""), "○ Subagents");
 });
 
+test("appends the latest projected activity to actionable rows at normal width", () => {
+  const active = session("job-active", "open", "running", {
+    generation: {
+      activity: [
+        { type: "model", text: "Older model activity", timestamp: 8_000 },
+        {
+          type: "tool",
+          text: "Started read \r\u0007\u001B]8;;https://example.test\u0007safe-tool\u001B[2J",
+          timestamp: 9_000,
+        },
+      ],
+    },
+  });
+  const queued = session("job-queued", "open", "queued", {
+    reports: [{ sessionId: "job-queued", generation: 1, reportId: "progress-1", kind: "progress", message: "PRIVATE_PROGRESS_BODY", timestamp: 9_000 }],
+  });
+  const waiting = session("job-waiting", "open", "waiting_for_parent", {
+    reports: [{ sessionId: "job-waiting", generation: 1, reportId: "help-1", kind: "help_request", message: "PRIVATE_HELP_BODY", timestamp: 9_000 }],
+  });
+  const text = render([active, queued, waiting]).map(plain).join("\n");
+
+  assert.match(text, /job-active.*Started read safe-tool/u);
+  assert.match(text, /job-queued.*Progress reported/u);
+  assert.match(text, /job-waiting.*Help requested/u);
+  assert.doesNotMatch(text, /[\r\u0007]|Older model activity|PRIVATE_(?:PROGRESS|HELP)_BODY|\u001B\]|\u001B\[2J/u);
+});
+
+test("drops activity before the state, ID, and generation on narrow rows", () => {
+  const active = session("job-active", "open", "running", {
+    generation: { activity: [{ type: "tool", text: "Started read safe-tool", timestamp: 9_000 }] },
+  });
+  const text = plain(render([active], 10_000, 0, 55)[1] ?? "");
+
+  assert.match(text, /job-active.*gen 1.*running/u);
+  assert.doesNotMatch(text, /Started read safe-tool/u);
+});
+
+test("truncates activity only after the state, ID, and generation at constrained width", () => {
+  const active = session("job-active", "open", "running", {
+    generation: { activity: [{ type: "tool", text: "Started read safe-tool", timestamp: 9_000 }] },
+  });
+  const text = plain(render([active], 10_000, 0, 95)[1] ?? "");
+
+  assert.match(text, /job-active.*gen 1.*running.*Started read/u);
+  assert.doesNotMatch(text, /Started read safe-tool/u);
+  assert.ok(visibleWidth(text) <= 95);
+});
+
+test("keeps terminal and idle rows free of activity summaries", () => {
+  const terminal = session("job-terminal", "open", "completed", {
+    generation: { activity: [{ type: "tool", text: "Terminal activity", timestamp: 9_000 }] },
+  });
+  const idle = session("job-idle", "open", "completed", {
+    generation: { finishedAt: 4_999, activity: [{ type: "tool", text: "Idle activity", timestamp: 4_000 }] },
+  });
+  const text = render([terminal, idle]).map(plain).join("\n");
+
+  assert.match(text, /job-terminal.*completed/u);
+  assert.match(text, /1 idle subagent session remains open/u);
+  assert.doesNotMatch(text, /Terminal activity|Idle activity/u);
+});
+
 test("uses project status telemetry in compact, width-bounded state rows", () => {
   const running = session("job-running", "open", "running", {
     generation: {

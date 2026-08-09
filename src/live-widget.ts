@@ -1,5 +1,5 @@
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
-import { sliceByColumn, truncateToWidth, visibleWidth, type Component } from "@earendil-works/pi-tui";
+import { truncateToWidth, visibleWidth, type Component } from "@earendil-works/pi-tui";
 import { projectJobStatus, type JobStatus } from "./job-status.js";
 import type { SubagentSessionSnapshot } from "./subagent-manager.js";
 import type { WorkState } from "./types.js";
@@ -135,22 +135,20 @@ const formatStats = (status: Readonly<JobStatus>): string => {
   return parts.join(" · ");
 };
 
-const tailToWidth = (text: string, width: number): string => {
-  const safeWidth = Math.max(0, width);
-  const textWidth = visibleWidth(text);
-  return textWidth <= safeWidth ? text : sliceByColumn(text, textWidth - safeWidth, safeWidth, true);
-};
-
-const formatSessionRow = (prefix: string, facts: string, details: string, width: number): string => {
+const formatSessionRow = (prefix: string, facts: string, details: string, activity: string, width: number): string => {
   const safeWidth = Math.max(0, width);
   const prefixWidth = visibleWidth(prefix);
   if (prefixWidth >= safeWidth) return truncateToWidth(prefix, safeWidth, "");
 
-  const detailsWidth = visibleWidth(details);
-  const factsWidth = safeWidth - prefixWidth - 3 - detailsWidth;
-  if (factsWidth > 0) return `${prefix}  ${truncateToWidth(facts, factsWidth)} ${details}`;
-  if (safeWidth >= prefixWidth + 2 + detailsWidth) return `${prefix}  ${details}`;
-  return `${prefix}${tailToWidth(`  ${details}`, safeWidth - prefixWidth)}`;
+  const core = `${prefix}  ${facts}`;
+  if (visibleWidth(core) >= safeWidth) return truncateToWidth(core, safeWidth);
+
+  const coreWithDetails = details ? `${core} ${details}` : core;
+  if (visibleWidth(coreWithDetails) > safeWidth) return core;
+  if (!activity) return coreWithDetails;
+
+  const activityWidth = safeWidth - visibleWidth(coreWithDetails) - 1;
+  return activityWidth >= 5 ? `${coreWithDetails} ${truncateToWidth(activity, activityWidth)}` : coreWithDetails;
 };
 
 const idleSummary = (count: number): string =>
@@ -172,7 +170,9 @@ export function formatLiveWidgetLines(sessions: readonly SubagentSessionSnapshot
     const facts = theme.fg("muted", `${row.status.id} · gen ${row.status.generationNumber ?? 0} · ${rowLabel(row.kind)}`);
     const stats = formatStats(row.status);
     const details = stats ? theme.fg("dim", `· ${stats}`) : "";
-    lines.push(formatSessionRow(prefix, facts, details, width));
+    const summary = isTerminalRowKind(row.kind) ? undefined : row.status.recentActivity.at(-1)?.summary;
+    const activity = summary ? theme.fg("dim", `· ${summary}`) : "";
+    lines.push(formatSessionRow(prefix, facts, details, activity, width));
   });
 
   if (visible.idleOpenCount > 0) lines.push(theme.fg("dim", idleSummary(visible.idleOpenCount)));
