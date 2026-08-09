@@ -137,6 +137,7 @@ interface InternalSession {
   helpReportId?: string;
   helpQuestion?: string;
   helpReport?: SubagentReport;
+  helpSelectedGeneration?: number;
   helpResumeUsage?: UsageStats;
   generationPrompt?: string;
   partialResult?: SessionResult;
@@ -1149,6 +1150,7 @@ export class SubagentManager {
     entry.helpResumeUsage = undefined;
     entry.helpQuestion = undefined;
     entry.helpReport = undefined;
+    entry.helpSelectedGeneration = undefined;
     entry.session.pendingHelpReportId = undefined;
     entry.session.pendingHelpQuestion = undefined;
   }
@@ -1183,6 +1185,7 @@ export class SubagentManager {
       };
       entry.partialResult = undefined;
       entry.helpResumeUsage = undefined;
+      entry.helpSelectedGeneration = undefined;
       entry.session.errorMessage = undefined;
       entry.generationPrompt = entry.queuedFollowUp;
       entry.queuedFollowUp = undefined;
@@ -1360,7 +1363,12 @@ export class SubagentManager {
       timestamp: event.timestamp,
     };
     const recordBytes = reportRecordBytes(report);
-    if (event.kind === "help_request" && entry.helpReportId === undefined) {
+    if (
+      event.kind === "help_request"
+      && entry.helpSelectedGeneration !== entry.session.generation.number
+      && entry.helpReportId === undefined
+    ) {
+      entry.helpSelectedGeneration = entry.session.generation.number;
       entry.helpReportId = report.reportId;
       entry.helpQuestion = report.message;
       entry.helpReport = report;

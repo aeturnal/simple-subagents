@@ -2944,6 +2944,107 @@ test("help_waiting emits once only after the selected report settles and an imme
   assert.deepEqual(child.prompts, ["Task 1", "Use the stable API"]);
 });
 
+test("one generation auto-delivers only its first bounded help report", async () => {
+  const runner = new ControlledSessionRunner();
+  const manager = new SubagentManager({ runner, now: () => 100 });
+  const events: Array<{ type: string; report?: { reportId: string; message: string } }> = [];
+  manager.subscribeEvents((event) => events.push(event as typeof events[number]));
+
+  await manager.enqueue(requests(1), profiles, defaults);
+  const child = runner.sessions[0];
+  assert.ok(child);
+  const largeMessage = (id: string): string => `${id}: ${"x".repeat(REPORT_MAX_BYTES)}`;
+  for (let index = 0; index < 20; index += 1) {
+    child.emit({
+      type: "report",
+      reportId: `help-${index}`,
+      kind: "help_request",
+      message: largeMessage(`help-${index}`),
+      timestamp: index + 1,
+    });
+  }
+  child.emit({ type: "report", reportId: "help-0", kind: "help_request", message: "duplicate", timestamp: 21 });
+
+  const beforeSettlement = manager.get("job-1");
+  assert.ok(beforeSettlement);
+  assert.equal(beforeSettlement.generation.state, "running");
+  assert.equal(beforeSettlement.pendingHelpReportId, undefined);
+  assert.ok(beforeSettlement.reports.length < 20);
+  assert.ok(beforeSettlement.reports.length > 0);
+  assert.ok(beforeSettlement.reports.every((report) => Buffer.byteLength(report.message, "utf8") <= REPORT_MAX_BYTES));
+  assert.ok(beforeSettlement.reportBytes <= REPORT_INBOX_MAX_BYTES);
+  const boundedIds = beforeSettlement.reports.map((report) => report.reportId);
+  assert.equal(new Set(boundedIds).size, boundedIds.length);
+
+  child.emit({
+    type: "settled",
+    result: {
+      output: "paused for help",
+      stderr: "",
+      usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0, turns: 1 },
+      malformedEventCount: 0,
+    },
+  });
+  child.emit({
+    type: "settled",
+    result: {
+      output: "duplicate settlement",
+      stderr: "",
+      usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0, turns: 1 },
+      malformedEventCount: 0,
+    },
+  });
+  await flush();
+
+  assert.equal(manager.get("job-1")?.pendingHelpReportId, "help-0");
+  assert.equal(manager.get("job-1")?.pendingHelpQuestion?.startsWith("help-0: "), true);
+  assert.equal(events.filter((event) => event.type === "report_added").length, 20);
+  assert.equal(events.filter((event) => event.type === "help_waiting").length, 1);
+  assert.deepEqual(manager.readInbox("job-1").map((report) => report.reportId), boundedIds);
+
+  await manager.send("job-1", "parent answer");
+  await flush();
+  assert.equal(manager.get("job-1")?.generation.state, "running");
+  assert.equal(manager.get("job-1")?.pendingHelpReportId, undefined);
+
+  child.emit({ type: "report", reportId: "help-after-answer", kind: "help_request", message: largeMessage("help-after-answer"), timestamp: 30 });
+  child.emit({
+    type: "settled",
+    result: {
+      output: "completed after answer",
+      stderr: "",
+      usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0, turns: 1 },
+      malformedEventCount: 0,
+    },
+  });
+  await flush();
+
+  assert.equal(manager.get("job-1")?.generation.state, "completed");
+  assert.equal(manager.get("job-1")?.pendingHelpReportId, undefined);
+  assert.equal(events.filter((event) => event.type === "help_waiting").length, 1);
+  assert.equal(events.filter((event) => event.type === "report_added").length, 21);
+  assert.deepEqual(manager.readInbox("job-1").map((report) => report.reportId), ["help-after-answer"]);
+
+  manager.discard("job-1");
+  await manager.send("job-1", "new generation");
+  await flush();
+  child.emit({ type: "report", reportId: "help-generation-2", kind: "help_request", message: largeMessage("help-generation-2"), timestamp: 40 });
+  child.emit({
+    type: "settled",
+    result: {
+      output: "paused again",
+      stderr: "",
+      usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0, turns: 1 },
+      malformedEventCount: 0,
+    },
+  });
+  await flush();
+
+  assert.equal(manager.get("job-1")?.generation.number, 2);
+  assert.equal(manager.get("job-1")?.pendingHelpReportId, "help-generation-2");
+  assert.equal(events.filter((event) => event.type === "help_waiting").length, 2);
+});
+
 test("help request remains in the inbox when later progress exceeds its bound", async () => {
   const runner = new ControlledSessionRunner();
   const manager = new SubagentManager({ runner });
@@ -3133,7 +3234,7 @@ test("resumed output and stderr replace rather than concatenate the pre-help par
   assert.equal(result?.stderrTruncation, undefined);
 });
 
-test("a second help cycle carries forward each prior prompt exactly once", async () => {
+test("later help reports stay inbox-only after the first answer in a generation", async () => {
   const runner = new ControlledSessionRunner();
   const manager = new SubagentManager({ runner, now: () => 100 });
 
@@ -3142,7 +3243,6 @@ test("a second help cycle carries forward each prior prompt exactly once", async
   assert.ok(child);
   const first = { input: 1, output: 2, cacheRead: 3, cacheWrite: 4, cost: 1, turns: 1 };
   const second = { input: 5, output: 6, cacheRead: 7, cacheWrite: 8, cost: 2, turns: 2 };
-  const third = { input: 9, output: 10, cacheRead: 11, cacheWrite: 12, cost: 3, turns: 3 };
   child.emit({ type: "report", reportId: "help-1", kind: "help_request", message: "First question", timestamp: 101 });
   child.emit({ type: "settled", result: { output: "paused one", stderr: "", usage: first, malformedEventCount: 0 } });
   await flush();
@@ -3150,20 +3250,15 @@ test("a second help cycle carries forward each prior prompt exactly once", async
   await manager.send("job-1", "First answer");
   child.emit({ type: "telemetry", usage: second });
   child.emit({ type: "report", reportId: "help-2", kind: "help_request", message: "Second question", timestamp: 102 });
-  child.emit({ type: "settled", result: { output: "paused two", stderr: "", usage: second, malformedEventCount: 0 } });
+  child.emit({ type: "settled", result: { output: "done", stderr: "", usage: second, malformedEventCount: 0 } });
   await flush();
+
+  assert.equal(manager.get("job-1")?.generation.state, "completed");
+  assert.equal(manager.get("job-1")?.pendingHelpReportId, undefined);
   assert.deepEqual(manager.get("job-1")?.generation.usage, {
     input: 6, output: 8, cacheRead: 10, cacheWrite: 12, cost: 3, turns: 3,
   });
-
-  await manager.send("job-1", "Second answer");
-  child.emit({ type: "telemetry", usage: third });
-  child.emit({ type: "settled", result: { output: "done", stderr: "", usage: third, malformedEventCount: 0 } });
-  await flush();
-
-  assert.deepEqual(manager.get("job-1")?.generation.usage, {
-    input: 15, output: 18, cacheRead: 21, cacheWrite: 24, cost: 6, turns: 6,
-  });
+  assert.deepEqual(manager.readInbox("job-1").map((report) => report.reportId), ["help-1", "help-2"]);
 });
 
 test("help reply resumes the same generation after prompt acceptance for follow-up and redirect", async () => {
@@ -3340,7 +3435,7 @@ test("synchronous settled help reply clears only the answered pending help", asy
   assert.equal(session?.pendingHelpQuestion, undefined);
 });
 
-test("synchronous new help and settlement leaves the new help waiting", async () => {
+test("synchronous later help after a reply does not become a second pending question", async () => {
   const runner = new SynchronousHelpReplyRunner(true);
   const manager = new SubagentManager({ runner, now: () => 100 });
 
@@ -3363,10 +3458,11 @@ test("synchronous new help and settlement leaves the new help waiting", async ()
   await flush();
 
   const session = manager.get("job-1");
-  assert.equal(session?.generation.state, "waiting_for_parent");
-  assert.equal(session?.generation.resultState, "none");
-  assert.equal(session?.pendingHelpReportId, "new-help");
-  assert.equal(session?.pendingHelpQuestion, "A new question");
+  assert.equal(session?.generation.state, "completed");
+  assert.equal(session?.generation.resultState, "ready");
+  assert.equal(session?.pendingHelpReportId, undefined);
+  assert.equal(session?.pendingHelpQuestion, undefined);
+  assert.deepEqual(manager.readInbox("job-1").map((report) => report.reportId), ["old-help", "new-help"]);
 });
 
 test("help-only inbox evicts inactive help reports within its byte limit", async () => {
