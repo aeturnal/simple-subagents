@@ -4,6 +4,7 @@ import { Check } from "typebox/value";
 import {
   AgentsParams,
   ControlParams,
+  SendParams,
   StartParams,
   startParamsFor,
   StatusParams,
@@ -978,6 +979,89 @@ test("controlJobs propagates formatter failures", async () => {
   await assert.rejects(controlJobs({ action: "collect", ids: ["job-1"] }, { manager } as ToolServices), /formatting unavailable/);
 });
 
+test("subagent_send validates its public boundary and delivers private messages without echoing them", async () => {
+  const pi = new FakePi();
+  const { services, runner } = createServices();
+  registerSubagentTools(pi as never, services);
+  const send = pi.tools.get("subagent_send");
+  assert.ok(send);
+
+  assert.equal(Check(send.parameters, { id: "job-1", message: "private follow-up" }), true);
+  assert.equal(Check(send.parameters, { id: "job-1", message: "private follow-up", delivery: "follow_up" }), true);
+  assert.equal(Check(send.parameters, { id: "job-1", message: "private redirect", delivery: "redirect" }), true);
+  assert.equal(Check(send.parameters, { id: "job-0", message: "private follow-up" }), false);
+  assert.equal(Check(send.parameters, { id: "job-1", message: "" }), false);
+  assert.equal(Check(send.parameters, { id: "job-1", message: "x".repeat(51_201) }), false);
+  assert.equal(Check(send.parameters, { id: "job-1", message: "private", extra: true }), false);
+
+  await startJobs({ tasks: [{ task: "first task" }] }, services, {} as never);
+  const oversized = "😀".repeat(12_801);
+  assert.equal(Check(send.parameters, { id: "job-1", message: oversized }), true);
+  const rejectedBytes = await send.execute("call", { id: "job-1", message: oversized }, undefined, undefined, {} as never);
+  assert.equal(text(rejectedBytes), "Message exceeds 51200 UTF-8 bytes.");
+  assert.equal(services.manager.get("job-1")?.queuedFollowUp, false);
+  assert.deepEqual(runner.sessions[0]?.prompts, ["first task"]);
+  assert.deepEqual(runner.sessions[0]?.steers, []);
+
+  const queued = await send.execute("call", { id: "job-1", message: "PRIVATE_QUEUED_MESSAGE" }, undefined, undefined, {} as never);
+  assert.equal(text(queued), "Queued follow-up for job: job-1.");
+  assert.equal(services.manager.get("job-1")?.queuedFollowUp, true);
+  assertPublicJobDetails(queued.details);
+  assert.doesNotMatch(JSON.stringify(queued), /PRIVATE_QUEUED_MESSAGE/u);
+  assert.doesNotMatch(send.renderResult(queued, { expanded: true }, { fg: (_color: string, value: string) => value }).render(160).join("\n"), /PRIVATE_QUEUED_MESSAGE/u);
+});
+
+test("subagent_send reports immediate follow-ups, redirects, and help replies with safe status", async () => {
+  const pi = new FakePi();
+  const { services, runner } = createServices();
+  registerSubagentTools(pi as never, services);
+  const send = pi.tools.get("subagent_send");
+  assert.ok(send);
+
+  await startJobs({ tasks: [{ task: "first task" }] }, services, {} as never);
+  const redirected = await send.execute("call", { id: "job-1", message: "PRIVATE_REDIRECT", delivery: "redirect" }, undefined, undefined, {} as never);
+  assert.equal(text(redirected), "Redirected running job: job-1.");
+  assert.deepEqual(runner.sessions[0]?.steers, ["PRIVATE_REDIRECT"]);
+  assert.doesNotMatch(JSON.stringify(redirected), /PRIVATE_REDIRECT/u);
+
+  settle(runner, 0);
+  await flush();
+  await controlJobs({ action: "collect", ids: ["job-1"] }, services);
+  const immediate = await send.execute("call", { id: "job-1", message: "PRIVATE_IMMEDIATE" }, undefined, undefined, {} as never);
+  assert.equal(text(immediate), "Started follow-up for job: job-1.");
+  await flush();
+  assert.deepEqual(runner.sessions[0]?.prompts, ["first task", "PRIVATE_IMMEDIATE"]);
+  assert.equal(services.manager.get("job-1")?.generation.number, 2);
+
+  runner.sessions[0]?.emit({ type: "report", reportId: "help", kind: "help_request", message: "PRIVATE_HELP_QUESTION", timestamp: 1 });
+  settle(runner, 0, completed("stopped for help"));
+  await flush();
+  const helpReply = await send.execute("call", { id: "job-1", message: "PRIVATE_HELP_REPLY" }, undefined, undefined, {} as never);
+  assert.equal(text(helpReply), "Sent help reply to job: job-1.");
+  await flush();
+  assert.deepEqual(runner.sessions[0]?.prompts, ["first task", "PRIVATE_IMMEDIATE", "PRIVATE_HELP_REPLY"]);
+  assert.doesNotMatch(JSON.stringify(helpReply), /PRIVATE_HELP_REPLY|PRIVATE_HELP_QUESTION/u);
+});
+
+test("subagent_send reports unknown IDs and invalid delivery states without sending", async () => {
+  const pi = new FakePi();
+  const { services, runner } = createServices();
+  registerSubagentTools(pi as never, services);
+  const send = pi.tools.get("subagent_send");
+  assert.ok(send);
+
+  const unknown = await send.execute("call", { id: "job-404", message: "PRIVATE_UNKNOWN" }, undefined, undefined, {} as never);
+  assert.equal(text(unknown), "Unknown job: job-404");
+
+  await startJobs({ tasks: [{ task: "first task" }] }, services, {} as never);
+  settle(runner, 0);
+  await flush();
+  const invalidDelivery = await send.execute("call", { id: "job-1", message: "PRIVATE_REJECTED", delivery: "redirect" }, undefined, undefined, {} as never);
+  assert.equal(text(invalidDelivery), "Cannot redirect job: job-1 is not running; use follow_up instead.");
+  assert.deepEqual(runner.sessions[0]?.steers, []);
+  assert.doesNotMatch(JSON.stringify(invalidDelivery), /PRIVATE_REJECTED/u);
+});
+
 test("registered tools expose strict schema boundaries and required guidance", () => {
   const pi = new FakePi();
   const { services } = createServices();
@@ -988,6 +1072,7 @@ test("registered tools expose strict schema boundaries and required guidance", (
     "subagent_start",
     "subagent_status",
     "subagent_wait",
+    "subagent_send",
     "subagent_control",
   ]);
 
@@ -1034,6 +1119,13 @@ test("registered tools expose strict schema boundaries and required guidance", (
   assert.ok(pi.tools.get("subagent_wait"));
   assert.equal(pi.tools.get("subagent_wait")?.parameters, WaitParams);
   assert.match(pi.tools.get("subagent_wait")?.description ?? "", /at most 5 minutes/i);
+  assert.ok(pi.tools.get("subagent_send"));
+  assert.equal(pi.tools.get("subagent_send")?.parameters, SendParams);
+  const sendDescription = pi.tools.get("subagent_send")?.description ?? "";
+  assert.match(sendDescription, /follow_up.*generation.*result.*barrier/i);
+  assert.match(sendDescription, /help request/i);
+  assert.match(sendDescription, /redirect.*current running/i);
+  assert.match(sendDescription, /sessions stay open/i);
 });
 
 const runtimeStartTool = async (allowThinkingOverrides: boolean) => {

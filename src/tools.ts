@@ -1,3 +1,4 @@
+import { Buffer } from "node:buffer";
 import { StringEnum } from "@earendil-works/pi-ai";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Text } from "@earendil-works/pi-tui";
@@ -17,7 +18,7 @@ import {
   selectStatusList,
   type JobStatus,
 } from "./job-status.js";
-import { capCollectedPayload, formatCollectedResult } from "./output.js";
+import { CAPTURED_TEXT_MAX_BYTES, capCollectedPayload, formatCollectedResult } from "./output.js";
 import { buildPublicAgentDiscovery, formatUnknownProfileDiagnostic, type PublicAgentProfile } from "./profile-discovery.js";
 import {
   THINKING_LEVELS,
@@ -77,12 +78,18 @@ export const WaitParams = Type.Object({
     default: 60_000,
   })),
 });
+export const SendParams = Type.Object({
+  id: Type.String({ pattern: "^job-[1-9][0-9]*$" }),
+  message: Type.String({ minLength: 1, maxLength: CAPTURED_TEXT_MAX_BYTES }),
+  delivery: Type.Optional(StringEnum(["follow_up", "redirect"] as const, { default: "follow_up" })),
+}, { additionalProperties: false });
 
 export type StartInput = Static<typeof EnabledStartParams>;
 export type AgentsInput = Static<typeof AgentsParams>;
 export type StatusInput = Static<typeof StatusParams>;
 export type ControlInput = Static<typeof ControlParams>;
 export type WaitInput = Static<typeof WaitParams>;
+export type SendInput = Static<typeof SendParams>;
 export type WriteConfirmation = "approved" | "declined" | "unavailable";
 
 export interface ToolServices {
@@ -137,7 +144,7 @@ const toPublicJobDetail = (session: PublicSession, task = session.request.task):
 export interface ToolDetails {
   jobs: PublicJobDetail[];
   diagnostics: string[];
-  operation?: "agents" | "start" | "status" | "wait" | "cancel" | "collect" | "discard";
+  operation?: "agents" | "start" | "status" | "wait" | "send" | "cancel" | "collect" | "discard";
   profiles?: PublicAgentProfile[];
   omittedProfiles?: number;
   statuses?: JobStatus[];
@@ -304,6 +311,54 @@ export async function waitJobs(
       ? `Wait timed out after ${timeoutMs} ms: ${jobs}.\nDo not wait again immediately; continue other work or return control.`
       : `Wait aborted: ${jobs}.`;
   return { content: [{ type: "text", text: content }], details: result };
+}
+
+const expectedSendDiagnostic = (delivery: SendInput["delivery"], id: string, error: unknown): string | undefined => {
+  if (!(error instanceof Error)) return undefined;
+  if (/^Unknown subagent session: .+$/u.test(error.message)) return `Unknown job: ${boundedPreview(id)}`;
+  const unavailable = /^Session .+ is (opening|closing|closed|failed) and cannot receive messages$/u.exec(error.message);
+  if (unavailable) return `Cannot send to job: ${boundedPreview(id)} is ${unavailable[1]} and cannot receive messages.`;
+  if (/^Session .+ already has a queued help reply$/u.test(error.message)) {
+    return `Cannot send help reply to job: ${boundedPreview(id)} already has a queued help reply.`;
+  }
+  if (/^Session .+ already has a queued follow-up$/u.test(error.message)) {
+    return `Cannot send follow-up to job: ${boundedPreview(id)} already has a queued follow-up.`;
+  }
+  if (delivery === "redirect" && /^Session .+ is not running; use follow_up instead$/u.test(error.message)) {
+    return `Cannot redirect job: ${boundedPreview(id)} is not running; use follow_up instead.`;
+  }
+  if (delivery === "redirect" && /^Session .+ has no running child$/u.test(error.message)) {
+    return `Cannot redirect job: ${boundedPreview(id)} has no running child.`;
+  }
+  return undefined;
+};
+
+export async function sendJob(input: SendInput, services: ToolServices): Promise<ToolResponse & { details: ToolDetails }> {
+  if (Buffer.byteLength(input.message, "utf8") > CAPTURED_TEXT_MAX_BYTES) {
+    const diagnostic = `Message exceeds ${CAPTURED_TEXT_MAX_BYTES} UTF-8 bytes.`;
+    return response(diagnostic, [], [diagnostic], "send");
+  }
+
+  const delivery = input.delivery ?? "follow_up";
+  const before = services.manager.get(input.id);
+  try {
+    await services.manager.send(input.id, input.message, delivery);
+  } catch (error) {
+    const diagnostic = expectedSendDiagnostic(delivery, input.id, error);
+    if (!diagnostic) throw error;
+    return response(diagnostic, [], [diagnostic], "send");
+  }
+
+  const session = services.manager.get(input.id);
+  if (!session) throw new Error(`Unknown subagent session: ${input.id}`);
+  const content = before?.generation.state === "waiting_for_parent"
+    ? `Sent help reply to job: ${boundedPreview(input.id)}.`
+    : delivery === "redirect"
+      ? `Redirected running job: ${boundedPreview(input.id)}.`
+      : session.queuedFollowUp
+        ? `Queued follow-up for job: ${boundedPreview(input.id)}.`
+        : `Started follow-up for job: ${boundedPreview(input.id)}.`;
+  return response(content, [session], [], "send");
 }
 
 const expectedControlDiagnostic = (action: ControlInput["action"], id: string, error: unknown): string | undefined => {
@@ -502,6 +557,19 @@ export function registerSubagentTools(
       0,
       0,
     ),
+  });
+  pi.registerTool({
+    name: "subagent_send",
+    label: "Send to Subagent",
+    description: [
+      "Send one message to an open subagent session; sessions stay open.",
+      "follow_up starts a new generation after the current result is collected or discarded, so an unread result is a barrier; it also answers a help request.",
+      "redirect changes the current running generation only and is rejected when the job is not running.",
+    ].join(" "),
+    parameters: SendParams,
+    execute: async (_id, input) => sendJob(input, services),
+    renderCall: (input, theme) => new Text(theme.fg("toolTitle", `subagent_send ${input.id} ${input.delivery ?? "follow_up"}`), 0, 0),
+    renderResult: (result, { expanded }, theme) => new Text(renderToolResult(result as ToolResponse & { details: ToolDetails }, expanded, theme), 0, 0),
   });
   pi.registerTool({
     name: "subagent_control",
