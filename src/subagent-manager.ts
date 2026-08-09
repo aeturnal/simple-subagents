@@ -136,6 +136,7 @@ export class SubagentManager {
   private nextReadyId = 1;
   private pumping = false;
   private closeAllPromise?: Promise<void>;
+  private shutdownPromise?: Promise<void>;
   private closingAll = false;
 
   constructor(options: {
@@ -155,7 +156,7 @@ export class SubagentManager {
     profiles: ReadonlyMap<string, AgentProfile>,
     defaults: LaunchDefaults & { cwd: string },
   ): Promise<SubagentSession[]> {
-    if (this.closingAll) throw new Error("Subagent manager is shutting down and cannot enqueue sessions");
+    if (this.closingAll || this.shutdownPromise) throw new Error("Subagent manager is shutting down and cannot enqueue sessions");
     if (requests.length === 0) throw new Error("Enqueue requires at least one session");
 
     const selected = requests.map((request) => {
@@ -306,7 +307,31 @@ export class SubagentManager {
   }
 
   shutdown(): Promise<void> {
-    return this.closeAll();
+    if (this.shutdownPromise) return this.shutdownPromise;
+
+    let resolveOperation!: () => void;
+    let rejectOperation!: (error: unknown) => void;
+    const operation = new Promise<void>((resolve, reject) => {
+      resolveOperation = resolve;
+      rejectOperation = reject;
+    });
+    this.shutdownPromise = operation;
+
+    try {
+      void this.closeAll().then(
+        () => {
+          void this.waitForNoOpenChildren().then(resolveOperation, rejectOperation);
+        },
+        rejectOperation,
+      );
+    } catch (error) {
+      rejectOperation(error);
+    }
+    const clearOperation = () => {
+      if (this.shutdownPromise === operation) this.shutdownPromise = undefined;
+    };
+    void operation.then(clearOperation, clearOperation);
+    return operation;
   }
 
   async cancel(id: string): Promise<SubagentSessionSnapshot> {
@@ -997,6 +1022,30 @@ export class SubagentManager {
       if (entry.session.state === "opening" || entry.session.state === "closing" || entry.childPotentiallyLive) count += 1;
     }
     return count;
+  }
+
+  private waitForNoOpenChildren(): Promise<void> {
+    if (!this.hasOpenChildren()) return Promise.resolve();
+
+    return new Promise<void>((resolve) => {
+      let settled = false;
+      let unsubscribe: (() => void) | undefined;
+      const settle = () => {
+        if (settled || this.hasOpenChildren()) return;
+        settled = true;
+        const stop = unsubscribe;
+        unsubscribe = undefined;
+        stop?.();
+        resolve();
+      };
+
+      unsubscribe = this.subscribe(settle);
+      if (settled) {
+        const stop = unsubscribe;
+        unsubscribe = undefined;
+        stop();
+      }
+    });
   }
 
   private waitResult(

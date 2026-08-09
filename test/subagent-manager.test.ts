@@ -5,7 +5,7 @@ import { projectJobStatus } from "../src/job-status.js";
 import { SubagentManager } from "../src/subagent-manager.js";
 import { CAPTURED_TEXT_MAX_BYTES, truncateUtf8 } from "../src/output.js";
 import { ControlledSession, ControlledSessionRunner } from "./helpers/controlled-session.ts";
-import { PiRpcSessionRunner, type SessionOpenOptions, type SessionRunner } from "../src/session-runner.ts";
+import { PiRpcSessionRunner, TrackedSessionOpenError, type SessionOpenOptions, type SessionRunner } from "../src/session-runner.ts";
 import { REPORT_INBOX_MAX_BYTES, REPORT_MAX_BYTES, type AgentProfile, type JobRequest, type SubagentSession, type UsageStats } from "../src/types.ts";
 
 const profile: AgentProfile = {
@@ -1458,7 +1458,7 @@ test("hasOpenChildren clears on open failure and successful close", async () => 
   assert.equal(manager.hasOpenChildren(), false);
 });
 
-test("closeAll and shutdown share one mixed-state close without starting queued work", async () => {
+test("repeated shutdown calls share one mixed-state close without starting queued work", async () => {
   const runner = new ControlledSessionRunner({ deferOpens: true });
   const manager = new SubagentManager({ runner });
   const opening = manager.enqueue(requests(8), profiles, defaults);
@@ -1481,7 +1481,7 @@ test("closeAll and shutdown share one mixed-state close without starting queued 
   internals.activeIds.delete("job-3");
   internals.activeIds.delete("job-4");
 
-  const first = manager.closeAll();
+  const first = manager.shutdown();
   const second = manager.shutdown();
   assert.equal(first, second);
 
@@ -1526,13 +1526,15 @@ test("closeAll publishes its shared shutdown before close notifications can reen
   unsubscribe();
 
   assert.equal(reentrant, closing);
-  assert.equal(manager.shutdown(), closing);
+  const shutdown = manager.shutdown();
+  assert.notEqual(shutdown, closing);
+  assert.equal(manager.shutdown(), shutdown);
   await assert.rejects(manager.enqueue(requests(1), profiles, defaults), /shutting down/i);
   assert.equal(manager.list().length, 1);
   assert.equal(runner.openCalls.length, 1);
 
   releaseClose();
-  await closing;
+  await Promise.all([closing, shutdown]);
 
   const [replacement] = await manager.enqueue(requests(1), profiles, defaults);
   assert.equal(replacement?.id, "job-2");
@@ -1560,14 +1562,16 @@ test("closeAll rejects enqueues until its shared shutdown settles without leakin
   };
 
   const closing = manager.closeAll();
-  assert.equal(manager.shutdown(), closing);
+  const shutdown = manager.shutdown();
+  assert.notEqual(shutdown, closing);
+  assert.equal(manager.shutdown(), shutdown);
 
   await assert.rejects(manager.enqueue(requests(2), profiles, defaults), /shutting down/i);
   assert.equal(manager.list().length, 1);
   assert.equal(runner.openCalls.length, 1);
 
   releaseClose();
-  await closing;
+  await Promise.all([closing, shutdown]);
 
   const [replacement] = await manager.enqueue(requests(1), profiles, defaults);
   assert.equal(replacement?.id, "job-2");
@@ -1576,13 +1580,84 @@ test("closeAll rejects enqueues until its shared shutdown settles without leakin
   assert.equal(runner.openCalls.length, 2);
 });
 
-test("closeAll resolves without sessions", async () => {
+test("closeAll and shutdown resolve without sessions", async () => {
   const manager = new SubagentManager({ runner: new ControlledSessionRunner() });
 
-  const first = manager.closeAll();
+  const closeAll = manager.closeAll();
+  const shutdown = manager.shutdown();
+  assert.notEqual(closeAll, shutdown);
+  assert.equal(manager.shutdown(), shutdown);
+  await Promise.all([closeAll, shutdown]);
+});
+
+test("shutdown waits after a rejected close until the child reports its late exit", async () => {
+  const clock = new WaitClock();
+  const runner = new ControlledSessionRunner({ closeRejects: new Error("child close rejected") });
+  const manager = new SubagentManager({
+    runner,
+    setTimer: clock.setTimer,
+    clearTimer: clock.clearTimer,
+  });
+  await manager.enqueue(requests(1), profiles, defaults);
+  const child = runner.sessions[0];
+  assert.ok(child);
+
+  let settled = false;
+  const first = manager.shutdown();
   const second = manager.shutdown();
+  void first.then(() => { settled = true; });
+  await flush();
+
   assert.equal(first, second);
+  assert.equal(settled, false);
+  assert.equal(manager.get("job-1")?.state, "failed");
+  assert.equal(manager.hasOpenChildren(), true);
+  assert.equal((manager as unknown as { subscribers: Set<unknown> }).subscribers.size, 1);
+  assert.equal(clock.timers.size, 0);
+
+  child.exit({ exitCode: 0, expected: true, stderr: "" });
   await first;
+
+  assert.equal(settled, true);
+  assert.equal(manager.hasOpenChildren(), false);
+  assert.equal((manager as unknown as { subscribers: Set<unknown> }).subscribers.size, 0);
+  assert.equal(clock.timers.size, 0);
+});
+
+test("shutdown waits for a tracked failed open and resolves when process exit is confirmed", async () => {
+  let confirmExit!: () => void;
+  const processExit = new Promise<void>((resolve) => { confirmExit = resolve; });
+  const runner: SessionRunner = {
+    open: async () => { throw new TrackedSessionOpenError("readiness failed", processExit); },
+  };
+  const manager = new SubagentManager({ runner });
+  await manager.enqueue(requests(1), profiles, defaults);
+
+  let settled = false;
+  const shutdown = manager.shutdown().then(() => { settled = true; });
+  await flush();
+
+  assert.equal(settled, false);
+  assert.equal(manager.hasOpenChildren(), true);
+
+  confirmExit();
+  await shutdown;
+
+  assert.equal(settled, true);
+  assert.equal(manager.hasOpenChildren(), false);
+  assert.equal((manager as unknown as { subscribers: Set<unknown> }).subscribers.size, 0);
+});
+
+test("shutdown resolves for a confirmed-dead open failure", async () => {
+  const runner = new ControlledSessionRunner();
+  runner.failNextOpen(new Error("open failed"));
+  const manager = new SubagentManager({ runner });
+  await manager.enqueue(requests(1), profiles, defaults);
+
+  await manager.shutdown();
+
+  assert.equal(manager.hasOpenChildren(), false);
+  assert.equal(manager.get("job-1")?.state, "failed");
 });
 
 test("closeAll settles failed closes, closes the remaining children, and resets for later sessions", async () => {

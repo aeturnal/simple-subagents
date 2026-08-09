@@ -2529,15 +2529,20 @@ test("session_shutdown closes running, waiting, and idle children without confir
   assert.deepEqual(manager.list().map((session) => session.state), ["closed", "closed", "closed"]);
 });
 
-test("session_shutdown contains close failures and leaves its help listener removed", async () => {
+test("session_shutdown remains pending after close rejection with listeners removed, then reloads after late exit", async () => {
   const pi = new FakePi();
   const runner = new ControlledSessionRunner({ closeRejects: new Error("PRIVATE_CLOSE_FAILURE") });
   const manager = new SubagentManager({ runner });
   const listeners: Array<(event: Parameters<Parameters<SubagentManager["subscribeEvents"]>[0]>[0]) => void> = [];
+  let listenerCleanups = 0;
   const subscribeEvents = manager.subscribeEvents.bind(manager);
   manager.subscribeEvents = (listener) => {
     listeners.push(listener);
-    return subscribeEvents(listener);
+    const unsubscribe = subscribeEvents(listener);
+    return () => {
+      listenerCleanups += 1;
+      unsubscribe();
+    };
   };
   createSimpleSubagentsExtension({
     createManager: () => manager,
@@ -2552,17 +2557,38 @@ test("session_shutdown contains close failures and leaves its help listener remo
     { cwd: "/workspace" },
   );
 
-  await pi.emit("session_shutdown", {}, ctx);
+  let shutdownSettled = false;
+  const stopping = pi.emit("session_shutdown", {}, ctx).then(() => { shutdownSettled = true; });
+  await flush();
   listeners[0]?.({
     type: "report_added",
     report: { sessionId: "job-1", generation: 1, reportId: "captured", kind: "help_request", message: "must not deliver", timestamp: 1 },
   });
 
+  assert.equal(shutdownSettled, false);
+  assert.equal(listenerCleanups, 1);
+  assert.equal((manager as unknown as { eventSubscribers: Set<unknown> }).eventSubscribers.size, 0);
   assert.equal(pi.confirmations.length, 0);
   assert.equal(pi.sendAttempts, 0);
   assert.deepEqual(pi.notifications, []);
   assert.equal(manager.get("job-1")?.state, "failed");
   assert.equal(manager.hasOpenChildren(), true);
+
+  let startSettled = false;
+  const restarting = pi.emit("session_start", {}, ctx).then(() => { startSettled = true; });
+  await flush();
+  assert.equal(startSettled, false);
+  assert.equal(listeners.length, 1);
+
+  runner.sessions[0]?.exit({ exitCode: 0, expected: true, stderr: "" });
+  await Promise.all([stopping, restarting]);
+
+  assert.equal(shutdownSettled, true);
+  assert.equal(startSettled, true);
+  assert.equal(manager.hasOpenChildren(), false);
+  assert.equal(listeners.length, 2);
+  await pi.emit("session_shutdown", {}, ctx);
+  assert.equal(listenerCleanups, 2);
 });
 
 test("session_shutdown resets for a later session_start and closes its next child epoch", async () => {
