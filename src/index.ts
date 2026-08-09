@@ -162,7 +162,11 @@ export function createSimpleSubagentsExtension(dependencies: ExtensionDependenci
         } catch {
           return { cancel: true };
         }
-        return manager.hasOpenChildren() ? { cancel: true } : undefined;
+        if (manager.hasOpenChildren()) {
+          return { cancel: true };
+        } else {
+          return undefined;
+        }
       })();
       replacementGuard = operation;
       void operation.finally(() => {
@@ -182,11 +186,19 @@ export function createSimpleSubagentsExtension(dependencies: ExtensionDependenci
           `Allow ${requests.length} writable background job${requests.length === 1 ? "" : "s"}? Their work should not overlap.`,
         )) ? "approved" : "declined";
       },
-      defaults: (ctx) => ({
-        cwd: ctx.cwd,
-        parentModel: ctx.model ? `${ctx.model.provider}/${ctx.model.id}` : undefined,
-        thinkingLevel: ctx.thinkingLevel,
-      }),
+      defaults: (ctx) => {
+        let parentModel: string | undefined;
+        if (ctx.model) {
+          parentModel = `${ctx.model.provider}/${ctx.model.id}`;
+        } else {
+          parentModel = undefined;
+        }
+        return {
+          cwd: ctx.cwd,
+          parentModel,
+          thinkingLevel: ctx.thinkingLevel,
+        };
+      },
     };
 
     pi.on("session_start", async (_event, ctx) => {
@@ -219,9 +231,11 @@ export function createSimpleSubagentsExtension(dependencies: ExtensionDependenci
     pi.on("session_shutdown", async () => {
       clearHelpListener();
       clearUi();
-      shutdown ??= Promise.resolve()
-        .then(() => manager.shutdown())
-        .catch(() => {});
+      if (shutdown === undefined) {
+        shutdown = Promise.resolve()
+          .then(() => manager.shutdown())
+          .catch(() => {});
+      }
       await shutdown;
     });
   };
