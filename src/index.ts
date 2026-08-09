@@ -1,12 +1,46 @@
 import { getAgentDir, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { Buffer } from "node:buffer";
 import { join } from "node:path";
 import { discoverDefaultAgents, type DiscoverAgentsResult } from "./agents.js";
 import { loadConfig, type LoadConfigResult } from "./config.js";
 import { registerSubagentsUi } from "./dashboard.js";
+import { sanitizeTerminalText } from "./job-status.js";
+import { truncateUtf8 } from "./output.js";
 import { PiRpcSessionRunner, type SessionRunner } from "./session-runner.js";
 import { SubagentManager } from "./subagent-manager.js";
 import { registerSubagentTools, type ToolServices } from "./tools.js";
-import type { AgentProfile, JobRequest } from "./types.js";
+import { REPORT_MAX_BYTES, type AgentProfile, type JobRequest, type SubagentReport } from "./types.js";
+
+const HELP_MESSAGE_TYPE = "simple-subagents-help";
+const HELP_SESSION_ID_MAX_BYTES = 512;
+const HELP_DELIVERY_FAILURE = "Unable to deliver subagent help context.";
+
+const containMaybeAsync = (operation: () => unknown, onFailure: () => void): void => {
+  try {
+    const result = operation();
+    if (result && typeof (result as { then?: unknown }).then === "function") {
+      void Promise.resolve(result).catch(() => onFailure());
+    }
+  } catch {
+    onFailure();
+  }
+};
+
+const safeSessionId = (sessionId: string): string => {
+  const sanitized = sanitizeTerminalText(sessionId).replace(/\s+/gu, " ").trim();
+  return truncateUtf8(sanitized, HELP_SESSION_ID_MAX_BYTES).text || "unknown";
+};
+
+const formatHelpMessage = (report: SubagentReport): { sessionId: string; content: string } => {
+  const sessionId = safeSessionId(report.sessionId);
+  const generation = Number.isSafeInteger(report.generation) && report.generation >= 0
+    ? String(report.generation)
+    : "unknown";
+  const prefix = `Subagent help request\nSession: ${sessionId}\nGeneration: ${generation}\n\n`;
+  const helpBudget = Math.max(0, REPORT_MAX_BYTES - Buffer.byteLength(prefix, "utf8"));
+  const help = truncateUtf8(sanitizeTerminalText(report.message), helpBudget).text;
+  return { sessionId, content: `${prefix}${help}` };
+};
 
 export interface ExtensionDependencies {
   createManager?: (runner: SessionRunner) => SubagentManager;
@@ -26,7 +60,61 @@ export function createSimpleSubagentsExtension(dependencies: ExtensionDependenci
     let profiles = new Map<string, AgentProfile>();
     let toolsRegistered = false;
     let shutdown: Promise<void> | undefined;
+    let activeHelpListener: object | undefined;
+    let cleanupHelpListener: (() => void) | undefined;
     const cleanupUi = registerSubagentsUi(pi, manager);
+
+    const clearHelpListener = (): void => {
+      activeHelpListener = undefined;
+      const cleanup = cleanupHelpListener;
+      cleanupHelpListener = undefined;
+      cleanup?.();
+    };
+
+    const subscribeToHelp = (ctx: ExtensionContext): void => {
+      clearHelpListener();
+      if (typeof manager.subscribeEvents !== "function") return;
+      const listenerToken = {};
+      const seenReports = new Map<string, Set<string>>();
+      activeHelpListener = listenerToken;
+      const unsubscribe = manager.subscribeEvents((event) => {
+        if (activeHelpListener !== listenerToken || event.type !== "report_added" || event.report.kind !== "help_request") return;
+        const reportIds = seenReports.get(event.report.sessionId) ?? new Set<string>();
+        if (reportIds.has(event.report.reportId)) return;
+        reportIds.add(event.report.reportId);
+        seenReports.set(event.report.sessionId, reportIds);
+
+        const help = formatHelpMessage(event.report);
+        let failureNotificationAttempted = false;
+        const notifyFailure = (): void => {
+          if (failureNotificationAttempted || activeHelpListener !== listenerToken || !ctx.hasUI) return;
+          failureNotificationAttempted = true;
+          containMaybeAsync(
+            () => ctx.ui.notify(HELP_DELIVERY_FAILURE, "warning"),
+            () => {},
+          );
+        };
+
+        if (ctx.hasUI) {
+          containMaybeAsync(
+            () => ctx.ui.notify(`Subagent ${help.sessionId} requested help.`, "warning"),
+            notifyFailure,
+          );
+        }
+        containMaybeAsync(
+          () => pi.sendMessage({
+            customType: HELP_MESSAGE_TYPE,
+            content: help.content,
+            display: true,
+          }, { deliverAs: "nextTurn" }),
+          notifyFailure,
+        );
+      });
+      cleanupHelpListener = () => {
+        if (activeHelpListener === listenerToken) activeHelpListener = undefined;
+        unsubscribe();
+      };
+    };
 
     const services: ToolServices = {
       manager,
@@ -47,6 +135,7 @@ export function createSimpleSubagentsExtension(dependencies: ExtensionDependenci
     };
 
     pi.on("session_start", async (_event, ctx) => {
+      subscribeToHelp(ctx);
       const [loadedConfig, discovered] = await Promise.all([
         readConfig(join(resolveAgentDir(), "simple-subagents.json")),
         discoverProfiles(),
@@ -62,6 +151,7 @@ export function createSimpleSubagentsExtension(dependencies: ExtensionDependenci
     });
 
     pi.on("session_shutdown", async () => {
+      clearHelpListener();
       shutdown ??= (async () => {
         cleanupUi();
         await manager.shutdown();
