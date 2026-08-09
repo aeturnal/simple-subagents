@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import childProcess from "node:child_process";
 import { EventEmitter } from "node:events";
 import fs, { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
@@ -16,6 +17,7 @@ import {
 } from "../src/types.ts";
 
 class FakeChildProcess extends EventEmitter {
+  pid?: number;
   command?: string;
   args: string[] = [];
   spawnOptions?: unknown;
@@ -113,6 +115,7 @@ test("opens an isolated RPC child only after get_state readiness succeeds", asyn
   assert.equal(argumentValue(child.args, "--tools"), getChildLaunchToolAllowlist(profile(), "write").join(","));
   assert.deepEqual(child.spawnOptions, {
     cwd: "/workspace",
+    detached: true,
     shell: false,
     stdio: ["pipe", "pipe", "pipe"],
   });
@@ -174,6 +177,7 @@ test("uses PATH pi without a missing current script path", async () => {
     assert.equal(child.args.includes(missingScript), false);
     assert.deepEqual(child.spawnOptions, {
       cwd: "/workspace",
+      detached: true,
       shell: false,
       stdio: ["pipe", "pipe", "pipe"],
     });
@@ -214,6 +218,7 @@ test("uses PATH pi without a Bun virtual current script path", async () => {
     assert.equal(child.args[1], "rpc");
     assert.deepEqual(child.spawnOptions, {
       cwd: "/workspace",
+      detached: true,
       shell: false,
       stdio: ["pipe", "pipe", "pipe"],
     });
@@ -274,11 +279,18 @@ test("readiness spawn errors remove prompt data and listeners without exit track
   assertSessionListenerCounts(child, 0);
 });
 
-test("readiness timeout tracks a TERM/KILL-resistant child until its later close", async () => {
+test("readiness timeout signals the POSIX tree and tracks a resistant child until its later close", async () => {
   const child = new FakeChildProcess();
+  child.pid = 246;
+  const treeSignals: Array<{ target: number; signal: NodeJS.Signals }> = [];
   const timers: Array<{ callback: () => void; delay: number; cleared: boolean }> = [];
   const runner = new PiRpcSessionRunner({
     spawnProcess: () => child,
+    platform: "linux",
+    signalProcessTree(target, signal) {
+      treeSignals.push({ target, signal });
+      return true;
+    },
     setTimer(callback, delay) {
       const timer = { callback, delay, cleared: false };
       timers.push(timer);
@@ -305,7 +317,8 @@ test("readiness timeout tracks a TERM/KILL-resistant child until its later close
       && tracked.processExit instanceof Promise;
   });
   assert.ok(failure?.processExit);
-  assert.deepEqual(child.signals, ["SIGTERM"]);
+  assert.deepEqual(treeSignals, [{ target: -246, signal: "SIGTERM" }]);
+  assert.deepEqual(child.signals, []);
   assert.equal(child.stdout.listenerCount("data"), 0);
   assert.equal(child.stderr.listenerCount("data"), 0);
   assert.equal(child.listenerCount("close"), 1);
@@ -320,7 +333,11 @@ test("readiness timeout tracks a TERM/KILL-resistant child until its later close
   assert.ok(killTimer);
   assert.equal(killTimer.delay, 5_000);
   killTimer.callback();
-  assert.deepEqual(child.signals, ["SIGTERM", "SIGKILL"]);
+  assert.deepEqual(treeSignals, [
+    { target: -246, signal: "SIGTERM" },
+    { target: -246, signal: "SIGKILL" },
+  ]);
+  assert.deepEqual(child.signals, []);
   assert.doesNotThrow(() => child.emit("error", new Error("signal transport error")));
   await Promise.resolve();
   assert.equal(exited, false);
@@ -408,7 +425,12 @@ const openReadySession = async (
 ) => {
   const runner = new PiRpcSessionRunner({
     ...dependencies,
-    spawnProcess: () => child,
+    spawnProcess: (command, args, spawnOptions) => {
+      child.command = command;
+      child.args = [...args];
+      child.spawnOptions = spawnOptions;
+      return child;
+    },
   });
   const opening = runner.open(openOptions({ profile: profile({ systemPrompt: "" }) }));
   child.stdout.emit("data", Buffer.from(`${JSON.stringify({
@@ -955,6 +977,150 @@ test("failed KILL timeout rejects close but tracks actual exit with minimal reso
   child.close(0);
   assert.deepEqual(await session.closed, { exitCode: 0, expected: true, stderr: "" });
   assertSessionListenerCounts(child, 0);
+});
+
+test("POSIX close signals the detached Pi process group with TERM then KILL", async () => {
+  const child = new FakeChildProcess();
+  child.pid = 4_321;
+  const treeSignals: Array<{ target: number; signal: NodeJS.Signals }> = [];
+  const { timers, dependencies } = closeTimers();
+  const session = await openReadySession(child, {
+    ...dependencies,
+    platform: "linux",
+    signalProcessTree: (target, signal) => {
+      treeSignals.push({ target, signal });
+      return true;
+    },
+  });
+
+  let closed = false;
+  const first = session.close();
+  void first.then(() => { closed = true; });
+  const second = session.close();
+  assert.strictEqual(second, first);
+  assert.equal(child.stdin.writes.length, 2, "internal shutdown must be requested before escalation");
+
+  activeCloseTimer(timers).callback();
+  await Promise.resolve();
+  assert.deepEqual(treeSignals, [{ target: -4_321, signal: "SIGTERM" }]);
+  assert.deepEqual(child.signals, []);
+  assert.equal(closed, false);
+
+  activeCloseTimer(timers).callback();
+  await Promise.resolve();
+  assert.deepEqual(treeSignals, [
+    { target: -4_321, signal: "SIGTERM" },
+    { target: -4_321, signal: "SIGKILL" },
+  ]);
+  assert.deepEqual(child.signals, []);
+  assert.equal(closed, false);
+
+  child.close(null, "SIGKILL");
+  await first;
+  assert.equal(closed, true);
+});
+
+test("POSIX close falls back to the Pi PID without treating a failed group signal as delivery", async () => {
+  const child = new FakeChildProcess();
+  child.pid = 98;
+  const treeSignals: Array<{ target: number; signal: NodeJS.Signals }> = [];
+  const { timers, dependencies } = closeTimers();
+  const session = await openReadySession(child, {
+    ...dependencies,
+    platform: "linux",
+    signalProcessTree: (target, signal) => {
+      treeSignals.push({ target, signal });
+      return false;
+    },
+  });
+
+  const closing = session.close();
+  activeCloseTimer(timers).callback();
+  await Promise.resolve();
+
+  assert.deepEqual(treeSignals, [{ target: -98, signal: "SIGTERM" }]);
+  assert.deepEqual(child.signals, ["SIGTERM"]);
+  child.close(143, "SIGTERM");
+  await closing;
+});
+
+test("POSIX close retains failure and late-exit tracking when group and PID delivery fail", async () => {
+  const child = new FakeChildProcess();
+  child.pid = 99;
+  child.signalResults.push(false);
+  const { timers, dependencies } = closeTimers();
+  const session = await openReadySession(child, {
+    ...dependencies,
+    platform: "linux",
+    signalProcessTree: () => { throw new Error("group unavailable"); },
+  });
+
+  const closing = session.close();
+  activeCloseTimer(timers).callback();
+  await assert.rejects(closing, /Failed to send SIGTERM/u);
+
+  let exited = false;
+  void session.closed.then(() => { exited = true; });
+  await Promise.resolve();
+  assert.equal(exited, false);
+  assert.deepEqual(child.signals, ["SIGTERM"]);
+
+  child.close(0);
+  await session.closed;
+  assert.equal(exited, true);
+});
+
+test("Windows close runs taskkill for the Pi tree without a shell and forces KILL escalation", async (t) => {
+  const child = new FakeChildProcess();
+  child.pid = 7_654;
+  const taskkills: Array<{ command: string; args: string[]; options: unknown; process: EventEmitter }> = [];
+  t.mock.method(childProcess, "spawn", (command: string, args: string[], options: unknown) => {
+    const taskkill = new EventEmitter();
+    taskkills.push({ command, args: [...args], options, process: taskkill });
+    return taskkill;
+  });
+  syncBuiltinESMExports();
+
+  try {
+    const { timers, dependencies } = closeTimers();
+    const session = await openReadySession(child, { ...dependencies, platform: "win32" });
+    assert.deepEqual(child.spawnOptions, {
+      cwd: "/workspace",
+      detached: false,
+      shell: false,
+      stdio: ["pipe", "pipe", "pipe"],
+    });
+    const closing = session.close();
+
+    activeCloseTimer(timers).callback();
+    assert.deepEqual(taskkills[0], {
+      command: "taskkill",
+      args: ["/PID", "7654", "/T"],
+      options: { shell: false, stdio: "ignore", windowsHide: true },
+      process: taskkills[0]?.process,
+    });
+    taskkills[0]?.process.emit("close", 0);
+    await Promise.resolve();
+    await Promise.resolve();
+
+    activeCloseTimer(timers).callback();
+    assert.deepEqual(taskkills[1], {
+      command: "taskkill",
+      args: ["/PID", "7654", "/T", "/F"],
+      options: { shell: false, stdio: "ignore", windowsHide: true },
+      process: taskkills[1]?.process,
+    });
+    taskkills[1]?.process.emit("close", 0);
+    await Promise.resolve();
+    await Promise.resolve();
+    assert.deepEqual(child.signals, []);
+
+    child.close(null, "SIGKILL");
+    await closing;
+  } finally {
+    t.mock.restoreAll();
+    syncBuiltinESMExports();
+  }
 });
 
 test("graceful close sends TERM when internal shutdown does not exit", async () => {

@@ -206,6 +206,7 @@ export class TrackedSessionOpenError extends Error {
 
 export interface SessionSpawnOptions {
   cwd: string;
+  detached: boolean;
   shell: false;
   stdio: ["pipe", "pipe", "pipe"];
 }
@@ -220,6 +221,7 @@ export interface SessionProcessInput {
 }
 
 export interface SpawnedSessionProcess {
+  readonly pid?: number;
   stdin: SessionProcessInput;
   stdout: SessionProcessStream;
   stderr: SessionProcessStream;
@@ -232,6 +234,8 @@ export interface SpawnedSessionProcess {
 
 export interface PiRpcSessionRunnerDependencies {
   spawnProcess?(command: string, args: readonly string[], options: SessionSpawnOptions): SpawnedSessionProcess;
+  platform?: NodeJS.Platform;
+  signalProcessTree?(target: number, signal: NodeJS.Signals): boolean | Promise<boolean>;
   setTimer?(callback: () => void, delay: number): unknown;
   clearTimer?(timer: unknown): void;
   fileExists?(path: string): boolean;
@@ -240,6 +244,38 @@ export interface PiRpcSessionRunnerDependencies {
 
 const defaultSpawnProcess = (command: string, args: readonly string[], options: SessionSpawnOptions): SpawnedSessionProcess =>
   spawn(command, args, options) as unknown as SpawnedSessionProcess;
+
+const defaultSignalProcessTree = (
+  platform: NodeJS.Platform,
+  target: number,
+  signal: NodeJS.Signals,
+): boolean | Promise<boolean> => {
+  if (platform !== "win32") {
+    try {
+      return process.kill(target, signal);
+    } catch {
+      return false;
+    }
+  }
+
+  return new Promise<boolean>((resolve) => {
+    let settled = false;
+    const settle = (delivered: boolean) => {
+      if (settled) return;
+      settled = true;
+      resolve(delivered);
+    };
+    try {
+      const args = ["/PID", String(target), "/T"];
+      if (signal === "SIGKILL") args.push("/F");
+      const taskkill = spawn("taskkill", args, { shell: false, stdio: "ignore", windowsHide: true });
+      taskkill.once("error", () => settle(false));
+      taskkill.once("close", (code) => settle(code === 0));
+    } catch {
+      settle(false);
+    }
+  });
+};
 
 const getPiInvocation = (args: string[], fileExists: (path: string) => boolean): { command: string; args: string[] } => {
   const currentScript = process.argv[1];
@@ -276,6 +312,8 @@ const writePrompt = (profile: AgentProfile): { dir: string; path: string } | und
 
 export class PiRpcSessionRunner implements SessionRunner {
   private readonly spawnProcess: (command: string, args: readonly string[], options: SessionSpawnOptions) => SpawnedSessionProcess;
+  private readonly platform: NodeJS.Platform;
+  private readonly signalProcessTree: (target: number, signal: NodeJS.Signals) => boolean | Promise<boolean>;
   private readonly setTimer: (callback: () => void, delay: number) => unknown;
   private readonly clearTimer: (timer: unknown) => void;
   private readonly fileExists: (path: string) => boolean;
@@ -290,6 +328,9 @@ export class PiRpcSessionRunner implements SessionRunner {
 
   constructor(dependencies: PiRpcSessionRunnerDependencies = {}) {
     this.spawnProcess = dependencies.spawnProcess ?? defaultSpawnProcess;
+    this.platform = dependencies.platform ?? process.platform;
+    this.signalProcessTree = dependencies.signalProcessTree
+      ?? ((target, signal) => defaultSignalProcessTree(this.platform, target, signal));
     this.setTimer = dependencies.setTimer ?? ((callback, delay) => setTimeout(callback, delay));
     this.clearTimer = dependencies.clearTimer ?? ((timer) => clearTimeout(timer as NodeJS.Timeout));
     this.fileExists = dependencies.fileExists ?? existsSync;
@@ -415,6 +456,7 @@ export class PiRpcSessionRunner implements SessionRunner {
         const invocation = getPiInvocation(args, this.fileExists);
         child = this.spawnProcess(invocation.command, invocation.args, {
           cwd: options.cwd,
+          detached: this.platform !== "win32",
           shell: false,
           stdio: ["pipe", "pipe", "pipe"],
         });
@@ -428,6 +470,30 @@ export class PiRpcSessionRunner implements SessionRunner {
         settle(error instanceof Error ? error : new Error(String(error)));
       }
     });
+  }
+
+  private signalSessionProcess(child: SpawnedSessionProcess, signal: NodeJS.Signals): boolean | Promise<boolean> {
+    const signalChild = (): boolean => {
+      try {
+        return child.kill(signal);
+      } catch {
+        return false;
+      }
+    };
+    const pid = child.pid;
+    if (pid === undefined || !Number.isSafeInteger(pid) || pid <= 0) return signalChild();
+
+    const target = this.platform === "win32" ? pid : -pid;
+    try {
+      const treeDelivery = this.signalProcessTree(target, signal);
+      if (typeof treeDelivery === "boolean") return treeDelivery || signalChild();
+      return treeDelivery.then(
+        (delivered) => delivered || signalChild(),
+        () => signalChild(),
+      );
+    } catch {
+      return signalChild();
+    }
   }
 
   private terminateFailedOpen(child: SpawnedSessionProcess): Promise<void> {
@@ -450,7 +516,12 @@ export class PiRpcSessionRunner implements SessionRunner {
       };
       const signal = (value: NodeJS.Signals) => {
         try {
-          child.kill(value);
+          const delivered = this.signalSessionProcess(child, value);
+          if (typeof delivered !== "boolean") {
+            void delivered.catch(() => {
+              // Liveness remains tracked until the process emits close.
+            });
+          }
         } catch {
           // Liveness remains tracked until the process emits close.
         }
@@ -556,14 +627,18 @@ export class PiRpcSessionRunner implements SessionRunner {
       retainMinimalExitObservation();
       rejectCloseAttempt(error);
     };
-    const sendSignal = (signal: NodeJS.Signals): boolean => {
+    const sendSignal = (signal: NodeJS.Signals) => {
+      const complete = (delivered: boolean) => {
+        if (exited || closeAttemptSettled || delivered) return;
+        failCloseAttempt(new Error(`Failed to send ${signal} to child Pi RPC process`));
+      };
       try {
-        if (child.kill(signal)) return true;
+        const delivered = this.signalSessionProcess(child, signal);
+        if (typeof delivered === "boolean") complete(delivered);
+        else void delivered.then(complete, () => complete(false));
       } catch {
-        // The failure below tells the close caller that exit is still unconfirmed.
+        complete(false);
       }
-      failCloseAttempt(new Error(`Failed to send ${signal} to child Pi RPC process`));
-      return false;
     };
     const schedule = (callback: () => void) => {
       if (exited || closeAttemptSettled) return;
@@ -602,11 +677,13 @@ export class PiRpcSessionRunner implements SessionRunner {
       processError ??= truncateUtf8(error.message, CAPTURED_TEXT_MAX_BYTES);
     };
     const sendKill = () => {
-      if (exited || !sendSignal("SIGKILL")) return;
+      if (exited) return;
+      sendSignal("SIGKILL");
       schedule(() => failCloseAttempt(new Error("Child Pi RPC process did not exit after SIGKILL")));
     };
     const sendTerm = () => {
-      if (exited || !sendSignal("SIGTERM")) return;
+      if (exited) return;
+      sendSignal("SIGTERM");
       schedule(sendKill);
     };
     const close = (): Promise<void> => {
@@ -619,7 +696,6 @@ export class PiRpcSessionRunner implements SessionRunner {
         resolveCloseAttempt = resolve;
         rejectCloseAttempt = reject;
       });
-      schedule(sendTerm);
       try {
         child.stdin.write(`${JSON.stringify({
           id: `prompt-${++nextCommandId}`,
@@ -629,6 +705,7 @@ export class PiRpcSessionRunner implements SessionRunner {
       } catch {
         // Escalation remains active when the best-effort shutdown prompt cannot be delivered.
       }
+      schedule(sendTerm);
       return closePromise;
     };
 
