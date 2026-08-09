@@ -50,8 +50,7 @@ const asNumber = (value: unknown): number => typeof value === "number" ? value :
 
 const assistantModelIdentity = (assistant: Record<string, unknown>): string | undefined => {
   const provider = assistant.provider;
-  const responseModel = assistant.responseModel;
-  const model = typeof responseModel === "string" && responseModel.length > 0 ? responseModel : assistant.model;
+  const model = assistant.responseModel ?? assistant.model;
   if (typeof provider !== "string" || provider.length === 0 || typeof model !== "string" || model.length === 0) return undefined;
 
   // Incomplete records keep the last verified identity instead of coercing untrusted values.

@@ -872,6 +872,28 @@ test("telemetry accumulates each authoritative assistant message without using r
       content: [],
       usage: { input: 29, output: 31, cacheRead: 37, cacheWrite: 41, cost: { total: 0.75 } },
       provider: "openai-codex",
+      model: "gpt-5.6-luna",
+      responseModel: { name: "untrusted-response-model" },
+    },
+  });
+  emit({
+    type: "message_end",
+    message: {
+      role: "assistant",
+      content: [],
+      usage: { input: 43, output: 47, cacheRead: 53, cacheWrite: 59, cost: { total: 1 } },
+      provider: "openai-codex",
+      model: "gpt-5.6-sol",
+      responseModel: "",
+    },
+  });
+  emit({
+    type: "message_end",
+    message: {
+      role: "assistant",
+      content: [],
+      usage: { input: 61, output: 67, cacheRead: 71, cacheWrite: 73, cost: { total: 1.25 } },
+      provider: "openai-codex",
       model: "gpt-5.6-terra",
       responseModel: "gpt-5.6-sol",
     },
@@ -895,6 +917,16 @@ test("telemetry accumulates each authoritative assistant message without using r
       {
         type: "telemetry",
         usage: { input: 45, output: 53, cacheRead: 63, cacheWrite: 75, cost: 1.5, turns: 3 },
+        model: "openai-codex/gpt-5.6-terra",
+      },
+      {
+        type: "telemetry",
+        usage: { input: 88, output: 100, cacheRead: 116, cacheWrite: 134, cost: 2.5, turns: 4 },
+        model: "openai-codex/gpt-5.6-terra",
+      },
+      {
+        type: "telemetry",
+        usage: { input: 149, output: 167, cacheRead: 187, cacheWrite: 207, cost: 3.75, turns: 5 },
         model: "openai-codex/gpt-5.6-sol",
       },
     ],
