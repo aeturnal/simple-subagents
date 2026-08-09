@@ -2,6 +2,7 @@ import { getAgentDir, type ExtensionAPI, type ExtensionContext } from "@earendil
 import { join } from "node:path";
 import { discoverDefaultAgents, type DiscoverAgentsResult } from "./agents.js";
 import { loadConfig, type LoadConfigResult } from "./config.js";
+import { registerSubagentsUi } from "./dashboard.js";
 import { PiRpcSessionRunner, type SessionRunner } from "./session-runner.js";
 import { SubagentManager } from "./subagent-manager.js";
 import { registerSubagentTools, type ToolServices } from "./tools.js";
@@ -25,6 +26,7 @@ export function createSimpleSubagentsExtension(dependencies: ExtensionDependenci
     let profiles = new Map<string, AgentProfile>();
     let toolsRegistered = false;
     let shutdown: Promise<void> | undefined;
+    const cleanupUi = registerSubagentsUi(pi, manager);
 
     const services: ToolServices = {
       manager,
@@ -60,7 +62,10 @@ export function createSimpleSubagentsExtension(dependencies: ExtensionDependenci
     });
 
     pi.on("session_shutdown", async () => {
-      shutdown ??= manager.shutdown();
+      shutdown ??= (async () => {
+        cleanupUi();
+        await manager.shutdown();
+      })();
       await shutdown;
     });
   };

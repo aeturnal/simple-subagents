@@ -1,68 +1,60 @@
-import { Buffer } from "node:buffer";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { Key, matchesKey, truncateToWidth, type Component, visibleWidth, wrapTextWithAnsi } from "@earendil-works/pi-tui";
-import { boundedPreview, projectJobStatus, sanitizeTerminalText, type JobStatus } from "./job-status.js";
-import { decideJobControl, inspectJobState } from "./job-lifecycle.js";
-import { JobManager } from "./job-manager.js";
+import { boundedPreview, projectJobStatus, type JobStatus } from "./job-status.js";
 import { LiveSubagentsWidget } from "./live-widget.js";
-import type { Job, JobState } from "./types.js";
+import { SubagentManager, type SubagentSessionSnapshot } from "./subagent-manager.js";
+import type { WorkState } from "./types.js";
 
-type DashboardTheme = { fg(color: "accent" | "dim" | "error" | "muted" | "success" | "warning", text: string): string; bold(text: string): string };
+type DashboardTheme = {
+  fg(color: "accent" | "dim" | "error" | "muted" | "success" | "warning", text: string): string;
+  bold(text: string): string;
+};
 
 type DashboardMode = "list" | "compact" | "full";
 type ReturnMode = Exclude<DashboardMode, "full">;
-type JobRecord = { kind: "job"; id: string; state: JobState; status: JobStatus; job: Job };
-type ListRecord = { kind: "heading"; label: string } | JobRecord;
-
-const textFingerprint = (text: string): string => {
-  let hash = 2_166_136_261;
-  for (let index = 0; index < text.length; index += 1) {
-    hash ^= text.charCodeAt(index);
-    hash = Math.imul(hash, 16_777_619);
-  }
-  return `${Buffer.byteLength(text, "utf8")}:${hash >>> 0}`;
+type SessionRecord = {
+  kind: "session";
+  id: string;
+  session: SubagentSessionSnapshot;
+  status: JobStatus;
 };
+type ListRecord = { kind: "heading"; label: string } | SessionRecord;
 
-const renderFingerprint = (jobs: readonly Job[]): string => JSON.stringify(jobs.map((job) => ({
-  id: job.id,
-  state: job.state,
-  task: job.request.task,
-  profileName: job.profile.name,
-  writeAccess: job.request.writeAccess,
-  createdAt: job.createdAt,
-  startedAt: job.startedAt,
-  finishedAt: job.finishedAt,
-  launchModel: job.launchModel,
-  launchThinkingLevel: job.launchThinkingLevel,
-  launchThinkingSource: job.launchThinkingSource,
-  reportedModel: job.model,
-  usage: job.usage,
-  nonTextProgress: job.progress.filter((item) => item.type !== "text"),
-  hasTextProgress: job.progress.some((item) => item.type === "text"),
-  textTruncations: job.progress.filter((item) => item.type === "text").map((item) => item.truncation === undefined ? undefined : { keptBytes: item.truncation.keptBytes }),
-  output: textFingerprint(job.output),
-  stderr: textFingerprint(job.stderr),
-  error: job.errorMessage === undefined ? undefined : textFingerprint(job.errorMessage),
-  outputTruncation: job.outputTruncation,
-  stderrTruncation: job.stderrTruncation,
-  errorTruncation: job.errorTruncation,
-  truncation: job.truncation,
-  malformedEventCount: job.malformedEventCount,
-})));
+const renderFingerprint = (sessions: readonly SubagentSessionSnapshot[]): string =>
+  JSON.stringify(sessions.map((session) => projectJobStatus(session, 0)));
 
 const durationText = (durationMs: number): string => {
   const seconds = Math.floor(Math.max(0, durationMs) / 1_000);
   return seconds < 60 ? `${seconds}s` : `${Math.floor(seconds / 60)}m ${seconds % 60}s`;
 };
 
-const stateText = (status: JobStatus): string => {
-  const duration = status.state === "queued" ? status.queueDurationMs : status.runDurationMs ?? status.queueDurationMs;
-  return `${status.state}${duration === undefined ? "" : ` ${durationText(duration)}`}`;
+const workText = (status: JobStatus): string => {
+  const work = status.workState ?? "unknown";
+  const duration = work === "queued" ? status.queueDurationMs : status.runDurationMs ?? status.queueDurationMs;
+  return `${work}${duration === undefined ? "" : ` ${durationText(duration)}`}`;
+};
+
+const isActiveWork = (state: WorkState | undefined): boolean =>
+  state === "queued" || state === "running" || state === "cancelling";
+
+const canCancel = (session: Readonly<SubagentSessionSnapshot>): boolean =>
+  session.state !== "closed"
+  && session.state !== "closing"
+  && (isActiveWork(session.generation.state)
+    || session.generation.state === "waiting_for_parent"
+    || session.queuedFollowUp);
+
+const sectionLabel = (record: SessionRecord): string => {
+  if (record.session.state === "opening" || record.session.state === "closing" || isActiveWork(record.status.workState)) return "ACTIVE";
+  if (record.status.workState === "waiting_for_parent") return "WAITING";
+  if (record.status.resultReady || (record.status.unreadReportCount ?? 0) > 0 || (record.status.omittedReports ?? 0) > 0 || record.status.queuedFollowUp) return "ATTENTION";
+  if (record.session.state === "open") return "IDLE OPEN";
+  return "CLOSED";
 };
 
 export interface SubagentsDashboardOptions {
-  jobs: readonly Job[];
-  manager: JobManager;
+  sessions: readonly SubagentSessionSnapshot[];
+  manager: SubagentManager;
   theme: DashboardTheme;
   terminalRows(): number;
   requestRender(): void;
@@ -72,7 +64,7 @@ export interface SubagentsDashboardOptions {
 }
 
 export class SubagentsDashboard implements Component {
-  private jobs: readonly Job[];
+  private sessions: readonly SubagentSessionSnapshot[];
   private selected = 0;
   private mode: DashboardMode = "list";
   private listOffset = 0;
@@ -86,23 +78,23 @@ export class SubagentsDashboard implements Component {
   private readonly now: () => number;
 
   constructor(private readonly options: SubagentsDashboardOptions) {
-    this.jobs = options.jobs;
-    this.renderFingerprint = renderFingerprint(options.jobs);
-    this.now = options.now ?? (() => options.manager.currentTime());
+    this.sessions = options.sessions;
+    this.renderFingerprint = renderFingerprint(options.sessions);
+    this.now = options.now ?? Date.now;
   }
 
-  setJobs(jobs: readonly Job[]): void {
+  setSessions(sessions: readonly SubagentSessionSnapshot[]): void {
     if (this.disposed) return;
-    const nextFingerprint = renderFingerprint(jobs);
+    const nextFingerprint = renderFingerprint(sessions);
     const fingerprintChanged = nextFingerprint !== this.renderFingerprint;
-    const priorJobs = this.visibleJobs();
+    const priorSessions = this.visibleSessions();
     const priorIndex = this.selected;
-    const selectedId = priorJobs[priorIndex]?.id;
+    const selectedId = priorSessions[priorIndex]?.id;
     const priorMode = this.mode;
-    this.jobs = jobs;
+    this.sessions = sessions;
     this.renderFingerprint = nextFingerprint;
-    const visible = this.visibleJobs();
-    const preservedIndex = selectedId === undefined ? -1 : visible.findIndex((job) => job.id === selectedId);
+    const visible = this.visibleSessions();
+    const preservedIndex = selectedId === undefined ? -1 : visible.findIndex((session) => session.id === selectedId);
     this.selected = preservedIndex >= 0 ? preservedIndex : Math.min(priorIndex, Math.max(0, visible.length - 1));
     if (this.mode === "full" && preservedIndex < 0) {
       this.mode = "list";
@@ -118,11 +110,11 @@ export class SubagentsDashboard implements Component {
       return;
     }
 
-    const jobs = this.visibleJobs();
+    const sessions = this.visibleSessions();
     if (matchesKey(data, Key.up) && this.selected > 0) this.selected -= 1;
-    else if (matchesKey(data, Key.down) && this.selected < jobs.length - 1) this.selected += 1;
-    else if (matchesKey(data, Key.enter) && jobs[this.selected]) this.mode = this.mode === "list" ? "compact" : "list";
-    else if (matchesKey(data, "v") && jobs[this.selected]) {
+    else if (matchesKey(data, Key.down) && this.selected < sessions.length - 1) this.selected += 1;
+    else if (matchesKey(data, Key.enter) && sessions[this.selected]) this.mode = this.mode === "list" ? "compact" : "list";
+    else if (matchesKey(data, "v") && sessions[this.selected]) {
       this.fullReturnMode = this.mode;
       this.mode = "full";
       this.fullOffset = 0;
@@ -131,8 +123,8 @@ export class SubagentsDashboard implements Component {
       this.options.close();
       return;
     } else {
-      const selected = jobs[this.selected];
-      if (!selected || !matchesKey(data, "c") || decideJobControl(selected.state, "cancel").kind !== "apply") return;
+      const selected = sessions[this.selected];
+      if (!selected || !matchesKey(data, "c") || !canCancel(selected.session)) return;
       try {
         void this.options.manager.cancel(selected.id).catch(() => this.actionFailed());
       } catch {
@@ -144,27 +136,28 @@ export class SubagentsDashboard implements Component {
   }
 
   render(width: number): string[] {
+    const safeWidth = Math.max(0, Math.floor(width));
     const rows = Math.max(0, Math.floor(this.options.terminalRows()));
-    if (this.cachedWidth === width && this.cachedRows === rows && this.cachedLines) return this.cachedLines;
+    if (this.cachedWidth === safeWidth && this.cachedRows === rows && this.cachedLines) return this.cachedLines;
 
-    const line = (value: string): string => truncateToWidth(value, width);
+    const line = (value: string): string => truncateToWidth(value, safeWidth);
     const records = this.records();
-    const jobs = records.filter((record): record is JobRecord => record.kind === "job");
-    this.selected = Math.min(this.selected, Math.max(0, jobs.length - 1));
-    if (this.mode === "full" && !jobs[this.selected]) {
+    const sessions = records.filter((record): record is SessionRecord => record.kind === "session");
+    this.selected = Math.min(this.selected, Math.max(0, sessions.length - 1));
+    if (this.mode === "full" && !sessions[this.selected]) {
       this.mode = "list";
       this.fullOffset = 0;
     }
-    if (this.mode === "full") return this.cache(width, rows, this.fullFrame(jobs[this.selected]!, width, rows));
-    if (rows === 0) return this.cache(width, rows, []);
+    if (this.mode === "full") return this.cache(safeWidth, rows, this.fullFrame(sessions[this.selected]!, safeWidth, rows));
+    if (rows === 0) return this.cache(safeWidth, rows, []);
     const title = line(this.options.theme.bold("Subagents"));
-    if (rows === 1) return this.cache(width, rows, [title]);
+    if (rows === 1) return this.cache(safeWidth, rows, [title]);
 
     const bodyRows = Math.max(0, rows - 2);
     const body = this.mode === "compact"
-      ? this.compactBody(jobs[this.selected], width, bodyRows)
-      : this.listBody(records, jobs[this.selected]?.id, width, bodyRows);
-    return this.cache(width, rows, [title, ...body.map(line), line("↑↓ select · enter inspect · v full · c cancel · esc close")]);
+      ? this.compactBody(sessions[this.selected], safeWidth, bodyRows)
+      : this.listBody(records, sessions[this.selected]?.id, safeWidth, bodyRows);
+    return this.cache(safeWidth, rows, [title, ...body.map(line), line("↑↓ select · enter inspect · v full · c cancel · esc close")]);
   }
 
   invalidate(): void {
@@ -186,19 +179,23 @@ export class SubagentsDashboard implements Component {
     return lines;
   }
 
-  private visibleJobs(): JobRecord[] {
-    return this.records().filter((record): record is JobRecord => record.kind === "job");
+  private visibleSessions(): SessionRecord[] {
+    return this.records().filter((record): record is SessionRecord => record.kind === "session");
   }
 
   private records(): ListRecord[] {
     const now = this.now();
-    const jobs = this.jobs.map((job) => ({ id: job.id, state: job.state, status: projectJobStatus(job, now), job }));
-    const groups: Array<[string, JobRecord[]]> = [
-      ["QUEUED", jobs.filter((job) => job.state === "queued").map((job) => ({ kind: "job", ...job }))],
-      ["RUNNING", jobs.filter((job) => job.state === "running").map((job) => ({ kind: "job", ...job }))],
-      ["INBOX", jobs.filter((job) => inspectJobState(job.state).inbox).map((job) => ({ kind: "job", ...job }))],
-    ];
-    return groups.flatMap(([label, records]) => records.length === 0 ? [] : [{ kind: "heading", label }, ...records]);
+    const sessions: SessionRecord[] = this.sessions.map((session) => ({
+      kind: "session",
+      id: session.id,
+      session,
+      status: projectJobStatus(session, now),
+    }));
+    const labels = ["ACTIVE", "WAITING", "ATTENTION", "IDLE OPEN", "CLOSED"] as const;
+    return labels.flatMap((label) => {
+      const matching = sessions.filter((record) => sectionLabel(record) === label);
+      return matching.length === 0 ? [] : [{ kind: "heading" as const, label }, ...matching];
+    });
   }
 
   private handleFullInput(data: string): void {
@@ -215,13 +212,13 @@ export class SubagentsDashboard implements Component {
     this.changed();
   }
 
-  private fullFrame(selected: JobRecord, width: number, rows: number): string[] {
+  private fullFrame(selected: SessionRecord, width: number, rows: number): string[] {
     const line = (value: string): string => truncateToWidth(value, width);
     const title = line(this.options.theme.bold(`Subagent ${selected.status.id} · full view`));
     if (rows === 0) return [];
     if (rows === 1) return [title];
 
-    const content = this.fullDetail(selected.job, selected.status, width);
+    const content = this.fullDetail(selected.status, width);
     const bodyRows = Math.max(0, rows - 2);
     const maxOffset = Math.max(0, content.length - bodyRows);
     this.fullOffset = Math.min(Math.max(0, this.fullOffset), maxOffset);
@@ -232,51 +229,48 @@ export class SubagentsDashboard implements Component {
     return [title, ...body.map(line), line(footer)];
   }
 
-  private fullDetail(job: Job, status: JobStatus, width: number): string[] {
-    const timestamp = (value: number | undefined, absent: string): string => value === undefined ? absent : new Date(value).toISOString();
-    const duration = (value: number | undefined): string => value === undefined ? "Not recorded" : durationText(value);
+  private fullDetail(status: JobStatus, width: number): string[] {
     const labeledField = (label: string, value: string): string[] => {
       const prefix = `${label}: `;
-      const safe = sanitizeTerminalText(value, true);
-      const wrappedValue = safe.split("\n").flatMap((segment) => wrapTextWithAnsi(segment, Math.max(1, width - prefix.length)));
-      if (prefix.length >= width) return [...wrapTextWithAnsi(prefix, Math.max(1, width)), ...wrappedValue].map((line) => truncateToWidth(line, width));
+      const wrapped = value.split("\n").flatMap((segment) => wrapTextWithAnsi(segment, Math.max(1, width - prefix.length)));
+      if (prefix.length >= width) return [...wrapTextWithAnsi(prefix, Math.max(1, width)), ...wrapped].map((line) => truncateToWidth(line, width));
       const continuation = " ".repeat(prefix.length);
-      return wrappedValue.map((line, index) => truncateToWidth(`${index === 0 ? prefix : continuation}${line}`, width));
+      return wrapped.map((line, index) => truncateToWidth(`${index === 0 ? prefix : continuation}${line}`, width));
     };
+    return this.detailFields(status).flatMap(([label, value]) => labeledField(label, value));
+  }
+
+  private detailFields(status: JobStatus): Array<[string, string]> {
+    const timestamp = (value: number | undefined, absent: string): string => value === undefined ? absent : new Date(value).toISOString();
+    const duration = (value: number | undefined): string => value === undefined ? "Not recorded" : durationText(value);
     const activity = status.recentActivity.length === 0
-      ? labeledField("Recent activity", "No activity reported yet")
-      : status.recentActivity.flatMap((item) => labeledField("Recent activity", `${new Date(item.timestamp).toISOString()} ${item.kind}: ${item.summary}`));
-    const malformed = `${job.malformedEventCount} malformed protocol event${job.malformedEventCount === 1 ? "" : "s"}.`;
-    const progress = job.progress.length
-      ? job.progress.map((item) => `${new Date(item.timestamp).toISOString()} ${item.type}: ${item.text}`).join("\n")
-      : "No activity reported yet.";
+      ? "No activity reported yet"
+      : status.recentActivity.map((item) => `${durationText(this.now() - item.timestamp)} ago  ${item.summary}`).join("\n");
     return [
-      ...labeledField("Status", `${status.id} ${stateText(status)}`),
-      ...labeledField("Task", status.task),
-      ...labeledField("Agent", status.agent),
-      ...labeledField("Access", status.access),
-      ...labeledField("Launch model", status.launchModel ?? "model or Pi default"),
-      ...labeledField("Launch thinking", status.launchThinking ?? "model or Pi default"),
-      ...labeledField("Reported model", status.reportedModel ?? "Not reported"),
-      ...labeledField("Created", timestamp(status.createdAt, "Not recorded")),
-      ...labeledField("Started", timestamp(status.startedAt, "Not started")),
-      ...labeledField("Finished", timestamp(status.finishedAt, "Not finished")),
-      ...labeledField("Queue", duration(status.queueDurationMs)),
-      ...labeledField("Run", duration(status.runDurationMs)),
-      ...labeledField("Usage", `input ${status.usage.input}, output ${status.usage.output}, cache read ${status.usage.cacheRead}, cache write ${status.usage.cacheWrite}, cost ${status.usage.cost}, turns ${status.usage.turns}`),
-      ...activity,
-      ...labeledField("Capture", status.captureNotices.length ? status.captureNotices.join(" · ") : "none"),
-      ...labeledField("Error", status.hasError ? "reported" : "none"),
-      ...labeledField("Output", job.output || "No captured output."),
-      ...labeledField("Stderr", job.stderr || "No stderr captured."),
-      ...labeledField("Error", job.errorMessage || "No error reported."),
-      ...labeledField("Malformed", malformed),
-      ...labeledField("Progress", progress),
+      ["Status", status.id],
+      ["Session", status.sessionState ?? "unknown"],
+      ["Generation", `${status.generationNumber ?? "unknown"} · Work: ${status.workState ?? "unknown"}`],
+      ["Result", status.resultReady ? "ready" : "not ready"],
+      ["Queue", `queued ${status.queued ? "yes" : "no"} · Follow-up: ${status.queuedFollowUp ? "queued" : "none"} · Barrier: ${status.blockedByResult ? "blocked" : "open"}`],
+      ["Unread reports", `${status.unreadReportCount ?? 0} · Omitted reports: ${status.omittedReports ?? 0}`],
+      ["Pending help", status.pendingHelpQuestion ?? "none"],
+      ["Agent", status.agent],
+      ["Access", status.access],
+      ["Launch model", status.launchModel ?? "model or Pi default"],
+      ["Launch thinking", status.launchThinking ?? "model or Pi default"],
+      ["Reported model", status.reportedModel ?? "Not reported"],
+      ["Created", timestamp(status.createdAt, "Not recorded")],
+      ["Started", timestamp(status.startedAt, "Not started")],
+      ["Finished", timestamp(status.finishedAt, "Not finished")],
+      ["Queue duration", duration(status.queueDurationMs)],
+      ["Run duration", duration(status.runDurationMs)],
+      ["Usage", `input ${status.usage.input}, output ${status.usage.output}, cache read ${status.usage.cacheRead}, cache write ${status.usage.cacheWrite}, cost ${status.usage.cost}, turns ${status.usage.turns}`],
+      ["Recent activity", activity],
     ];
   }
 
   private listBody(records: ListRecord[], selectedId: string | undefined, width: number, bodyRows: number): string[] {
-    const selectedRecord = records.findIndex((record) => record.kind === "job" && record.id === selectedId);
+    const selectedRecord = records.findIndex((record) => record.kind === "session" && record.id === selectedId);
     const maxOffset = Math.max(0, records.length - bodyRows);
     if (selectedRecord >= 0 && selectedRecord < this.listOffset) this.listOffset = selectedRecord;
     else if (selectedRecord >= this.listOffset + bodyRows) this.listOffset = selectedRecord - bodyRows + 1;
@@ -285,34 +279,17 @@ export class SubagentsDashboard implements Component {
     const body = records.slice(this.listOffset, this.listOffset + bodyRows).map((record) => record.kind === "heading"
       ? this.options.theme.fg("dim", record.label)
       : this.row(record.status, record.id === selectedId, width));
-    if (body.length === 0 && records.length === 0 && bodyRows > 0) body.push(this.options.theme.fg("dim", "No subagent jobs."));
+    if (body.length === 0 && records.length === 0 && bodyRows > 0) body.push(this.options.theme.fg("dim", "No subagent sessions."));
     return body;
   }
 
-  private compactBody(selected: JobRecord | undefined, width: number, bodyRows: number): string[] {
-    if (!selected) return bodyRows > 0 ? [this.options.theme.fg("dim", "No subagent jobs.")] : [];
-    const status = selected.status;
-    const timestamp = (value: number | undefined, absent: string): string => value === undefined ? absent : new Date(value).toISOString();
-    const duration = (value: number | undefined): string => value === undefined ? "Not recorded" : durationText(value);
-    const activity = status.recentActivity.length === 0
-      ? ["Recent activity: No activity reported yet"]
-      : ["Recent activity:", ...status.recentActivity.flatMap((item) => wrapTextWithAnsi(`  ${new Date(item.timestamp).toISOString()} ${item.kind}: ${item.summary}`, Math.max(1, width)))];
+  private compactBody(selected: SessionRecord | undefined, width: number, bodyRows: number): string[] {
+    if (!selected) return bodyRows > 0 ? [this.options.theme.fg("dim", "No subagent sessions.")] : [];
     const lines = [
-      this.row(status, true, width),
-      ...wrapTextWithAnsi(`Task: ${status.task}`, Math.max(1, width)),
-      `Agent: ${status.agent} · Access: ${status.access}`,
-      `Launch model: ${status.launchModel ?? "model or Pi default"}`,
-      `Launch thinking: ${status.launchThinking ?? "model or Pi default"}`,
-      `Reported model: ${status.reportedModel ?? "Not reported"}`,
-      `Created: ${timestamp(status.createdAt, "Not recorded")}`,
-      `Started: ${timestamp(status.startedAt, "Not started")}`,
-      `Finished: ${timestamp(status.finishedAt, "Not finished")}`,
-      `Queue: ${duration(status.queueDurationMs)}`,
-      `Run: ${duration(status.runDurationMs)}`,
-      `Usage: input ${status.usage.input}, output ${status.usage.output}, cache read ${status.usage.cacheRead}, cache write ${status.usage.cacheWrite}, cost ${status.usage.cost}, turns ${status.usage.turns}`,
-      ...activity,
-      `Capture: ${status.captureNotices.length ? status.captureNotices.join(" · ") : "none"}`,
-      `Error: ${status.hasError ? "reported" : "none"}`,
+      this.row(selected.status, true, width),
+      ...this.detailFields(selected.status).flatMap(([label, value]) =>
+        value.split("\n").flatMap((segment, index) => wrapTextWithAnsi(`${index === 0 ? `${label}: ` : "  "}${segment}`, Math.max(1, width))),
+      ),
     ];
     if (lines.length <= bodyRows) return lines;
     if (bodyRows === 0) return [];
@@ -322,18 +299,26 @@ export class SubagentsDashboard implements Component {
   private row(status: JobStatus, selected: boolean, width: number): string {
     const marker = selected ? this.options.theme.fg("accent", "> ") : "  ";
     const writeMarker = status.access === "write" ? "W " : "";
-    const base = `${marker}${status.id} ${writeMarker}${stateText(status)} · ${status.task}`;
+    const flags = [
+      status.resultReady ? "result ready" : undefined,
+      status.queuedFollowUp ? "follow-up queued" : undefined,
+      status.blockedByResult ? "blocked" : undefined,
+      (status.unreadReportCount ?? 0) > 0 ? `unread ${status.unreadReportCount}` : undefined,
+      (status.omittedReports ?? 0) > 0 ? `omitted ${status.omittedReports}` : undefined,
+    ].filter((value): value is string => value !== undefined);
+    const base = `${marker}${status.id} ${writeMarker}${status.sessionState ?? "unknown"} · gen ${status.generationNumber ?? "?"} ${workText(status)}`;
+    const withFlags = flags.length === 0 ? base : `${base} · ${flags.join(" · ")}`;
     const activity = status.recentActivity.at(-1)?.summary;
-    const withActivity = activity && visibleWidth(`${base} · ${boundedPreview(activity)}`) <= width
-      ? `${base} · ${boundedPreview(activity)}`
-      : base;
+    const withActivity = activity && visibleWidth(`${withFlags} · ${boundedPreview(activity)}`) <= width
+      ? `${withFlags} · ${boundedPreview(activity)}`
+      : withFlags;
     return truncateToWidth(withActivity, width);
   }
 
   private actionFailed(): void {
     if (this.disposed) return;
-    this.options.notify("Could not cancel subagent job.");
-    this.setJobs(this.options.manager.list());
+    this.options.notify("Could not cancel subagent session.");
+    this.setSessions(this.options.manager.list());
   }
 
   private changed(): void {
@@ -343,7 +328,7 @@ export class SubagentsDashboard implements Component {
   }
 }
 
-export function registerSubagentsUi(pi: ExtensionAPI, manager: JobManager): () => void {
+export function registerSubagentsUi(pi: ExtensionAPI, manager: SubagentManager): () => void {
   let liveWidget: LiveSubagentsWidget | undefined;
   let removeWidgetSubscription: (() => void) | undefined;
   let activeDashboard: { close(): void } | undefined;
@@ -357,7 +342,7 @@ export function registerSubagentsUi(pi: ExtensionAPI, manager: JobManager): () =
   };
 
   pi.registerCommand("subagents", {
-    description: "Open the subagent inbox dashboard",
+    description: "Open the subagent sessions dashboard",
     handler: async (_args, ctx) => {
       if (cleanedUp) return;
       if (ctx.mode !== "tui") {
@@ -385,7 +370,7 @@ export function registerSubagentsUi(pi: ExtensionAPI, manager: JobManager): () =
         await ctx.ui.custom<void>((tui, theme, _keybindings, done) => {
           doneCustom = done;
           component = new SubagentsDashboard({
-            jobs: manager.list(),
+            sessions: manager.list(),
             manager,
             theme,
             terminalRows: () => tui.terminal.rows,
@@ -393,8 +378,8 @@ export function registerSubagentsUi(pi: ExtensionAPI, manager: JobManager): () =
             notify: (message) => { if (!closed) ctx.ui.notify(message, "error"); },
             close: opening.close,
           });
-          unsubscribe = manager.subscribe((jobs) => {
-            if (!closed) component?.setJobs(jobs);
+          unsubscribe = manager.subscribe((sessions) => {
+            if (!closed) component?.setSessions(sessions);
           });
           return component;
         });
@@ -413,8 +398,8 @@ export function registerSubagentsUi(pi: ExtensionAPI, manager: JobManager): () =
     liveWidget = widget;
     widget.setUi(ctx.ui);
     let widgetClosed = false;
-    const unsubscribe = manager.subscribe((jobs) => {
-      if (!widgetClosed) widget.setJobs(jobs);
+    const unsubscribe = manager.subscribe((sessions) => {
+      if (!widgetClosed) widget.setSessions(sessions);
     });
     removeWidgetSubscription = () => {
       if (widgetClosed) return;

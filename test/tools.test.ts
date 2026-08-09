@@ -1767,11 +1767,9 @@ const runtimeStartTool = async (allowThinkingOverrides: boolean) => {
   return start;
 };
 
-test("runtime keeps legacy displays out of an empty persistent session", async () => {
+test("runtime registers persistent UI for an empty session without throwing", async () => {
   const pi = new FakePi();
   const manager = new SubagentManager({ runner: new ControlledSessionRunner() });
-  let currentTimeCalls = 0;
-  Object.defineProperty(manager, "currentTime", { value: () => { currentTimeCalls += 1; return 0; } });
   let subscriptions = 0;
   const subscribe = manager.subscribe.bind(manager);
   manager.subscribe = (listener) => {
@@ -1787,19 +1785,16 @@ test("runtime keeps legacy displays out of an empty persistent session", async (
   await pi.emit("session_start", {}, fakeContext({ hasUI: true, mode: "tui" }, pi));
   await pi.emit("session_shutdown", {}, fakeContext({ hasUI: true, mode: "tui" }, pi));
 
-  assert.equal(pi.commands.has("subagents"), false);
+  assert.equal(pi.commands.has("subagents"), true);
   assert.deepEqual(pi.widgetRegistrations, []);
-  assert.equal(currentTimeCalls, 0);
-  assert.equal(subscriptions, 0);
+  assert.equal(subscriptions, 1);
   assert.deepEqual(manager.list(), []);
 });
 
-test("runtime keeps legacy displays out while a persistent-session tool runs", async () => {
+test("runtime registers persistent UI while a session is active without throwing", async () => {
   const pi = new FakePi();
   const runner = new ControlledSessionRunner();
   const manager = new SubagentManager({ runner });
-  let currentTimeCalls = 0;
-  Object.defineProperty(manager, "currentTime", { value: () => { currentTimeCalls += 1; return 0; } });
   let subscriptions = 0;
   const subscribe = manager.subscribe.bind(manager);
   manager.subscribe = (listener) => {
@@ -1820,12 +1815,13 @@ test("runtime keeps legacy displays out while a persistent-session tool runs", a
   const start = pi.tools.get("subagent_start");
   assert.ok(start);
   await start.execute("call", { tasks: [{ task: "run persistent work" }] }, undefined, undefined, ctx);
-  await pi.emit("session_shutdown", {}, ctx);
 
-  assert.equal(pi.commands.has("subagents"), false);
-  assert.deepEqual(pi.widgetRegistrations, []);
-  assert.equal(currentTimeCalls, 0);
-  assert.equal(subscriptions, 0);
+  assert.equal(pi.commands.has("subagents"), true);
+  assert.equal(typeof pi.widgetRegistrations.at(-1)?.[1], "function");
+  assert.equal(subscriptions, 1);
+
+  await pi.emit("session_shutdown", {}, ctx);
+  assert.equal(pi.widgetRegistrations.at(-1)?.[1], undefined);
   assert.deepEqual(runner.sessions.map((session) => [session.abortCalls, session.closeCalls]), [[1, 1]]);
 });
 
