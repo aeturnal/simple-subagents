@@ -32,6 +32,7 @@ interface AssistantOutputCapture {
   text: string;
   originalBytes: number;
   exhausted: boolean;
+  previewPublished: boolean;
 }
 
 export interface SessionOpenOptions {
@@ -286,7 +287,7 @@ export class PiRpcSessionRunner implements SessionRunner {
   ): RunningSubagentSession {
     this.pendingCommands.set(child, new Map());
     this.subscribers.set(child, new Set());
-    this.outputCaptures.set(child, { text: "", originalBytes: 0, exhausted: false });
+    this.outputCaptures.set(child, { text: "", originalBytes: 0, exhausted: false, previewPublished: false });
     let exited = false;
     let closeTimer: unknown;
     let closePromise: Promise<void> | undefined;
@@ -436,6 +437,7 @@ export class PiRpcSessionRunner implements SessionRunner {
         capture.text = captured.text;
         capture.exhausted = captured.truncation !== undefined;
       }
+      capture.previewPublished = true;
       this.emitOutput(child, capture.text, capture.originalBytes);
       return;
     }
@@ -446,22 +448,21 @@ export class PiRpcSessionRunner implements SessionRunner {
     const assistant = message as Record<string, unknown>;
     if (assistant.role !== "assistant" || !Array.isArray(assistant.content)) return;
 
-    let text: string | undefined;
+    const textParts: string[] = [];
     for (const part of assistant.content) {
       if (part === null || typeof part !== "object" || Array.isArray(part)) continue;
       const content = part as Record<string, unknown>;
-      if (content.type === "text" && typeof content.text === "string") {
-        text = content.text;
-        break;
-      }
+      if (content.type === "text" && typeof content.text === "string") textParts.push(content.text);
     }
-    if (text !== undefined) {
+    if (textParts.length > 0 || capture.previewPublished) {
+      const text = textParts.join("");
       const captured = truncateUtf8(text, CAPTURED_TEXT_MAX_BYTES);
       this.emitOutput(child, captured.text, Buffer.byteLength(text, "utf8"));
     }
     capture.text = "";
     capture.originalBytes = 0;
     capture.exhausted = false;
+    capture.previewPublished = false;
   }
 
   private emitOutput(child: SpawnedSessionProcess, text: string, originalBytes: number): void {
@@ -471,7 +472,13 @@ export class PiRpcSessionRunner implements SessionRunner {
       text,
       ...(originalBytes > keptBytes ? { truncation: { originalBytes, keptBytes } } : {}),
     };
-    for (const listener of this.subscribers.get(child) ?? []) listener(event);
+    for (const listener of this.subscribers.get(child) ?? []) {
+      try {
+        listener(event);
+      } catch {
+        // Subscriber failures must not disrupt RPC parsing or other subscribers.
+      }
+    }
   }
 
   private sendCommand(child: SpawnedSessionProcess, command: ChildCommand, message?: string): Promise<void> {

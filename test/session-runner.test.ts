@@ -780,7 +780,7 @@ test("graceful close is idempotent for concurrent calls", async () => {
   assert.deepEqual(child.signals, []);
 });
 
-test("assistant output text deltas publish one rolling preview before authoritative message_end text", async () => {
+test("assistant output text deltas publish one rolling preview before concatenated authoritative message_end text", async () => {
   const child = new FakeChildProcess();
   const session = await openReadySession(child);
   const events: unknown[] = [];
@@ -805,9 +805,11 @@ test("assistant output text deltas publish one rolling preview before authoritat
     message: {
       role: "assistant",
       content: [
-        { type: "text", text: "Authoritative final text" },
+        { type: "text", text: "Authoritative" },
         { type: "thinking", thinking: "private final reasoning" },
+        { type: "text", text: " final" },
         { type: "toolCall", arguments: { command: "private final tool arguments" } },
+        { type: "text", text: " text" },
       ],
     },
   })}\n`));
@@ -819,7 +821,7 @@ test("assistant output text deltas publish one rolling preview before authoritat
   ]);
 });
 
-test("assistant output discards its partial preview when an assistant message ends without text", async () => {
+test("assistant output replaces its partial preview with empty text when an assistant message ends without text", async () => {
   const child = new FakeChildProcess();
   const session = await openReadySession(child);
   const events: unknown[] = [];
@@ -838,8 +840,74 @@ test("assistant output discards its partial preview when an assistant message en
 
   assert.deepEqual(events, [
     { type: "output", text: "Before tool call" },
+    { type: "output", text: "" },
     { type: "output", text: "Next message" },
   ]);
+});
+
+test("assistant output isolates throwing subscribers while processing later records", async () => {
+  const child = new FakeChildProcess();
+  const session = await openReadySession(child, {
+    setTimer: () => "test-timer",
+    clearTimer() {},
+  });
+  const events: unknown[] = [];
+  session.subscribe(() => {
+    throw new Error("private listener failure");
+  });
+  session.subscribe((event) => events.push(event));
+
+  const acceptance = session.prompt("Review this change");
+  void acceptance.catch(() => {});
+  const command = JSON.parse(child.stdin.writes[1] ?? "") as { id: string };
+  assert.doesNotThrow(() => {
+    child.stdout.emit("data", Buffer.from(`${JSON.stringify({
+      type: "message_update",
+      assistantMessageEvent: { type: "text_delta", contentIndex: 0, delta: "Preview" },
+    })}\n${JSON.stringify({
+      id: command.id,
+      type: "response",
+      command: "prompt",
+      success: true,
+    })}\n${JSON.stringify({
+      type: "message_end",
+      message: { role: "assistant", content: [{ type: "text", text: "Final" }] },
+    })}\n${JSON.stringify({
+      type: "message_update",
+      assistantMessageEvent: { type: "text_delta", contentIndex: 0, delta: "Next" },
+    })}\n`));
+  });
+
+  await acceptance;
+  assert.deepEqual(events, [
+    { type: "output", text: "Preview" },
+    { type: "output", text: "Final" },
+    { type: "output", text: "Next" },
+  ]);
+});
+
+test("assistant output unsubscribe and session exit suppress future output", async () => {
+  const child = new FakeChildProcess();
+  const session = await openReadySession(child);
+  const unsubscribedEvents: unknown[] = [];
+  const unsubscribe = session.subscribe((event) => unsubscribedEvents.push(event));
+  unsubscribe();
+
+  child.stdout.emit("data", Buffer.from(`${JSON.stringify({
+    type: "message_update",
+    assistantMessageEvent: { type: "text_delta", contentIndex: 0, delta: "Ignored" },
+  })}\n`));
+  assert.deepEqual(unsubscribedEvents, []);
+
+  const postExitEvents: unknown[] = [];
+  session.subscribe((event) => postExitEvents.push(event));
+  child.close(1);
+  await session.closed;
+  child.stdout.emit("data", Buffer.from(`${JSON.stringify({
+    type: "message_update",
+    assistantMessageEvent: { type: "text_delta", contentIndex: 0, delta: "Ignored after exit" },
+  })}\n`));
+  assert.deepEqual(postExitEvents, []);
 });
 
 test("assistant output text delta truncation preserves UTF-8 boundaries", async () => {
