@@ -82,10 +82,15 @@ export interface SubagentReport {
   timestamp: number;
 }
 
+export interface SubagentSessionProfile {
+  /** Safe agent identity retained after launch-private profile data is released. */
+  name: string;
+}
+
 export interface SubagentSession {
   id: string;
   request: JobRequest;
-  profile: AgentProfile;
+  profile: SubagentSessionProfile;
   state: SessionState;
   createdAt: number;
   openedAt?: number;

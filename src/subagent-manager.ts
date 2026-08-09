@@ -110,8 +110,21 @@ const safeActivity = (event: Extract<SessionEvent, { type: "progress" }>): Subag
   return { type: "diagnostic", text: "Subagent activity", timestamp: event.timestamp };
 };
 
+const redactLaunchProfileValues = (text: string, profile: AgentProfile): string => {
+  const privateValues = new Set([
+    profile.description,
+    profile.systemPrompt,
+    ...(profile.tools ?? []),
+    profile.model,
+    profile.filePath,
+  ].filter((value): value is string => value !== undefined && value.length > 0));
+  const longestFirst = [...privateValues].sort((left, right) => right.length - left.length);
+  return longestFirst.reduce((safe, value) => safe.split(value).join("[private profile data]"), text);
+};
+
 interface InternalSession {
   session: SubagentSession;
+  launchProfile?: AgentProfile;
   launchOptions: LaunchOptions;
   childPotentiallyLive: boolean;
   running?: RunningSubagentSession;
@@ -239,7 +252,7 @@ export class SubagentManager {
       const session: SubagentSession = {
         id: `job-${this.nextId++}`,
         request: structuredClone(request),
-        profile: structuredClone(profile),
+        profile: { name: profile.name },
         state: "opening",
         createdAt,
         reports: [],
@@ -259,6 +272,7 @@ export class SubagentManager {
       };
       const entry: InternalSession = {
         session,
+        launchProfile: structuredClone(profile),
         launchOptions: structuredClone(launchOptions),
         childPotentiallyLive: true,
         reportIds: new BoundedReportIds(),
@@ -634,9 +648,10 @@ export class SubagentManager {
 
   private async open(entry: InternalSession, defaults: LaunchDefaults & { cwd: string }): Promise<void> {
     try {
+      if (!entry.launchProfile) throw new Error("Subagent launch profile is unavailable");
       entry.running = await this.runner.open({
         cwd: entry.session.request.cwd ?? defaults.cwd,
-        profile: structuredClone(entry.session.profile),
+        profile: structuredClone(entry.launchProfile),
         accessMode: entry.session.request.writeAccess ? "write" : "read-only",
         launchOptions: structuredClone(entry.launchOptions),
       });
@@ -667,11 +682,14 @@ export class SubagentManager {
       } else if (!entry.running) {
         entry.childPotentiallyLive = false;
       }
+      const failure = this.normalizeFailure(error, entry.launchProfile);
       entry.session.state = "failed";
       entry.session.failedAt = this.now();
       entry.session.generation.state = "failed";
-      entry.session.errorMessage = this.normalizeFailure(error).text;
-      entry.rejectClose?.(error);
+      entry.session.errorMessage = failure.text;
+      entry.rejectClose?.(new Error(failure.text));
+    } finally {
+      entry.launchProfile = undefined;
     }
     this.pump();
     this.notify();
@@ -881,9 +899,12 @@ export class SubagentManager {
     };
   }
 
-  private normalizeFailure(error: unknown): ReturnType<typeof truncateUtf8> {
+  private normalizeFailure(error: unknown, launchProfile?: AgentProfile): ReturnType<typeof truncateUtf8> {
     const message = error instanceof Error ? error.message : typeof error === "string" ? error : "Child session failed";
-    return truncateUtf8(message, CAPTURED_TEXT_MAX_BYTES);
+    return truncateUtf8(
+      launchProfile ? redactLaunchProfileValues(message, launchProfile) : message,
+      CAPTURED_TEXT_MAX_BYTES,
+    );
   }
 
   private exitFailure(exit: SessionExit): ReturnType<typeof truncateUtf8> {

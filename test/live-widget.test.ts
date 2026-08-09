@@ -40,7 +40,7 @@ const session = (
   return {
     id,
     request: { task: `Private prompt for ${id}`, agent: "reviewer", writeAccess: false },
-    profile: { name: "reviewer", description: "Reviews", systemPrompt: "Private profile prompt.", source: "user" },
+    profile: { name: "reviewer" },
     state,
     createdAt: 1_000,
     reports: [],

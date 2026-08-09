@@ -13,12 +13,7 @@ import type { SubagentSession } from "../src/types.ts";
 const session = (overrides: Partial<SubagentSession> = {}): SubagentSession => ({
   id: "session-24",
   request: { task: "Review token handling", agent: "reviewer", writeAccess: false },
-  profile: {
-    name: "reviewer",
-    description: "Reviews code",
-    systemPrompt: "Review the code.",
-    source: "user",
-  },
+  profile: { name: "reviewer" },
   state: "open",
   createdAt: 0,
   reports: [],

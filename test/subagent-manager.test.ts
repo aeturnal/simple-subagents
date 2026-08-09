@@ -47,6 +47,115 @@ const retainedReportBytes = (reports: readonly { sessionId: string; reportId: st
     0,
   );
 
+const assertPublicSessionProfileType = (session: ReturnType<SubagentManager["get"]>): void => {
+  if (!session) return;
+  void session.profile.name;
+  // @ts-expect-error Launch-private profile fields must not be available on public sessions.
+  void session.profile.systemPrompt;
+};
+void assertPublicSessionProfileType;
+
+test("manager APIs retain only the safe agent name while runner open receives the exact profile", async () => {
+  const privateProfile: AgentProfile = {
+    name: "privacy-reviewer",
+    description: "PRIVATE_PROFILE_DESCRIPTION",
+    systemPrompt: "PRIVATE_PROFILE_SYSTEM_PROMPT",
+    tools: ["read", "PRIVATE_PROFILE_TOOL"],
+    model: "provider/PRIVATE_PROFILE_MODEL",
+    thinking: "medium",
+    source: "user",
+    filePath: "/PRIVATE_PROFILE_FILE_PATH/agent.md",
+  };
+  const runner = new ControlledSessionRunner();
+  const manager = new SubagentManager({ runner, now: () => 100 });
+  const subscribed: unknown[] = [];
+  const events: unknown[] = [];
+  manager.subscribe((sessions) => subscribed.push(sessions));
+  manager.subscribeEvents((event) => events.push(event));
+
+  const [created] = await manager.enqueue(
+    [{ task: "Task details remain available", agent: privateProfile.name, writeAccess: false }],
+    new Map([[privateProfile.name, privateProfile]]),
+    defaults,
+  );
+  assert.ok(created);
+  assert.deepEqual(runner.openCalls[0]?.profile, privateProfile);
+  assert.notEqual(runner.openCalls[0]?.profile, privateProfile);
+  type InternalEntry = { launchProfile?: AgentProfile };
+  const entry = (manager as unknown as { sessions: Map<string, InternalEntry> }).sessions.get(created.id);
+  assert.ok(entry);
+  assert.equal(entry.launchProfile, undefined);
+
+  const child = runner.sessions[0];
+  assert.ok(child);
+  child.emit({ type: "report", reportId: "safe-report", kind: "progress", message: "safe report", timestamp: 101 });
+  child.emit({
+    type: "settled",
+    result: {
+      output: "safe result",
+      stderr: "",
+      usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0, turns: 1 },
+      malformedEventCount: 0,
+    },
+  });
+  await flush();
+
+  const listed = manager.list();
+  const fetched = manager.get(created.id);
+  const waited = await manager.waitFor({ ids: [created.id], until: "all", timeoutMs: 100 });
+  const peeked = manager.peekReadyResult(created.id);
+  const collected = manager.collect(created.id);
+  const closed = await manager.close(created.id);
+  const sessionSurfaces = [created, ...listed, fetched, peeked, collected, closed].filter((value) => value !== undefined);
+
+  for (const session of sessionSurfaces) {
+    assert.deepEqual(session.profile, { name: privateProfile.name });
+    assert.equal(session.request.task, "Task details remain available");
+  }
+  for (const value of [sessionSurfaces, subscribed, events, waited]) {
+    const serialized = JSON.stringify(value);
+    assert.doesNotMatch(serialized, /PRIVATE_PROFILE_(?:DESCRIPTION|SYSTEM_PROMPT|TOOL|FILE_PATH)/u);
+    assert.doesNotMatch(serialized, /"(?:description|systemPrompt|tools|source|filePath|model)":/u);
+  }
+  assert.equal(created.launchModel, privateProfile.model);
+});
+
+test("failed runner open redacts launch-private values and clears its temporary profile", async () => {
+  const privateProfile: AgentProfile = {
+    name: "privacy-reviewer",
+    description: "Reviews code",
+    systemPrompt: "PRIVATE_FAILED_OPEN_PROMPT",
+    tools: ["read"],
+    source: "user",
+    filePath: "/PRIVATE_FAILED_OPEN_PATH/agent.md",
+  };
+  const runner = new ControlledSessionRunner({ deferOpens: true });
+  const manager = new SubagentManager({ runner });
+  const opening = manager.enqueue(
+    [{ task: "Safe task", agent: privateProfile.name, writeAccess: false }],
+    new Map([[privateProfile.name, privateProfile]]),
+    defaults,
+  );
+
+  type InternalEntry = { launchProfile?: AgentProfile };
+  const entry = (manager as unknown as { sessions: Map<string, InternalEntry> }).sessions.get("job-1");
+  assert.ok(entry);
+  assert.deepEqual(entry.launchProfile, privateProfile);
+  assert.deepEqual(runner.openCalls[0]?.profile, privateProfile);
+
+  const closeFailure = assert.rejects(manager.close("job-1"), (error: unknown) => {
+    assert.doesNotMatch(error instanceof Error ? error.message : JSON.stringify(error), /PRIVATE_FAILED_OPEN_(?:PROMPT|PATH)/u);
+    return true;
+  });
+  runner.rejectOpen(0, new Error(`Could not open ${privateProfile.systemPrompt} from ${privateProfile.filePath}`));
+  const [failed] = await opening;
+  await closeFailure;
+
+  assert.ok(failed);
+  assert.equal(entry.launchProfile, undefined);
+  assert.doesNotMatch(JSON.stringify(failed), /PRIVATE_FAILED_OPEN_(?:PROMPT|PATH)/u);
+});
+
 test("open session assigns job-compatible increasing IDs and resolves launch options without prompting", async () => {
   const runner = new ControlledSessionRunner();
   const manager = new SubagentManager({ runner, now: () => 100 });
@@ -363,7 +472,7 @@ test("peekReadyResult returns a deep clone of only the current ready generation"
 
   const peeked = manager.peekReadyResult("job-1");
   peeked.request.task = "mutated task";
-  peeked.profile.systemPrompt = "mutated prompt";
+  peeked.profile.name = "mutated agent";
   peeked.generation.result!.output = "mutated result";
   peeked.generation.result!.usage.input = 99;
 
@@ -371,7 +480,7 @@ test("peekReadyResult returns a deep clone of only the current ready generation"
   assert.equal(retry.generation.number, 1);
   assert.equal(retry.generation.resultState, "ready");
   assert.equal(retry.request.task, "Task 1");
-  assert.equal(retry.profile.systemPrompt, "Review carefully.");
+  assert.equal(retry.profile.name, "reviewer");
   assert.equal(retry.generation.result?.output, "original result");
   assert.equal(retry.generation.result?.usage.input, 1);
   assert.equal(manager.get("job-1")?.generation.resultState, "ready");
@@ -642,7 +751,7 @@ test("collect prepares its returned snapshot before releasing the ready result",
   });
   await flush();
 
-  type InternalEntry = { session: { profile: AgentProfile & { uncloneable?: () => void } } };
+  type InternalEntry = { session: { profile: { name: string; uncloneable?: () => void } } };
   const entry = (manager as unknown as { sessions: Map<string, InternalEntry> }).sessions.get("job-1");
   assert.ok(entry);
   entry.session.profile.uncloneable = () => {};
@@ -3548,11 +3657,11 @@ test("snapshot APIs return independent structured clones", async () => {
   assert.ok(listed[0] && fetched);
 
   created.request.task = "mutated created";
-  listed[0].profile.description = "mutated listed";
+  listed[0].profile.name = "mutated listed";
   fetched.generation.state = "failed";
 
   assert.equal(manager.get(created.id)?.request.task, "Task 1");
-  assert.equal(manager.get(created.id)?.profile.description, "Reviews code");
+  assert.equal(manager.get(created.id)?.profile.name, "reviewer");
   assert.equal(manager.get(created.id)?.generation.state, "running");
   assert.equal(observedTasks.at(-1), "Task 1");
 });

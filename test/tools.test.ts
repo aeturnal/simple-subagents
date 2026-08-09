@@ -479,7 +479,7 @@ test("statusJobs groups a bounded list of safe session projections", async () =>
   const sessions: SubagentSessionSnapshot[] = Array.from({ length: 25 }, (_, index) => ({
     id: `job-${index + 1}`,
     request: { task: `PRIVATE_PROMPT_${index + 1}`, agent: "generic", writeAccess: false },
-    profile: { name: "generic", description: "Reviews code", systemPrompt: "PRIVATE_PROFILE_PROMPT", source: "builtin" },
+    profile: { name: "generic" },
     state: "open",
     createdAt: 1_000,
     openedAt: 1_500,

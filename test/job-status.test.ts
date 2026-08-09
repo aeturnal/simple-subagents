@@ -28,7 +28,7 @@ const session = (
   const value: SubagentSessionSnapshot = {
     id: "session-1",
     request: { task: "Summarize private project instructions", agent: "reviewer", writeAccess: false },
-    profile: { name: "reviewer", description: "Reviews changes", systemPrompt: "private system instructions", source: "user" },
+    profile: { name: "reviewer" },
     state: "open",
     createdAt: 1_000,
     openedAt: 1_500,

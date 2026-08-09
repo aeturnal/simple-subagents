@@ -24,7 +24,7 @@ const session = (
   return {
     id,
     request: { task: `PRIVATE_PROMPT_${id}`, agent: "reviewer", writeAccess: id === "job-2" },
-    profile: { name: "reviewer", description: "Reviews code", systemPrompt: "PRIVATE_PROFILE_PROMPT", source: "user" },
+    profile: { name: "reviewer" },
     state,
     createdAt: 1_000,
     openedAt: state === "opening" ? undefined : 1_500,
@@ -208,7 +208,7 @@ test("compact details show bounded safe session telemetry and at most three acti
   }));
   const view = dashboard(new FakeManager([session("job-1", "open", "waiting_for_parent", {
     request: { task: "PRIVATE_PROMPT", agent: "reviewer", writeAccess: true },
-    profile: { name: "reviewer", description: "PRIVATE_DESCRIPTION", systemPrompt: "PRIVATE_SYSTEM_PROMPT", source: "user" },
+    profile: { name: "reviewer" },
     errorMessage: "PRIVATE_RAW_ERROR",
     pendingHelpQuestion: longHelp,
     reports,
