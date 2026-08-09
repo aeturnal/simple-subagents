@@ -10,6 +10,7 @@ export type WorkState = "queued" | "running" | "cancelling" | "completed" | "wai
 export type ResultState = "none" | "ready" | "collected" | "discarded";
 export type AccessMode = "read-only" | "write";
 export type ReportKind = "progress" | "help_request";
+export const TASK_MAX_BYTES = 32 * 1024;
 export const REPORT_MAX_BYTES = 4 * 1024;
 export const REPORT_ID_MAX_BYTES = 256;
 export const REPORT_INBOX_MAX_BYTES = 50 * 1024;

@@ -14,6 +14,7 @@ import {
   REPORT_INBOX_MAX_ITEMS,
   REPORT_MAX_BYTES,
   REPORT_RECORD_FIXED_BYTES,
+  TASK_MAX_BYTES,
   type AgentProfile,
   type JobRequest,
   type SubagentSession,
@@ -154,6 +155,35 @@ test("failed runner open redacts launch-private values and clears its temporary 
   assert.ok(failed);
   assert.equal(entry.launchProfile, undefined);
   assert.doesNotMatch(JSON.stringify(failed), /PRIVATE_FAILED_OPEN_(?:PROMPT|PATH)/u);
+});
+
+test("enqueue rejects a mixed oversized task batch atomically and retains only bounded task text", async () => {
+  const runner = new ControlledSessionRunner();
+  const manager = new SubagentManager({ runner });
+  const oversizedTask = `PRIVATE_OVERSIZED_TASK_${"😀".repeat(Math.ceil(TASK_MAX_BYTES / 4))}`;
+
+  await assert.rejects(
+    manager.enqueue([
+      { task: "valid first task", agent: profile.name, writeAccess: false },
+      { task: oversizedTask, agent: profile.name, writeAccess: false },
+    ], profiles, defaults),
+    (error: unknown) => {
+      assert.ok(error instanceof Error);
+      assert.equal(error.message, `Task exceeds ${TASK_MAX_BYTES} UTF-8 bytes.`);
+      assert.doesNotMatch(error.message, /PRIVATE_OVERSIZED_TASK/u);
+      return true;
+    },
+  );
+  assert.deepEqual(manager.list(), []);
+  assert.equal(runner.openCalls.length, 0);
+
+  const [accepted] = await manager.enqueue(
+    [{ task: "a".repeat(TASK_MAX_BYTES), agent: profile.name, writeAccess: false }],
+    profiles,
+    defaults,
+  );
+  assert.equal(accepted?.id, "job-1");
+  assert.ok(manager.list().every((session) => Buffer.byteLength(session.request.task, "utf8") <= TASK_MAX_BYTES));
 });
 
 test("open session assigns job-compatible increasing IDs and resolves launch options without prompting", async () => {

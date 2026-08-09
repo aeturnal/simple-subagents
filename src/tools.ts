@@ -29,6 +29,7 @@ import {
 import { buildPublicAgentDiscovery, formatUnknownProfileDiagnostic, type PublicAgentProfile } from "./profile-discovery.js";
 import {
   REPORT_MAX_BYTES,
+  TASK_MAX_BYTES,
   THINKING_LEVELS,
   type AgentProfile,
   type JobRequest,
@@ -47,7 +48,7 @@ const INBOX_MESSAGE_MAX_BYTES = 40 * 1024;
 const INBOX_METADATA_MAX_BYTES = 24;
 
 const StartTaskFields = {
-  task: Type.String({ minLength: 1 }),
+  task: Type.String({ minLength: 1, maxLength: TASK_MAX_BYTES }),
   agent: Type.Optional(Type.String({ default: "generic" })),
   writeAccess: Type.Optional(Type.Boolean({ default: false })),
   cwd: Type.Optional(Type.String()),
@@ -258,6 +259,10 @@ export async function startJobs(
   allowThinkingOverrides = false,
 ): Promise<ToolResponse & { details: ToolDetails }> {
   if (input.tasks.length > 8) return response("A start batch accepts at most 8 jobs.", [], ["A start batch accepts at most 8 jobs."], "start");
+  if (input.tasks.some((task) => Buffer.byteLength(task.task, "utf8") > TASK_MAX_BYTES)) {
+    const diagnostic = `Task exceeds ${TASK_MAX_BYTES} UTF-8 bytes.`;
+    return response(diagnostic, [], [diagnostic], "start");
+  }
 
   const requests = input.tasks.map((task) => toRequest(task, allowThinkingOverrides));
   const profiles = await services.getProfiles();

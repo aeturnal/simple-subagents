@@ -19,6 +19,7 @@ export {
   REPORT_INBOX_MAX_ITEMS,
   REPORT_MAX_BYTES,
   REPORT_RECORD_FIXED_BYTES,
+  TASK_MAX_BYTES,
 } from "./types.js";
 
 const HELP_MESSAGE_TYPE = "simple-subagents-help";

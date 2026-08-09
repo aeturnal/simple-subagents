@@ -1,3 +1,4 @@
+import { Buffer } from "node:buffer";
 import { resolveLaunchOptions, type LaunchDefaults, type LaunchOptions } from "./launch-options.js";
 import { CAPTURED_TEXT_MAX_BYTES, truncateUtf8 } from "./output.js";
 import {
@@ -18,6 +19,7 @@ import {
   RESULT_PREVIEW_MAX_BYTES,
   STATUS_ACTIVITY_LIMIT,
   STATUS_ACTIVITY_MAX_BYTES,
+  TASK_MAX_BYTES,
   type AgentProfile,
   type JobRequest,
   type SubagentActivity,
@@ -233,6 +235,9 @@ export class SubagentManager {
   ): Promise<SubagentSession[]> {
     if (this.closingAll || this.shutdownPromise) throw new Error("Subagent manager is shutting down and cannot enqueue sessions");
     if (requests.length === 0) throw new Error("Enqueue requires at least one session");
+    if (requests.some((request) => Buffer.byteLength(request.task, "utf8") > TASK_MAX_BYTES)) {
+      throw new Error(`Task exceeds ${TASK_MAX_BYTES} UTF-8 bytes.`);
+    }
 
     const selected = requests.map((request) => {
       const profile = profiles.get(request.agent);

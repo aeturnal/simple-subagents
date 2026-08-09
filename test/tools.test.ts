@@ -31,7 +31,7 @@ import { SubagentManager, type SubagentSessionSnapshot } from "../src/subagent-m
 import { PiRpcSessionRunner, type SessionResult } from "../src/session-runner.js";
 import { ControlledSession, ControlledSessionRunner } from "./helpers/controlled-session.ts";
 import { COLLECTED_OUTPUT_MAX_BYTES } from "../src/output.ts";
-import { REPORT_MAX_BYTES, REPORT_RECORD_FIXED_BYTES } from "../src/types.ts";
+import { REPORT_MAX_BYTES, REPORT_RECORD_FIXED_BYTES, TASK_MAX_BYTES } from "../src/types.ts";
 import type { AgentProfile, UsageStats } from "../src/types.js";
 
 const usage = (): UsageStats => ({ input: 1, output: 2, cacheRead: 3, cacheWrite: 4, cost: 0.5, turns: 1 });
@@ -195,6 +195,42 @@ test("listAgents returns bounded public profiles without private discovery data"
   assert.doesNotMatch(serialized, /SECRET PROMPT|\/secret\/agents|systemPrompt|filePath/);
   assert.deepEqual(result.details.jobs, []);
   assert.deepEqual(result.details.diagnostics, []);
+});
+
+test("start task schema accepts the exact ASCII limit and rejects one additional character", async () => {
+  const exactTask = "a".repeat(TASK_MAX_BYTES);
+  const oneOverTask = "a".repeat(TASK_MAX_BYTES + 1);
+  const { services, runner } = createServices();
+
+  assert.equal(Check(StartParams, { tasks: [{ task: exactTask }] }), true);
+  assert.equal(Check(StartParams, { tasks: [{ task: oneOverTask }] }), false);
+
+  await startJobs({ tasks: [{ task: exactTask }] }, services, {} as never);
+  assert.equal(runner.sessions[0]?.prompts[0], exactTask);
+  assert.equal(Buffer.byteLength(services.manager.get("job-1")?.request.task ?? "", "utf8"), TASK_MAX_BYTES);
+});
+
+test("startJobs rejects oversized UTF-8 task text before writable confirmation or manager mutation", async () => {
+  const oversizedTask = `PRIVATE_OVERSIZED_TASK_${"😀".repeat(Math.ceil(TASK_MAX_BYTES / 4))}`;
+  let confirmations = 0;
+  const { services, runner } = createServices(undefined, {
+    confirmWritable: async () => {
+      confirmations += 1;
+      return "approved";
+    },
+  });
+
+  assert.ok(oversizedTask.length <= TASK_MAX_BYTES);
+  assert.ok(Buffer.byteLength(oversizedTask, "utf8") > TASK_MAX_BYTES);
+  assert.equal(Check(StartParams, { tasks: [{ task: oversizedTask, writeAccess: true }] }), true);
+  const result = await startJobs({ tasks: [{ task: oversizedTask, writeAccess: true }] }, services, {} as never);
+
+  assert.equal(text(result), `Task exceeds ${TASK_MAX_BYTES} UTF-8 bytes.`);
+  assert.deepEqual(result.details.diagnostics, [`Task exceeds ${TASK_MAX_BYTES} UTF-8 bytes.`]);
+  assert.doesNotMatch(JSON.stringify(result), /PRIVATE_OVERSIZED_TASK/u);
+  assert.equal(confirmations, 0);
+  assert.deepEqual(services.manager.list(), []);
+  assert.equal(runner.openCalls.length, 0);
 });
 
 test("startJobs applies generic read-only defaults and reports every created ID", async () => {
