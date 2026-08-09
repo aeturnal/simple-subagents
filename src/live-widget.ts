@@ -102,7 +102,11 @@ const rowLabel = (kind: SessionRowKind): string => {
 };
 
 const stateIcon = (kind: SessionRowKind, frame: number, theme: LiveWidgetTheme): string => {
-  if (kind === "running") return theme.fg("accent", SPINNER[((frame % SPINNER.length) + SPINNER.length) % SPINNER.length]!);
+  if (kind === "running") {
+    const spinner = SPINNER[((frame % SPINNER.length) + SPINNER.length) % SPINNER.length];
+    if (spinner === undefined) return theme.fg("accent", SPINNER[0]);
+    return theme.fg("accent", spinner);
+  }
   if (kind === "opening" || kind === "cancelling" || kind === "closing") return theme.fg("accent", "◌");
   if (kind === "queued" || kind === "follow_up") return theme.fg("muted", "○");
   if (kind === "waiting") return theme.fg("error", "!");
