@@ -7,7 +7,7 @@ import {
   formatCollectedResult,
   truncateUtf8,
 } from "../src/output.ts";
-import type { Job } from "../src/types.ts";
+import type { Job, SubagentSession } from "../src/types.ts";
 
 const job = (overrides: Partial<Job> = {}): Job => ({
   id: "job-42",
@@ -26,6 +26,99 @@ const job = (overrides: Partial<Job> = {}): Job => ({
   usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0, turns: 0 },
   malformedEventCount: 0,
   ...overrides,
+});
+
+const session = (overrides: Partial<SubagentSession> = {}): SubagentSession => ({
+  id: "session-24",
+  request: { task: "Review token handling", agent: "reviewer", writeAccess: false },
+  profile: {
+    name: "reviewer",
+    description: "Reviews code",
+    systemPrompt: "Review the code.",
+    source: "user",
+  },
+  state: "open",
+  createdAt: 0,
+  reports: [],
+  reportBytes: 0,
+  omittedReports: 0,
+  launchModel: "openai/gpt-5",
+  launchThinkingLevel: "high",
+  launchThinkingSource: "profile",
+  generation: {
+    number: 3,
+    state: "failed",
+    resultState: "collected",
+    usage: { input: 1, output: 2, cacheRead: 3, cacheWrite: 4, cost: 0.5, turns: 6 },
+    reportedModel: "openai/gpt-5",
+    createdAt: 0,
+    result: {
+      output: "Partial findings",
+      stderr: "collected stderr",
+      usage: { input: 1, output: 2, cacheRead: 3, cacheWrite: 4, cost: 0.5, turns: 6 },
+      model: "openai/gpt-5",
+      errorMessage: "bounded child error",
+      malformedEventCount: 2,
+      outputTruncation: { originalBytes: 60_000, keptBytes: 50 * 1024 },
+      stderrTruncation: { originalBytes: 70_000, keptBytes: 50 * 1024 },
+      errorTruncation: { originalBytes: 80_000, keptBytes: 50 * 1024 },
+    },
+  },
+  ...overrides,
+});
+
+test("formats a collected generation while leaving its open session unchanged", () => {
+  const collected = session({ errorMessage: "PRIVATE_SESSION_ERROR" });
+  const original = structuredClone(collected);
+
+  const formatted = formatCollectedResult(collected);
+
+  assert.deepEqual(collected, original);
+  for (const expected of [
+    "# Subagent result: session-24 · Generation: 3",
+    "- Session: open",
+    "- Work: failed",
+    "- Result: collected",
+    "- Launch model: openai/gpt-5",
+    "- Launch thinking: high (profile)",
+    "- Reported model: openai/gpt-5",
+    "- Usage: input 1, output 2, cache read 3, cache write 4, cost 0.5, turns 6",
+    "Output capture truncated: retained 51200 of 60000 bytes.",
+    "Stderr capture truncated: retained 51200 of 70000 bytes.",
+    "Error capture truncated: retained 51200 of 80000 bytes.",
+    "## Result\n\nPartial findings",
+    "## Error\n\nError:\nbounded child error\n\nStderr:\ncollected stderr\n\nMalformed events: 2",
+  ]) assert.ok(formatted.includes(expected), `missing ${expected}`);
+  assert.equal(formatted.split("Partial findings").length - 1, 1);
+  assert.doesNotMatch(formatted, /PRIVATE_SESSION_ERROR/u);
+});
+
+test("caps a collected generation's combined UTF-8 result and error payload", () => {
+  const formatted = formatCollectedResult(session({
+    generation: {
+      number: 3,
+      state: "failed",
+      resultState: "collected",
+      usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0, turns: 0 },
+      createdAt: 0,
+      result: {
+        output: "😀".repeat(15_000),
+        stderr: "😀".repeat(15_000),
+        usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0, turns: 0 },
+        errorMessage: "😀".repeat(15_000),
+        malformedEventCount: 0,
+        outputTruncation: { originalBytes: 60_000, keptBytes: 50 * 1024 },
+        stderrTruncation: { originalBytes: 60_000, keptBytes: 50 * 1024 },
+        errorTruncation: { originalBytes: 60_000, keptBytes: 50 * 1024 },
+      },
+    },
+  }));
+
+  assert.ok(Buffer.byteLength(formatted, "utf8") <= COLLECTED_OUTPUT_MAX_BYTES);
+  assert.ok(!formatted.includes("\uFFFD"));
+  assert.match(formatted, /Output capture truncated: retained 51200 of 60000 bytes/u);
+  assert.match(formatted, /Stderr capture truncated: retained 51200 of 60000 bytes/u);
+  assert.match(formatted, /Error capture truncated: retained 51200 of 60000 bytes/u);
 });
 
 test("parses JSON records split across chunks", () => {

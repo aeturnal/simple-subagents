@@ -1,5 +1,5 @@
 import { Buffer } from "node:buffer";
-import type { Job } from "./types.ts";
+import type { Job, SubagentSession, UsageStats } from "./types.ts";
 
 export const COLLECTED_OUTPUT_MAX_BYTES = 50 * 1024;
 export const CAPTURED_TEXT_MAX_BYTES = 50 * 1024;
@@ -31,10 +31,12 @@ const truncationNotice = (originalBytes: number, keptBytes: number): string =>
 const captureNotice = (label: string, truncation?: { originalBytes: number; keptBytes: number }): string | undefined =>
   truncation && `${label} capture truncated: retained ${truncation.keptBytes} of ${truncation.originalBytes} bytes.`;
 
-const usageLine = (job: Job): string =>
-  `- Usage: input ${job.usage.input}, output ${job.usage.output}, cache read ${job.usage.cacheRead}, cache write ${job.usage.cacheWrite}, cost ${job.usage.cost}, turns ${job.usage.turns}`;
+const usageLine = ({ usage }: { usage: UsageStats }): string =>
+  `- Usage: input ${usage.input}, output ${usage.output}, cache read ${usage.cacheRead}, cache write ${usage.cacheWrite}, cost ${usage.cost}, turns ${usage.turns}`;
 
-const thinkingSelection = (job: Job): string | undefined => {
+type LaunchSelection = Pick<Job, "launchThinkingLevel" | "launchThinkingSource">;
+
+const thinkingSelection = (job: LaunchSelection): string | undefined => {
   if (job.launchThinkingLevel) {
     const source = job.launchThinkingSource === "job" ? "job override"
       : job.launchThinkingSource === "profile" ? "profile"
@@ -61,7 +63,7 @@ export const capCollectedPayload = (content: string): string => {
   }
 };
 
-export const formatCollectedResult = (job: Job): string => {
+const formatLegacyCollectedResult = (job: Job): string => {
   const access = job.request.writeAccess ? "write" : "read-only";
   const metadata = [
     `- Status: ${job.state}`,
@@ -103,3 +105,59 @@ export const formatCollectedResult = (job: Job): string => {
   const formattedContent = sections.join("\n\n");
   return capCollectedPayload(formattedContent);
 };
+
+type CollectedGenerationSession = SubagentSession & {
+  generation: SubagentSession["generation"] & { result: NonNullable<SubagentSession["generation"]["result"]> };
+};
+
+const formatGenerationResult = (session: CollectedGenerationSession): string => {
+  const { generation } = session;
+  const result = generation.result;
+  const captureNotices = [
+    captureNotice("Output", result.outputTruncation),
+    captureNotice("Stderr", result.stderrTruncation),
+    captureNotice("Error", result.errorTruncation),
+  ].filter((notice): notice is string => notice !== undefined);
+  const reportedModel = result.model ?? generation.reportedModel;
+  const metadata = [
+    `- Session: ${session.state}`,
+    `- Work: ${generation.state}`,
+    `- Result: ${generation.resultState}`,
+    `- Agent: ${session.profile.name}`,
+    `- Access: ${session.request.writeAccess ? "write" : "read-only"}`,
+    `- Task: ${session.request.task}`,
+    ...(session.launchModel ? [`- Launch model: ${session.launchModel}`] : []),
+    ...(thinkingSelection(session) ? [`- Launch thinking: ${thinkingSelection(session)}`] : []),
+    ...(reportedModel ? [`- Reported model: ${reportedModel}`] : []),
+    usageLine(generation),
+  ];
+  const includesError = generation.state === "failed"
+    || generation.state === "cancelled"
+    || result.errorMessage !== undefined
+    || result.stderr.length > 0
+    || result.malformedEventCount > 0;
+  const sections = [
+    `# Subagent result: ${session.id} · Generation: ${generation.number}`,
+    ...(captureNotices.length ? [`## Capture limits\n${captureNotices.join("\n")}`] : []),
+    metadata.join("\n"),
+    `## Result\n\n${result.output}`,
+    ...(includesError ? [[
+      "## Error",
+      `Error:\n${result.errorMessage ?? "none"}`,
+      `Stderr:\n${result.stderr || "none"}`,
+      `Malformed events: ${result.malformedEventCount}`,
+    ].join("\n\n")] : []),
+  ];
+
+  return capCollectedPayload(sections.join("\n\n"));
+};
+
+export function formatCollectedResult(job: Job): string;
+export function formatCollectedResult(session: SubagentSession): string;
+export function formatCollectedResult(input: Job | SubagentSession): string {
+  if (!("generation" in input)) return formatLegacyCollectedResult(input);
+  if (!input.generation.result) {
+    throw new Error(`Session ${input.id} generation ${input.generation.number} has no collected result to format`);
+  }
+  return formatGenerationResult(input as CollectedGenerationSession);
+}
