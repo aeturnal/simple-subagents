@@ -4,6 +4,7 @@ import { Check } from "typebox/value";
 import {
   AgentsParams,
   ControlParams,
+  InboxParams,
   SendParams,
   StartParams,
   startParamsFor,
@@ -11,6 +12,7 @@ import {
   WaitParams,
   controlJobs,
   listAgents,
+  readInbox,
   registerSubagentTools,
   startJobs,
   statusJobs,
@@ -28,6 +30,7 @@ import { SubagentManager, type SubagentSessionSnapshot } from "../src/subagent-m
 import { PiRpcSessionRunner, type SessionResult } from "../src/session-runner.js";
 import { ControlledSessionRunner } from "./helpers/controlled-session.ts";
 import { COLLECTED_OUTPUT_MAX_BYTES } from "../src/output.ts";
+import { REPORT_MAX_BYTES } from "../src/types.ts";
 import type { AgentProfile, SubagentSession, UsageStats } from "../src/types.js";
 
 const usage = (): UsageStats => ({ input: 1, output: 2, cacheRead: 3, cacheWrite: 4, cost: 0.5, turns: 1 });
@@ -455,6 +458,129 @@ test("statusJobs returns an ordinary diagnostic for an unknown ID", async () => 
   assert.match(text(result), /Unknown job: missing/);
   assert.deepEqual(result.details.jobs, []);
   assert.deepEqual(result.details.diagnostics, ["Unknown job: missing"]);
+});
+
+test("subagent_inbox reads one session's reports oldest first and then clears them", async () => {
+  const { services, runner } = createServices();
+  await startJobs({ tasks: [{ task: "PRIVATE_TASK_ONE" }, { task: "PRIVATE_TASK_TWO" }] }, services, {} as never);
+  runner.sessions[1]?.emit({ type: "report", reportId: "later", kind: "progress", message: "later report", timestamp: 30 });
+  runner.sessions[0]?.emit({ type: "report", reportId: "help", kind: "help_request", message: "need help", timestamp: 10 });
+  runner.sessions[0]?.emit({ type: "report", reportId: "progress", kind: "progress", message: "first progress", timestamp: 20 });
+
+  const result = await readInbox({ id: "job-1" }, services);
+
+  assert.equal(text(result), [
+    "Unread subagent reports:",
+    "- help · Session: job-1 · Generation: 1 · Kind: help_request · Timestamp: 10",
+    "  need help",
+    "- progress · Session: job-1 · Generation: 1 · Kind: progress · Timestamp: 20",
+    "  first progress",
+  ].join("\n"));
+  assert.deepEqual(result.details.inboxReports, [
+    { id: "help", session: "job-1", generation: 1, kind: "help_request", timestamp: 10, message: "need help" },
+    { id: "progress", session: "job-1", generation: 1, kind: "progress", timestamp: 20, message: "first progress" },
+  ]);
+  assert.deepEqual(result.details.omittedReports, [{ session: "job-1", omittedReports: 0 }]);
+  assert.deepEqual(services.manager.get("job-1")?.reports, []);
+  assert.equal(services.manager.get("job-2")?.reports.length, 1);
+  assert.equal(services.manager.get("job-1")?.state, "open");
+  assert.equal(services.manager.get("job-1")?.generation.resultState, "none");
+  assert.equal(runner.sessions[0]?.closeCalls, 0);
+});
+
+test("subagent_inbox reads all sessions in deterministic oldest order", async () => {
+  const { services, runner } = createServices();
+  await startJobs({ tasks: [{ task: "one" }, { task: "two" }] }, services, {} as never);
+  runner.sessions[1]?.emit({ type: "report", reportId: "second", kind: "progress", message: "second", timestamp: 20 });
+  runner.sessions[0]?.emit({ type: "report", reportId: "first", kind: "progress", message: "first", timestamp: 10 });
+
+  const result = await readInbox({}, services);
+
+  assert.deepEqual(result.details.inboxReports?.map((report) => report.id), ["first", "second"]);
+  assert.deepEqual(result.details.omittedReports, [
+    { session: "job-1", omittedReports: 0 },
+    { session: "job-2", omittedReports: 0 },
+  ]);
+  assert.deepEqual(services.manager.list().map((session) => session.reports), [[], []]);
+});
+
+test("subagent_inbox returns a clear result on an empty or already-read inbox", async () => {
+  const { services, runner } = createServices();
+  await startJobs({ tasks: [{ task: "one" }] }, services, {} as never);
+  const empty = await readInbox({}, services);
+  runner.sessions[0]?.emit({ type: "report", reportId: "once", kind: "progress", message: "once", timestamp: 10 });
+  await readInbox({ id: "job-1" }, services);
+  const second = await readInbox({ id: "job-1" }, services);
+
+  for (const result of [empty, second]) {
+    assert.equal(text(result), "No unread subagent reports.");
+    assert.deepEqual(result.details.inboxReports, []);
+    assert.deepEqual(result.details.omittedReports, [{ session: "job-1", omittedReports: 0 }]);
+  }
+});
+
+test("subagent_inbox exposes cumulative omissions even with no retained reports", async () => {
+  let reads = 0;
+  const snapshot = { id: "job-1", omittedReports: 3 } as SubagentSessionSnapshot;
+  const manager = {
+    get: () => snapshot,
+    list: () => [snapshot],
+    readInbox: () => { reads += 1; return []; },
+  } as unknown as SubagentManager;
+
+  const result = await readInbox({ id: "job-1" }, { manager } as ToolServices);
+
+  assert.equal(reads, 1);
+  assert.equal(text(result), "No unread subagent reports.\nReports omitted: job-1 (3).");
+  assert.deepEqual(result.details.inboxReports, []);
+  assert.deepEqual(result.details.omittedReports, [{ session: "job-1", omittedReports: 3 }]);
+});
+
+test("subagent_inbox reads once and returns a safe diagnostic for an unknown ID", async () => {
+  const { services } = createServices();
+  let reads = 0;
+  const original = services.manager.readInbox;
+  services.manager.readInbox = (id) => {
+    reads += 1;
+    return original.call(services.manager, id);
+  };
+
+  const result = await readInbox({ id: "missing\n\u001b[2J" }, services);
+
+  assert.equal(reads, 1);
+  assert.equal(text(result), "Unknown job: missing");
+  assert.deepEqual(result.details.inboxReports, []);
+  assert.deepEqual(result.details.omittedReports, []);
+  assert.doesNotMatch(JSON.stringify(result), /\u001b|\n\\u001b|PRIVATE_PROFILE_PROMPT/u);
+});
+
+test("subagent_inbox has a strict boundary and retains only sanitized bounded displayed reports", async () => {
+  const pi = new FakePi();
+  const { services, runner } = createServices();
+  registerSubagentTools(pi as never, services);
+  const inbox = pi.tools.get("subagent_inbox");
+  assert.ok(inbox);
+
+  assert.equal(Check(InboxParams, {}), true);
+  assert.equal(Check(InboxParams, { id: "job-1" }), true);
+  assert.equal(Check(InboxParams, { id: "job-1", page: 1 }), false);
+  assert.equal(Check(InboxParams, { filter: "progress" }), false);
+  assert.equal(Check(InboxParams, { history: true }), false);
+
+  await startJobs({ tasks: [{ task: "PRIVATE_TASK" }] }, services, {} as never);
+  const raw = `visible\u001b[2J ${"x".repeat(REPORT_MAX_BYTES * 2)}`;
+  runner.sessions[0]?.emit({ type: "report", reportId: "report\u001b[2J", kind: "progress", message: raw, timestamp: 10 });
+  const result = await inbox.execute("call", { id: "job-1" }, undefined, undefined, {} as never);
+  const rendered = inbox.renderResult(result, { expanded: true }, { fg: (_color: string, value: string) => value }).render(160).join("\n");
+  const displayed = result.details.inboxReports[0];
+
+  assert.ok(displayed);
+  assert.ok(Buffer.byteLength(displayed.message, "utf8") <= REPORT_MAX_BYTES);
+  assert.doesNotMatch(JSON.stringify(result.details), /PRIVATE_TASK|PRIVATE_PROFILE_PROMPT|\u001b/u);
+  assert.match(text(result), /visible/);
+  assert.match(rendered, /visible/);
+  assert.doesNotMatch(rendered, /\u001b/u);
+  assert.doesNotMatch(inbox.renderCall({ id: "job-1\u001b[2J" }, { fg: (_color: string, value: string) => value }).render(160).join("\n"), /\u001b/u);
 });
 
 test("wait schema bounds IDs, condition, and timeout", () => {
@@ -1119,6 +1245,7 @@ test("registered tools expose strict schema boundaries and required guidance", (
     "subagent_agents",
     "subagent_start",
     "subagent_status",
+    "subagent_inbox",
     "subagent_wait",
     "subagent_send",
     "subagent_control",
@@ -1126,6 +1253,10 @@ test("registered tools expose strict schema boundaries and required guidance", (
 
   const startSchema = StartParams as unknown as { properties: { tasks: { minItems: number; maxItems: number; items: { properties: { task: { minLength: number }; agent: { default: string }; writeAccess: { default: boolean }; model: { minLength: number; pattern: string } } } } } };
   const statusSchema = StatusParams as unknown as { properties: { id: { type: string } } };
+  const inboxSchema = InboxParams as unknown as {
+    properties: Record<string, unknown>;
+    additionalProperties: boolean;
+  };
   const controlSchema = ControlParams as unknown as { properties: { action: { enum: string[] }; ids: { minItems: number; maxItems: number } } };
   assert.equal(startSchema.properties.tasks.minItems, 1);
   assert.equal(startSchema.properties.tasks.maxItems, 8);
@@ -1138,6 +1269,8 @@ test("registered tools expose strict schema boundaries and required guidance", (
   assert.equal(new RegExp(taskProperties.model.pattern).test(" leading"), false);
   assert.equal(new RegExp(taskProperties.model.pattern).test("vendor/model\u0000name"), false);
   assert.equal(statusSchema.properties.id.type, "string");
+  assert.deepEqual(Object.keys(inboxSchema.properties), ["id"]);
+  assert.equal(inboxSchema.additionalProperties, false);
   assert.deepEqual(controlSchema.properties.action.enum, ["cancel", "collect", "discard"]);
   assert.equal(controlSchema.properties.ids.minItems, 1);
   assert.equal(controlSchema.properties.ids.maxItems, 8);
@@ -1164,6 +1297,11 @@ test("registered tools expose strict schema boundaries and required guidance", (
   }
   assert.ok(pi.tools.get("subagent_agents"));
   assert.equal(pi.tools.get("subagent_agents")?.parameters, AgentsParams);
+  assert.ok(pi.tools.get("subagent_inbox"));
+  assert.equal(pi.tools.get("subagent_inbox")?.parameters, InboxParams);
+  const inboxDescription = pi.tools.get("subagent_inbox")?.description ?? "";
+  assert.match(inboxDescription, /read and clear unread progress and help reports/i);
+  assert.match(inboxDescription, /does not change job work, results, or session lifecycle/i);
   assert.ok(pi.tools.get("subagent_wait"));
   assert.equal(pi.tools.get("subagent_wait")?.parameters, WaitParams);
   assert.match(pi.tools.get("subagent_wait")?.description ?? "", /at most 5 minutes/i);

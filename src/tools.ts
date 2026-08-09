@@ -15,12 +15,14 @@ import {
   formatJobStatusList,
   formatSingleJobStatus,
   projectJobStatus,
+  sanitizeTerminalText,
   selectStatusList,
   type JobStatus,
 } from "./job-status.js";
-import { CAPTURED_TEXT_MAX_BYTES, capCollectedPayload, formatCollectedResult } from "./output.js";
+import { CAPTURED_TEXT_MAX_BYTES, capCollectedPayload, formatCollectedResult, truncateUtf8 } from "./output.js";
 import { buildPublicAgentDiscovery, formatUnknownProfileDiagnostic, type PublicAgentProfile } from "./profile-discovery.js";
 import {
+  REPORT_MAX_BYTES,
   THINKING_LEVELS,
   type AgentProfile,
   type JobRequest,
@@ -28,6 +30,7 @@ import {
   type LaunchThinkingSource,
   type ResultState,
   type SessionState,
+  type SubagentReport,
   type SubagentSession,
   type ThinkingLevel,
   type WorkState,
@@ -65,6 +68,9 @@ export const startParamsFor = (allowThinkingOverrides: boolean) =>
   allowThinkingOverrides ? EnabledStartParams : DisabledStartParams;
 export const AgentsParams = Type.Object({}, { additionalProperties: false });
 export const StatusParams = Type.Object({ id: Type.Optional(Type.String()) });
+export const InboxParams = Type.Object({
+  id: Type.Optional(Type.String()),
+}, { additionalProperties: false });
 export const ControlParams = Type.Object({
   action: StringEnum(["cancel", "collect", "discard"] as const),
   ids: Type.Array(Type.String(), { minItems: 1, maxItems: 8 }),
@@ -87,6 +93,7 @@ export const SendParams = Type.Object({
 export type StartInput = Static<typeof EnabledStartParams>;
 export type AgentsInput = Static<typeof AgentsParams>;
 export type StatusInput = Static<typeof StatusParams>;
+export type InboxInput = Static<typeof InboxParams>;
 export type ControlInput = Static<typeof ControlParams>;
 export type WaitInput = Static<typeof WaitParams>;
 export type SendInput = Static<typeof SendParams>;
@@ -110,6 +117,20 @@ export interface PublicJobDetail {
   launchModel?: string;
   launchThinkingLevel?: ThinkingLevel;
   launchThinkingSource?: LaunchThinkingSource;
+}
+
+export interface PublicInboxReport {
+  id: string;
+  session: string;
+  generation: number;
+  kind: "progress" | "help_request";
+  timestamp: number;
+  message: string;
+}
+
+export interface InboxOmission {
+  session: string;
+  omittedReports: number;
 }
 
 type PublicSession = Readonly<SubagentSession | SubagentSessionSnapshot>;
@@ -144,11 +165,13 @@ const toPublicJobDetail = (session: PublicSession, task = session.request.task):
 export interface ToolDetails {
   jobs: PublicJobDetail[];
   diagnostics: string[];
-  operation?: "agents" | "start" | "status" | "wait" | "send" | "cancel" | "collect" | "discard";
+  operation?: "agents" | "start" | "status" | "inbox" | "wait" | "send" | "cancel" | "collect" | "discard";
   profiles?: PublicAgentProfile[];
   omittedProfiles?: number;
   statuses?: JobStatus[];
   omittedStatuses?: number;
+  inboxReports?: PublicInboxReport[];
+  omittedReports?: InboxOmission[];
 }
 
 export type WaitToolDetails = WaitResult;
@@ -275,6 +298,60 @@ const detailJobsForStatuses = (
     return session ? [toPublicJobDetail(session, status.task)] : [];
   });
 };
+
+const toPublicInboxReport = (report: SubagentReport): PublicInboxReport => ({
+  id: boundedPreview(report.reportId),
+  session: boundedPreview(report.sessionId),
+  generation: report.generation,
+  kind: report.kind === "help_request" ? "help_request" : "progress",
+  timestamp: report.timestamp,
+  message: truncateUtf8(sanitizeTerminalText(report.message), REPORT_MAX_BYTES).text,
+});
+
+const inboxOmissions = (sessions: readonly SubagentSessionSnapshot[]): InboxOmission[] =>
+  sessions.map((session) => ({
+    session: boundedPreview(session.id),
+    omittedReports: Math.max(0, session.omittedReports),
+  }));
+
+const formatInboxReport = (report: PublicInboxReport): string => [
+  `- ${report.id} · Session: ${report.session} · Generation: ${report.generation} · Kind: ${report.kind} · Timestamp: ${report.timestamp}`,
+  `  ${report.message.replace(/\n/gu, "\n  ")}`,
+].join("\n");
+
+const formatInboxOmissions = (omissions: readonly InboxOmission[]): string[] =>
+  omissions.filter((omission) => omission.omittedReports > 0)
+    .map((omission) => `Reports omitted: ${omission.session} (${omission.omittedReports}).`);
+
+export async function readInbox(input: InboxInput, services: ToolServices): Promise<ToolResponse & { details: ToolDetails }> {
+  const selected = input.id === undefined
+    ? services.manager.list()
+    : [services.manager.get(input.id)].filter((session): session is SubagentSessionSnapshot => session !== undefined);
+  const omittedReports = inboxOmissions(selected);
+  let reports: SubagentReport[];
+  try {
+    reports = services.manager.readInbox(input.id);
+  } catch (error) {
+    if (error instanceof Error && error.message.startsWith("Unknown subagent session: ")) {
+      const diagnostic = `Unknown job: ${boundedPreview(input.id ?? "")}`;
+      return {
+        content: [{ type: "text", text: diagnostic }],
+        details: { jobs: [], diagnostics: [diagnostic], operation: "inbox", inboxReports: [], omittedReports: [] },
+      };
+    }
+    throw error;
+  }
+
+  const inboxReports = reports.map(toPublicInboxReport);
+  const omissions = formatInboxOmissions(omittedReports);
+  const content = inboxReports.length > 0
+    ? ["Unread subagent reports:", ...inboxReports.map(formatInboxReport), ...omissions].join("\n")
+    : ["No unread subagent reports.", ...omissions].join("\n");
+  return {
+    content: [{ type: "text", text: content }],
+    details: { jobs: [], diagnostics: [], operation: "inbox", inboxReports, omittedReports },
+  };
+}
 
 const waitSummary = (jobs: readonly WaitWorkStatus[]): string =>
   jobs.map((job) => `${job.id} (${job.state})`).join(", ");
@@ -479,6 +556,22 @@ const launchDetail = (job: PublicJobDetail): string => [
   `  Launch thinking: ${launchThinking(job)}`,
 ].join("\n");
 
+const renderInboxResult = (
+  result: ToolResponse & { details: ToolDetails },
+  expanded: boolean,
+  theme: { fg(color: string, text: string): string },
+): string => {
+  const reports = result.details.inboxReports ?? [];
+  const omissions = formatInboxOmissions(result.details.omittedReports ?? []);
+  const compact = [
+    reports.length === 0 ? "Inbox: empty" : `Inbox: ${reports.length} unread report${reports.length === 1 ? "" : "s"}`,
+    ...omissions,
+    ...result.details.diagnostics,
+  ].join("\n");
+  const detail = reports.length > 0 ? ["Unread subagent reports:", ...reports.map(formatInboxReport)].join("\n") : "";
+  return theme.fg("muted", expanded ? [compact, detail].filter(Boolean).join("\n\n") : compact);
+};
+
 const renderToolResult = (result: ToolResponse, expanded: boolean, theme: { fg(color: string, text: string): string }): string => {
   if ("outcome" in result.details) return renderWaitResult(result, expanded, theme);
   const { jobs, diagnostics, operation, statuses, omittedStatuses } = result.details;
@@ -537,6 +630,15 @@ export function registerSubagentTools(
     execute: async (_id, input) => statusJobs(input, services),
     renderCall: (input, theme) => new Text(theme.fg("toolTitle", input.id ? `subagent_status ${input.id}` : "subagent_status"), 0, 0),
     renderResult: (result, { expanded }, theme) => new Text(renderToolResult(result as ToolResponse & { details: ToolDetails }, expanded, theme), 0, 0),
+  });
+  pi.registerTool({
+    name: "subagent_inbox",
+    label: "Subagent Inbox",
+    description: "Read and clear unread progress and help reports from one job or all jobs. Report text is shown to the parent model and terminal after terminal-control stripping and the manager's 4 KiB per-report bound. This does not change job work, results, or session lifecycle.",
+    parameters: InboxParams,
+    execute: async (_id, input) => readInbox(input, services),
+    renderCall: (input, theme) => new Text(theme.fg("toolTitle", input.id ? `subagent_inbox ${boundedPreview(input.id)}` : "subagent_inbox"), 0, 0),
+    renderResult: (result, { expanded }, theme) => new Text(renderInboxResult(result as ToolResponse & { details: ToolDetails }, expanded, theme), 0, 0),
   });
   pi.registerTool({
     name: "subagent_wait",
