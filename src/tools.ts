@@ -313,6 +313,8 @@ export async function waitJobs(
   return { content: [{ type: "text", text: content }], details: result };
 }
 
+const SEND_DELIVERY_FAILURE_DIAGNOSTIC = "Unable to send message. Check the job status and try again.";
+
 const expectedSendDiagnostic = (delivery: SendInput["delivery"], id: string, error: unknown): string | undefined => {
   if (!(error instanceof Error)) return undefined;
   if (/^Unknown subagent session: .+$/u.test(error.message)) return `Unknown job: ${boundedPreview(id)}`;
@@ -344,8 +346,7 @@ export async function sendJob(input: SendInput, services: ToolServices): Promise
   try {
     await services.manager.send(input.id, input.message, delivery);
   } catch (error) {
-    const diagnostic = expectedSendDiagnostic(delivery, input.id, error);
-    if (!diagnostic) throw error;
+    const diagnostic = expectedSendDiagnostic(delivery, input.id, error) ?? SEND_DELIVERY_FAILURE_DIAGNOSTIC;
     return response(diagnostic, [], [diagnostic], "send");
   }
 
@@ -355,7 +356,7 @@ export async function sendJob(input: SendInput, services: ToolServices): Promise
     ? `Sent help reply to job: ${boundedPreview(input.id)}.`
     : delivery === "redirect"
       ? `Redirected running job: ${boundedPreview(input.id)}.`
-      : session.queuedFollowUp
+      : session.queuedFollowUp || session.generation.state === "queued"
         ? `Queued follow-up for job: ${boundedPreview(input.id)}.`
         : `Started follow-up for job: ${boundedPreview(input.id)}.`;
   return response(content, [session], [], "send");
@@ -563,8 +564,8 @@ export function registerSubagentTools(
     label: "Send to Subagent",
     description: [
       "Send one message to an open subagent session; sessions stay open.",
-      "follow_up starts a new generation after the current result is collected or discarded, so an unread result is a barrier; it also answers a help request.",
-      "redirect changes the current running generation only and is rejected when the job is not running.",
+      "follow_up or redirect answers a waiting help request. Otherwise, follow_up starts a new generation after the current result is collected or discarded, so an unread result is a barrier.",
+      "Otherwise, redirect requires the current generation to be running.",
     ].join(" "),
     parameters: SendParams,
     execute: async (_id, input) => sendJob(input, services),

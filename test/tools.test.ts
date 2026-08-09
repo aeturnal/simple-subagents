@@ -1011,6 +1011,54 @@ test("subagent_send validates its public boundary and delivers private messages 
   assert.doesNotMatch(send.renderResult(queued, { expanded: true }, { fg: (_color: string, value: string) => value }).render(160).join("\n"), /PRIVATE_QUEUED_MESSAGE/u);
 });
 
+test("subagent_send reports a capacity-blocked follow-up as queued rather than started", async () => {
+  const pi = new FakePi();
+  const { services, runner } = createServices();
+  registerSubagentTools(pi as never, services);
+  const send = pi.tools.get("subagent_send");
+  assert.ok(send);
+
+  await startJobs({ tasks: Array.from({ length: 5 }, (_, index) => ({ task: `task ${index + 1}` })) }, services, {} as never);
+  settle(runner, 0);
+  await flush();
+  assert.deepEqual(runner.sessions.map((session) => session.prompts), [
+    ["task 1"],
+    ["task 2"],
+    ["task 3"],
+    ["task 4"],
+    ["task 5"],
+  ]);
+
+  await controlJobs({ action: "discard", ids: ["job-1"] }, services);
+  const queued = await send.execute("call", { id: "job-1", message: "PRIVATE_CAPACITY_BLOCKED" }, undefined, undefined, {} as never);
+
+  assert.equal(text(queued), "Queued follow-up for job: job-1.");
+  assert.equal(services.manager.get("job-1")?.generation.state, "queued");
+  assert.deepEqual(runner.sessions[0]?.prompts, ["task 1"]);
+  assert.doesNotMatch(JSON.stringify(queued), /PRIVATE_CAPACITY_BLOCKED/u);
+});
+
+test("subagent_send returns a safe diagnostic for unexpected redirect transport failures", async () => {
+  const pi = new FakePi();
+  const { services, runner } = createServices();
+  registerSubagentTools(pi as never, services);
+  const send = pi.tools.get("subagent_send");
+  assert.ok(send);
+
+  await startJobs({ tasks: [{ task: "first task" }] }, services, {} as never);
+  const running = runner.sessions[0];
+  assert.ok(running);
+  running.steer = async () => {
+    throw new Error("PRIVATE_TRANSPORT_FAILURE\u001b[2J\u0000");
+  };
+
+  const result = await send.execute("call", { id: "job-1", message: "PRIVATE_REDIRECT", delivery: "redirect" }, undefined, undefined, {} as never);
+
+  assert.equal(text(result), "Unable to send message. Check the job status and try again.");
+  assert.deepEqual(result.details.diagnostics, ["Unable to send message. Check the job status and try again."]);
+  assert.doesNotMatch(JSON.stringify(result), /PRIVATE_TRANSPORT_FAILURE|\u001b|\u0000/u);
+});
+
 test("subagent_send reports immediate follow-ups, redirects, and help replies with safe status", async () => {
   const pi = new FakePi();
   const { services, runner } = createServices();
@@ -1123,8 +1171,8 @@ test("registered tools expose strict schema boundaries and required guidance", (
   assert.equal(pi.tools.get("subagent_send")?.parameters, SendParams);
   const sendDescription = pi.tools.get("subagent_send")?.description ?? "";
   assert.match(sendDescription, /follow_up.*generation.*result.*barrier/i);
-  assert.match(sendDescription, /help request/i);
-  assert.match(sendDescription, /redirect.*current running/i);
+  assert.match(sendDescription, /follow_up or redirect.*answers a waiting help request/i);
+  assert.match(sendDescription, /otherwise.*redirect.*requires.*running/i);
   assert.match(sendDescription, /sessions stay open/i);
 });
 
