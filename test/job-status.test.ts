@@ -65,6 +65,7 @@ const session = (overrides: {
       state: "running",
       resultState: "none",
       usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0, turns: 0 },
+      activity: [],
       createdAt: 1_600,
       startedAt: 2_000,
     },
@@ -110,6 +111,28 @@ test("projects bounded current session and generation status without private rec
   const formatted = formatSingleJobStatus(status, 6_000);
   assert.doesNotMatch(projected, /Summarize private project instructions|private system instructions|private report (one|two|three|four)/);
   assert.doesNotMatch(formatted, /Summarize private project instructions|private system instructions|private report (one|two|three|four)/);
+});
+
+test("merges safe generation activity with report summaries chronologically and caps three", () => {
+  const status = projectJobStatus(session({
+    reports: [
+      { sessionId: "session-1", generation: 2, reportId: "r1", kind: "progress", message: "PRIVATE_REPORT_ONE", timestamp: 2_200 },
+      { sessionId: "session-1", generation: 2, reportId: "r2", kind: "help_request", message: "PRIVATE_REPORT_TWO", timestamp: 2_400 },
+    ],
+    generation: {
+      activity: [
+        { type: "tool", text: "Started read", timestamp: 2_100 },
+        { type: "model", text: "Model reasoning", timestamp: 2_300 },
+      ],
+    },
+  }), 6_000);
+
+  assert.deepEqual(status.recentActivity, [
+    { timestamp: 2_200, kind: "progress", summary: "Progress reported" },
+    { timestamp: 2_300, kind: "model", summary: "Model reasoning" },
+    { timestamp: 2_400, kind: "help", summary: "Help requested" },
+  ]);
+  assert.doesNotMatch(JSON.stringify(status), /PRIVATE_REPORT/u);
 });
 
 test("projects safe session telemetry, queue barriers, and report omissions without report text", () => {

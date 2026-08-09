@@ -38,11 +38,8 @@ const isActiveWork = (state: WorkState | undefined): boolean =>
   state === "queued" || state === "running" || state === "cancelling";
 
 const canCancel = (session: Readonly<SubagentSessionSnapshot>): boolean =>
-  session.state !== "closed"
-  && session.state !== "closing"
-  && (isActiveWork(session.generation.state)
-    || session.generation.state === "waiting_for_parent"
-    || session.queuedFollowUp);
+  (session.state === "opening" || session.state === "open")
+  && (isActiveWork(session.generation.state) || session.queuedFollowUp);
 
 const sectionLabel = (record: SessionRecord): string => {
   if (record.session.state === "opening" || record.session.state === "closing" || isActiveWork(record.status.workState)) return "ACTIVE";
@@ -154,10 +151,14 @@ export class SubagentsDashboard implements Component {
     if (rows === 1) return this.cache(safeWidth, rows, [title]);
 
     const bodyRows = Math.max(0, rows - 2);
+    const selected = sessions[this.selected];
     const body = this.mode === "compact"
-      ? this.compactBody(sessions[this.selected], safeWidth, bodyRows)
-      : this.listBody(records, sessions[this.selected]?.id, safeWidth, bodyRows);
-    return this.cache(safeWidth, rows, [title, ...body.map(line), line("↑↓ select · enter inspect · v full · c cancel · esc close")]);
+      ? this.compactBody(selected, safeWidth, bodyRows)
+      : this.listBody(records, selected?.id, safeWidth, bodyRows);
+    const actions = ["↑↓ select", "enter inspect", "v full", selected && canCancel(selected.session) ? "c cancel" : undefined, "esc close"]
+      .filter((action): action is string => action !== undefined)
+      .join(" · ");
+    return this.cache(safeWidth, rows, [title, ...body.map(line), line(actions)]);
   }
 
   invalidate(): void {

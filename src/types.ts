@@ -14,6 +14,8 @@ export type AccessMode = "read-only" | "write";
 export type ReportKind = "progress" | "help_request";
 export const REPORT_MAX_BYTES = 4 * 1024;
 export const REPORT_INBOX_MAX_BYTES = 50 * 1024;
+export const STATUS_ACTIVITY_LIMIT = 3;
+export const STATUS_ACTIVITY_MAX_BYTES = 256;
 
 export const THINKING_LEVELS = ["off", "minimal", "low", "medium", "high", "xhigh", "max"] as const;
 export type ThinkingLevel = (typeof THINKING_LEVELS)[number];
@@ -43,12 +45,20 @@ export interface JobRequest {
   thinkingLevel?: ThinkingLevel;
 }
 
+export interface SubagentActivity {
+  type: "model" | "tool" | "diagnostic";
+  text: string;
+  timestamp: number;
+}
+
 export interface SubagentGeneration {
   number: number;
   state: WorkState;
   resultState: ResultState;
   /** Safe telemetry retained after the full result is collected or discarded. */
   usage: UsageStats;
+  /** Manager-owned, terminal-safe activity labels for only this generation. */
+  activity: SubagentActivity[];
   /** Model identity reported by child telemetry, not the requested launch model. */
   reportedModel?: string;
   result?: SessionResult;

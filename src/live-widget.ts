@@ -337,6 +337,7 @@ export class LiveSubagentsWidget {
       state: workState,
       resultState: workState === "completed" || workState === "failed" || workState === "cancelled" ? "ready" : "none",
       usage: structuredClone(job.usage),
+      activity: [],
       reportedModel: job.model,
       createdAt: job.createdAt,
       startedAt: job.startedAt,

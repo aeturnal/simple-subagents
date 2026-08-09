@@ -423,6 +423,80 @@ test("safe generation snapshots retain cloned live and final telemetry without p
   assert.equal("resultPreview" in (final ?? {}), false);
 });
 
+test("progress publishes only bounded safe activity labels and cloned snapshots", async () => {
+  const runner = new ControlledSessionRunner();
+  const manager = new SubagentManager({ runner, now: () => 100 });
+
+  await manager.enqueue(requests(1), profiles, defaults);
+  let notifications = 0;
+  const unsubscribe = manager.subscribe(() => { notifications += 1; });
+  const before = notifications;
+  runner.sessions[0]?.emit({ type: "progress", text: "Started read", timestamp: 101 });
+  runner.sessions[0]?.emit({ type: "progress", text: "Model reasoning", timestamp: 102 });
+  runner.sessions[0]?.emit({
+    type: "progress",
+    text: `Started bash\nSECRET_TOOL_ARGS\u001B[2J\u001B]0;SECRET_REASONING\u0007\u009B31mSECRET_OUTPUT\u009Dtitle\u009C${"😀".repeat(1_000)}`,
+    timestamp: 103,
+  });
+  runner.sessions[0]?.emit({ type: "progress", text: "Completed write", timestamp: 104 });
+
+  const snapshot = manager.get("job-1");
+  assert.deepEqual(snapshot?.generation.activity, [
+    { type: "model", text: "Model reasoning", timestamp: 102 },
+    { type: "diagnostic", text: "Subagent activity", timestamp: 103 },
+    { type: "tool", text: "Completed write", timestamp: 104 },
+  ]);
+  assert.equal(notifications, before + 4);
+  assert.doesNotMatch(JSON.stringify(snapshot), /SECRET_|\u001B|\u009B|\u009D|\u009C|\r|\n/u);
+
+  snapshot!.generation.activity[0]!.text = "mutated";
+  assert.equal(manager.get("job-1")?.generation.activity[0]?.text, "Model reasoning");
+  unsubscribe();
+});
+
+test("telemetry notifies snapshot subscribers without retaining output payloads", async () => {
+  const runner = new ControlledSessionRunner();
+  const manager = new SubagentManager({ runner });
+
+  await manager.enqueue(requests(1), profiles, defaults);
+  let notifications = 0;
+  const unsubscribe = manager.subscribe(() => { notifications += 1; });
+  const before = notifications;
+  runner.sessions[0]?.emit({ type: "output", text: "PRIVATE_OUTPUT" });
+  runner.sessions[0]?.emit({
+    type: "telemetry",
+    usage: { input: 1, output: 2, cacheRead: 3, cacheWrite: 4, cost: 5, turns: 6 },
+    model: "openai/live-model",
+  });
+
+  assert.equal(notifications, before + 1);
+  assert.deepEqual(manager.get("job-1")?.generation.usage, { input: 1, output: 2, cacheRead: 3, cacheWrite: 4, cost: 5, turns: 6 });
+  assert.doesNotMatch(JSON.stringify(manager.get("job-1")), /PRIVATE_OUTPUT/u);
+  unsubscribe();
+});
+
+test("a follow-up generation starts with no prior safe activity", async () => {
+  const runner = new ControlledSessionRunner();
+  const manager = new SubagentManager({ runner });
+
+  await manager.enqueue(requests(1), profiles, defaults);
+  runner.sessions[0]?.emit({ type: "progress", text: "Started grep", timestamp: 1 });
+  await manager.send("job-1", "Follow up");
+  runner.sessions[0]?.emit({
+    type: "settled",
+    result: {
+      output: "done",
+      stderr: "",
+      usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0, turns: 1 },
+      malformedEventCount: 0,
+    },
+  });
+  manager.discard("job-1");
+
+  assert.equal(manager.get("job-1")?.generation.number, 2);
+  assert.deepEqual(manager.get("job-1")?.generation.activity, []);
+});
+
 test("safe snapshots and status distinguish queued follow-up from its result barrier", async () => {
   const runner = new ControlledSessionRunner();
   const manager = new SubagentManager({ runner, now: () => 100 });
@@ -1072,6 +1146,7 @@ test("rejected redirect leaves running work unchanged", async () => {
     state: "running",
     resultState: "none",
     usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0, turns: 0 },
+    activity: [],
     createdAt: 100,
     startedAt: 100,
   });

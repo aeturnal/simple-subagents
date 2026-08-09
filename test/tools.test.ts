@@ -430,6 +430,7 @@ test("statusJobs groups a bounded list of safe session projections", async () =>
       state: index % 3 === 0 ? "running" : "completed",
       resultState: index % 3 === 1 ? "ready" : index % 3 === 2 ? "collected" : "none",
       usage: usage(),
+      activity: [],
       createdAt: 1_000,
       startedAt: 2_000,
       finishedAt: index % 3 === 0 ? undefined : 3_000,

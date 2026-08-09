@@ -1,9 +1,64 @@
 import { resolveLaunchOptions, type LaunchDefaults, type LaunchOptions } from "./launch-options.js";
 import { CAPTURED_TEXT_MAX_BYTES, truncateUtf8 } from "./output.js";
 import type { RunningSubagentSession, SessionEvent, SessionExit, SessionResult, SessionRunner } from "./session-runner.js";
-import { REPORT_INBOX_MAX_BYTES, REPORT_MAX_BYTES, type AgentProfile, type JobRequest, type SubagentGeneration, type SubagentReport, type SubagentSession, type WorkState } from "./types.js";
+import {
+  REPORT_INBOX_MAX_BYTES,
+  REPORT_MAX_BYTES,
+  STATUS_ACTIVITY_LIMIT,
+  STATUS_ACTIVITY_MAX_BYTES,
+  type AgentProfile,
+  type JobRequest,
+  type SubagentActivity,
+  type SubagentGeneration,
+  type SubagentReport,
+  type SubagentSession,
+  type WorkState,
+} from "./types.js";
 
 const MAX_OPEN_SESSIONS = 8;
+const SAFE_TOOL_ACTIVITY = /^(Started|Updated|Completed) (read|grep|find|ls|bash|edit|write|subagent_report|tool)$/u;
+
+const stripActivityControls = (text: string): string => {
+  let safe = "";
+  for (let index = 0; index < text.length;) {
+    const code = text.charCodeAt(index);
+    const escapeSequence = code === 0x1b;
+    const osc = code === 0x9d || (escapeSequence && text[index + 1] === "]");
+    if (osc) {
+      index += code === 0x9d ? 1 : 2;
+      while (
+        index < text.length
+        && text.charCodeAt(index) !== 0x07
+        && text.charCodeAt(index) !== 0x9c
+        && !(text.charCodeAt(index) === 0x1b && text[index + 1] === "\\")
+      ) index += 1;
+      if (text.charCodeAt(index) === 0x1b) index += 2;
+      else if (index < text.length) index += 1;
+      continue;
+    }
+    const csi = code === 0x9b || (escapeSequence && text[index + 1] === "[");
+    if (csi) {
+      index += code === 0x9b ? 1 : 2;
+      while (index < text.length && !(text.charCodeAt(index) >= 0x40 && text.charCodeAt(index) <= 0x7e)) index += 1;
+      if (index < text.length) index += 1;
+      continue;
+    }
+    if (code <= 0x1f || code === 0x7f || (code >= 0x80 && code <= 0x9f)) {
+      index += 1;
+      continue;
+    }
+    safe += text[index] ?? "";
+    index += 1;
+  }
+  return safe.replace(/\s+/gu, " ").trim();
+};
+
+const safeActivity = (event: Extract<SessionEvent, { type: "progress" }>): SubagentActivity => {
+  const text = stripActivityControls(truncateUtf8(event.text, STATUS_ACTIVITY_MAX_BYTES).text);
+  if (text === "Model reasoning") return { type: "model", text, timestamp: event.timestamp };
+  if (SAFE_TOOL_ACTIVITY.test(text)) return { type: "tool", text, timestamp: event.timestamp };
+  return { type: "diagnostic", text: "Subagent activity", timestamp: event.timestamp };
+};
 
 interface InternalSession {
   session: SubagentSession;
@@ -128,6 +183,7 @@ export class SubagentManager {
           state: "queued",
           resultState: "none",
           usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0, turns: 0 },
+          activity: [],
           createdAt,
         },
         launchModel: launchOptions.launchModel,
@@ -574,6 +630,12 @@ export class SubagentManager {
       this.addReport(entry, event);
       return;
     }
+    if (event.type === "progress") {
+      entry.session.generation.activity.push(safeActivity(event));
+      entry.session.generation.activity.splice(0, Math.max(0, entry.session.generation.activity.length - STATUS_ACTIVITY_LIMIT));
+      this.notify();
+      return;
+    }
     if (event.type === "output") {
       const output = truncateUtf8(event.text, CAPTURED_TEXT_MAX_BYTES);
       const partial = entry.partialResult ?? this.emptyPartialResult();
@@ -589,6 +651,7 @@ export class SubagentManager {
       entry.session.generation.usage = structuredClone(partial.usage);
       entry.session.generation.reportedModel = partial.model;
       entry.partialResult = partial;
+      this.notify();
       return;
     }
     if (event.type !== "settled" || !this.releaseActiveSlot(entry)) return;
@@ -826,6 +889,7 @@ export class SubagentManager {
         state: "queued",
         resultState: "none",
         usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0, turns: 0 },
+        activity: [],
         createdAt: this.now(),
       };
       entry.partialResult = undefined;

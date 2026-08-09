@@ -50,6 +50,7 @@ const session = (overrides: Partial<SubagentSession> = {}): SubagentSession => (
     state: "failed",
     resultState: "collected",
     usage: { input: 1, output: 2, cacheRead: 3, cacheWrite: 4, cost: 0.5, turns: 6 },
+    activity: [],
     reportedModel: "openai/gpt-5",
     createdAt: 0,
     result: {
@@ -100,6 +101,7 @@ test("sanitizes collected generation model metadata and diagnostics without chan
       state: "failed",
       resultState: "collected",
       usage: { input: 1, output: 2, cacheRead: 3, cacheWrite: 4, cost: 0.5, turns: 6 },
+      activity: [],
       reportedModel: "openai/gpt-5\n## forged\u0000\u009f\u001b[31mred\u001b[0m\u001b]8;;https://invalid.example\u0007link\u001b]8;;\u0007",
       createdAt: 0,
       result: {
@@ -129,6 +131,7 @@ test("caps the combined generation payload after stripping terminal controls", (
       state: "failed",
       resultState: "collected",
       usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0, turns: 0 },
+      activity: [],
       createdAt: 0,
       result: {
         output: "result",
@@ -151,6 +154,7 @@ test("caps a collected generation's combined UTF-8 result and error payload", ()
       state: "failed",
       resultState: "collected",
       usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0, turns: 0 },
+      activity: [],
       createdAt: 0,
       result: {
         output: "😀".repeat(15_000),

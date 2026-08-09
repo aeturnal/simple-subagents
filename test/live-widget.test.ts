@@ -23,6 +23,7 @@ const generation = (
   state,
   resultState: terminalStates.has(state) ? "ready" : "none",
   usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0, turns: 0 },
+  activity: [],
   createdAt: 1_000,
   startedAt: state === "running" || state === "cancelling" || terminalStates.has(state) ? 2_000 : undefined,
   finishedAt: terminalStates.has(state) ? 8_000 : undefined,

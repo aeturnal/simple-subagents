@@ -3,8 +3,9 @@ import test from "node:test";
 import { visibleWidth } from "@earendil-works/pi-tui";
 import { createSimpleSubagentsExtension } from "../src/index.js";
 import { registerSubagentsUi, SubagentsDashboard } from "../src/dashboard.ts";
-import type { SubagentGenerationSnapshot, SubagentSessionSnapshot } from "../src/subagent-manager.js";
-import type { SessionState, WorkState } from "../src/types.js";
+import { SubagentManager, type SubagentGenerationSnapshot, type SubagentSessionSnapshot } from "../src/subagent-manager.js";
+import type { AgentProfile, SessionState, WorkState } from "../src/types.js";
+import { ControlledSessionRunner } from "./helpers/controlled-session.ts";
 
 const theme = {
   fg: (color: string, value: string) => `\u001B[${color === "error" ? 31 : 36}m${value}\u001B[0m`,
@@ -35,6 +36,7 @@ const session = (
       state: workState,
       resultState: "none",
       usage: { input: 1, output: 2, cacheRead: 3, cacheWrite: 4, cost: 0.5, turns: 1 },
+      activity: [],
       reportedModel: "provider/reported-model",
       createdAt: 2_000,
       startedAt: workState === "queued" ? undefined : 3_000,
@@ -79,9 +81,9 @@ class FakeManager {
     if (this.cancelError) throw this.cancelError;
     const entry = this.sessions.find((candidate) => candidate.id === id);
     assert.ok(entry);
-    entry.generation.state = "cancelled";
-    entry.generation.finishedAt = 10_000;
-    this.notify();
+    const cancellable = (entry.state === "opening" || entry.state === "open")
+      && (["queued", "running", "cancelling"].includes(entry.generation.state) || entry.queuedFollowUp);
+    if (!cancellable) throw new Error(`Session ${id} has no cancellable work`);
     return structuredClone(entry);
   }
   shutdown(): Promise<void> { this.shutdownCalls += 1; return Promise.resolve(); }
@@ -313,29 +315,49 @@ test("full reconciliation returns to list with the nearest selection and reset v
   assert.match(render(view), /> job-3 /u);
 });
 
-test("cancel key delegates queued, running, waiting, and queued follow-up work only", async (t) => {
-  const manager = new FakeManager([
+test("cancel key and action label are limited to manager-supported snapshot facts", async () => {
+  const supported = [
+    session("job-opening-queued", "opening", "queued"),
     session("job-queued", "open", "queued"),
     session("job-running", "open", "running"),
-    session("job-waiting", "open", "waiting_for_parent"),
+    session("job-cancelling", "open", "cancelling"),
     session("job-followup", "open", "completed", { queuedFollowUp: true }),
-    session("job-idle", "open", "completed"),
-  ]);
-  const view = dashboard(manager);
-  t.after(() => view.dispose());
-
-  for (let index = 0; index < 5; index += 1) {
+    session("job-waiting-followup", "open", "waiting_for_parent", { queuedFollowUp: true }),
+  ];
+  for (const candidate of supported) {
+    const manager = new FakeManager([candidate]);
+    const view = dashboard(manager);
+    assert.match(render(view), /c cancel/u);
     view.handleInput?.("c");
     await nextTurn();
-    view.handleInput?.("\x1b[B");
+    assert.deepEqual(manager.calls, [`cancel:${candidate.id}`]);
+    view.dispose();
   }
 
-  assert.deepEqual(manager.calls, ["cancel:job-queued", "cancel:job-running", "cancel:job-waiting", "cancel:job-followup"]);
+  const unsupported = [
+    session("job-waiting", "open", "waiting_for_parent"),
+    session("job-idle", "open", "completed"),
+    session("job-closed", "closed", "cancelled"),
+  ];
+  for (const candidate of unsupported) {
+    const manager = new FakeManager([candidate]);
+    const view = dashboard(manager);
+    assert.doesNotMatch(render(view), /c cancel/u);
+    view.handleInput?.("c");
+    await nextTurn();
+    assert.deepEqual(manager.calls, []);
+    view.dispose();
+  }
+});
+
+test("fake manager rejects unsupported cancellation like the real manager", async () => {
+  const manager = new FakeManager([session("job-waiting", "open", "waiting_for_parent")]);
+  await assert.rejects(manager.cancel("job-waiting"), /no cancellable work/u);
 });
 
 test("failed cancellation is reported safely and refreshes current sessions", async (t) => {
   const pi = new FakePi();
-  const manager = new FakeManager([session("job-1", "open", "waiting_for_parent")]);
+  const manager = new FakeManager([session("job-1", "open", "running")]);
   manager.cancelError = new Error("PRIVATE_CANCEL_FAILURE");
   const view = dashboard(manager, pi);
   t.after(() => view.dispose());
@@ -386,6 +408,66 @@ test("dashboard ignores snapshots, input, and invalidation after disposal", () =
 
   assert.equal(pi.ui.renderRequests, 0);
   assert.equal(render(view), initial);
+});
+
+test("real manager progress and telemetry invalidate an open dashboard without a state transition", async () => {
+  const runner = new ControlledSessionRunner();
+  const manager = new SubagentManager({ runner, now: () => 10_000 });
+  const profile: AgentProfile = {
+    name: "reviewer",
+    description: "Reviews code",
+    systemPrompt: "Review carefully.",
+    source: "user",
+  };
+  await manager.enqueue(
+    [{ task: "PRIVATE_TASK", agent: profile.name, writeAccess: false }],
+    new Map([[profile.name, profile]]),
+    { cwd: "/workspace", parentModel: undefined, thinkingLevel: undefined },
+  );
+  const pi = new FakePi();
+  pi.ui.rows = 80;
+  const cleanup = registerSubagentsUi(pi as never, manager);
+  const opening = pi.commands.get("subagents")!("", context(pi));
+  const view = pi.ui.component;
+  assert.ok(view);
+  view.handleInput?.("\r");
+  render(view);
+  const before = pi.ui.renderRequests;
+  const telemetry = {
+    type: "telemetry" as const,
+    usage: { input: 11, output: 12, cacheRead: 13, cacheWrite: 14, cost: 1.5, turns: 2 },
+    model: "provider/live-model",
+  };
+
+  runner.sessions[0]?.emit(telemetry);
+  assert.equal(pi.ui.renderRequests, before + 1);
+  let text = render(view);
+  assert.match(text, /Reported model: provider\/live-model/u);
+  assert.match(text, /Usage: input 11, output 12, cache read 13, cache write 14, cost 1.5, turns 2/u);
+
+  runner.sessions[0]?.emit({ type: "progress", text: "Started read", timestamp: 10_001 });
+  text = render(view);
+  assert.match(text, /Started read/u);
+  const afterSafeProgress = pi.ui.renderRequests;
+  runner.sessions[0]?.emit({
+    type: "progress",
+    text: "Started bash\nMALICIOUS_MARKER\u001B[2J\u001B]0;owned\u0007",
+    timestamp: 10_002,
+  });
+  text = render(view);
+  assert.equal(manager.get("job-1")?.generation.state, "running");
+  assert.match(text, /Subagent activity/u);
+  assert.doesNotMatch(text, /MALICIOUS_MARKER|\u001B\[2J|owned/u);
+  assert.equal(pi.ui.renderRequests, afterSafeProgress + 1);
+
+  const afterUpdates = pi.ui.renderRequests;
+  runner.sessions[0]?.emit(telemetry);
+  assert.equal(pi.ui.renderRequests, afterUpdates);
+
+  view.handleInput?.("\x1b");
+  await opening;
+  cleanup();
+  await manager.shutdown();
 });
 
 test("registration uses persistent snapshots for the live widget and dashboard", async () => {

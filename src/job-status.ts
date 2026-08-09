@@ -1,9 +1,9 @@
 import { inspectJobState } from "./job-lifecycle.js";
 import { truncateUtf8 } from "./output.js";
 import type { SubagentSessionSnapshot } from "./subagent-manager.js";
-import type { AccessMode, Job, JobState, SessionState, UsageStats, WorkState } from "./types.js";
+import { STATUS_ACTIVITY_LIMIT, type AccessMode, type Job, type JobState, type SessionState, type UsageStats, type WorkState } from "./types.js";
 
-export const STATUS_ACTIVITY_LIMIT = 3;
+export { STATUS_ACTIVITY_LIMIT } from "./types.js";
 export const STATUS_JOB_LIMIT = 20;
 export const STATUS_PREVIEW_MAX_BYTES = 512;
 export const STATUS_PREVIEW_MAX_GRAPHEMES = 160;
@@ -136,12 +136,19 @@ const projectSessionStatus = (session: Readonly<SubagentSessionSnapshot>, now: n
   const workState = generation?.state;
   const queueEnd = workState === "queued" ? now : generation?.startedAt ?? (workState !== undefined && isSettledWork(workState) ? generation?.finishedAt : undefined);
   const runEnd = workState === "queued" ? undefined : workState !== undefined && !isSettledWork(workState) ? now : generation?.finishedAt;
-  const recentActivity = session.reports.slice(-STATUS_ACTIVITY_LIMIT).map((report): StatusActivity => ({
+  const safeActivity = (generation?.activity ?? []).flatMap((item): StatusActivity[] => {
+    const summary = boundedPreview(item.text);
+    return summary ? [{ timestamp: item.timestamp, kind: item.type, summary }] : [];
+  });
+  const reportActivity = session.reports.map((report): StatusActivity => ({
     timestamp: report.timestamp,
     kind: report.kind === "help_request" ? "help" : "progress",
     // Report bodies belong to subagent_inbox, not status.
     summary: report.kind === "help_request" ? "Help requested" : "Progress reported",
   }));
+  const recentActivity = [...safeActivity, ...reportActivity]
+    .sort((left, right) => left.timestamp - right.timestamp)
+    .slice(-STATUS_ACTIVITY_LIMIT);
 
   return {
     id: boundedPreview(session.id),
