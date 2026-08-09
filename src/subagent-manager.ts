@@ -92,6 +92,7 @@ export class SubagentManager {
     profiles: ReadonlyMap<string, AgentProfile>,
     defaults: LaunchDefaults & { cwd: string },
   ): Promise<SubagentSession[]> {
+    if (this.closingAll) throw new Error("Subagent manager is shutting down and cannot enqueue sessions");
     if (requests.length === 0) throw new Error("Enqueue requires at least one session");
 
     const selected = requests.map((request) => {
