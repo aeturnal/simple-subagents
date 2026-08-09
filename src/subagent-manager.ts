@@ -187,13 +187,21 @@ export class SubagentManager {
   closeAll(): Promise<void> {
     if (this.closeAllPromise) return this.closeAllPromise;
 
-    this.closingAll = true;
-    const closes = [...this.sessions.values()].map((entry) => this.close(entry.session.id));
-    const operation = Promise.allSettled(closes).then(() => undefined);
+    let resolveOperation!: () => void;
+    const operation = new Promise<void>((resolve) => {
+      resolveOperation = resolve;
+    });
     this.closeAllPromise = operation;
+    this.closingAll = true;
+
+    const closes = [...this.sessions.values()].map((entry) => this.close(entry.session.id));
+    void Promise.allSettled(closes).then(() => {
+      resolveOperation();
+    });
     void operation.then(() => {
+      if (this.closeAllPromise !== operation) return;
       this.closingAll = false;
-      if (this.closeAllPromise === operation) this.closeAllPromise = undefined;
+      this.closeAllPromise = undefined;
       this.pump();
     });
     return operation;

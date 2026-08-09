@@ -1042,6 +1042,47 @@ test("closeAll and shutdown share one mixed-state close without starting queued 
   await replacement;
 });
 
+test("closeAll publishes its shared shutdown before close notifications can reenter", async () => {
+  const runner = new ControlledSessionRunner();
+  const manager = new SubagentManager({ runner });
+  await manager.enqueue(requests(1), profiles, defaults);
+  const child = runner.sessions[0];
+  assert.ok(child);
+
+  let releaseClose!: () => void;
+  child.close = () => {
+    child.closeCalls += 1;
+    return new Promise<void>((resolve) => {
+      releaseClose = () => {
+        child.exit({ exitCode: 0, expected: true, stderr: "" });
+        resolve();
+      };
+    });
+  };
+
+  let reentrant: Promise<void> | undefined;
+  const unsubscribe = manager.subscribe((sessions) => {
+    if (!reentrant && sessions[0]?.state === "closing") reentrant = manager.closeAll();
+  });
+  const closing = manager.closeAll();
+  unsubscribe();
+
+  assert.equal(reentrant, closing);
+  assert.equal(manager.shutdown(), closing);
+  await assert.rejects(manager.enqueue(requests(1), profiles, defaults), /shutting down/i);
+  assert.equal(manager.list().length, 1);
+  assert.equal(runner.openCalls.length, 1);
+
+  releaseClose();
+  await closing;
+
+  const [replacement] = await manager.enqueue(requests(1), profiles, defaults);
+  assert.equal(replacement?.id, "job-2");
+  assert.equal(replacement?.state, "open");
+  assert.equal(manager.list().length, 2);
+  assert.equal(runner.openCalls.length, 2);
+});
+
 test("closeAll rejects enqueues until its shared shutdown settles without leaking sessions or IDs", async () => {
   const runner = new ControlledSessionRunner();
   const manager = new SubagentManager({ runner });
