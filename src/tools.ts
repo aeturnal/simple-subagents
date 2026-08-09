@@ -438,6 +438,7 @@ export async function sendJob(input: SendInput, services: ToolServices): Promise
 
   const delivery = input.delivery ?? "follow_up";
   const before = services.manager.get(input.id);
+  const pendingHelpReportId = before?.pendingHelpReportId;
   try {
     await services.manager.send(input.id, input.message, delivery);
   } catch (error) {
@@ -447,10 +448,13 @@ export async function sendJob(input: SendInput, services: ToolServices): Promise
 
   const session = services.manager.get(input.id);
   if (!session) throw new Error(`Unknown subagent session: ${input.id}`);
+  const helpReplyQueued = before?.generation.state === "waiting_for_parent"
+    && session.generation.state === "waiting_for_parent"
+    && session.pendingHelpReportId === pendingHelpReportId;
   const content = before?.generation.state === "waiting_for_parent"
-    ? session.generation.state === "running"
-      ? `Sent help reply to job: ${boundedPreview(input.id)}.`
-      : `Queued help reply to job: ${boundedPreview(input.id)}.`
+    ? helpReplyQueued
+      ? `Queued help reply to job: ${boundedPreview(input.id)}.`
+      : `Sent help reply to job: ${boundedPreview(input.id)}.`
     : delivery === "redirect"
       ? `Redirected running job: ${boundedPreview(input.id)}.`
       : session.queuedFollowUp || session.generation.state === "queued"

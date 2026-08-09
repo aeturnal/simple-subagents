@@ -28,7 +28,7 @@ import {
 } from "../src/index.js";
 import { SubagentManager, type SubagentSessionSnapshot } from "../src/subagent-manager.js";
 import { PiRpcSessionRunner, type SessionResult } from "../src/session-runner.js";
-import { ControlledSessionRunner } from "./helpers/controlled-session.ts";
+import { ControlledSession, ControlledSessionRunner } from "./helpers/controlled-session.ts";
 import { COLLECTED_OUTPUT_MAX_BYTES } from "../src/output.ts";
 import { REPORT_MAX_BYTES } from "../src/types.ts";
 import type { AgentProfile, UsageStats } from "../src/types.js";
@@ -94,6 +94,47 @@ const createServices = (runner = new ControlledSessionRunner(), overrides: Parti
     ...overrides,
   };
   return { services, runner };
+};
+
+class SynchronousHelpReplySession extends ControlledSession {
+  constructor(private readonly reportsNewHelp: boolean) {
+    super();
+  }
+
+  override async prompt(message: string): Promise<void> {
+    await super.prompt(message);
+    if (message !== "PRIVATE_HELP_REPLY") return;
+    if (this.reportsNewHelp) {
+      this.emit({ type: "report", reportId: "new-help", kind: "help_request", message: "PRIVATE_NEW_HELP_QUESTION", timestamp: 102 });
+    }
+    this.emit({ type: "settled", result: completed("reply complete") });
+  }
+}
+
+class SynchronousHelpReplyRunner {
+  readonly sessions: SynchronousHelpReplySession[] = [];
+
+  constructor(private readonly reportsNewHelp: boolean) {}
+
+  async open(): Promise<SynchronousHelpReplySession> {
+    const session = new SynchronousHelpReplySession(this.reportsNewHelp);
+    this.sessions.push(session);
+    return session;
+  }
+}
+
+const createSynchronousHelpReplyServices = (reportsNewHelp: boolean): { services: ToolServices; runner: SynchronousHelpReplyRunner } => {
+  const runner = new SynchronousHelpReplyRunner(reportsNewHelp);
+  const manager = new SubagentManager({ runner });
+  return {
+    runner,
+    services: {
+      manager,
+      getProfiles: async () => new Map([["generic", { ...profile, name: "generic", source: "builtin" as const }], [profile.name, profile]]),
+      confirmWritable: async () => "approved",
+      defaults: () => ({ cwd: "/workspace", parentModel: "parent/model", thinkingLevel: "high" }),
+    },
+  };
 };
 
 test("startJobs returns a persistent session snapshot after opening generation one", async () => {
@@ -1585,6 +1626,53 @@ test("subagent_send reports a capacity-blocked follow-up as queued rather than s
   assert.equal(services.manager.get("job-1")?.generation.state, "queued");
   assert.deepEqual(runner.sessions[0]?.prompts, ["task 1"]);
   assert.doesNotMatch(JSON.stringify(queued), /PRIVATE_CAPACITY_BLOCKED/u);
+});
+
+test("subagent_send reports a synchronously settled help reply as sent rather than queued", async () => {
+  const pi = new FakePi();
+  const { services, runner } = createSynchronousHelpReplyServices(false);
+  registerSubagentTools(pi as never, services);
+  const send = pi.tools.get("subagent_send");
+  assert.ok(send);
+
+  await startJobs({ tasks: [{ task: "first task" }] }, services, {} as never);
+  const child = runner.sessions[0];
+  assert.ok(child);
+  child.emit({ type: "report", reportId: "old-help", kind: "help_request", message: "PRIVATE_OLD_HELP_QUESTION", timestamp: 101 });
+  child.emit({ type: "settled", result: completed("paused for help") });
+  await flush();
+
+  const reply = await send.execute("call", { id: "job-1", message: "PRIVATE_HELP_REPLY" }, undefined, undefined, {} as never);
+
+  assert.equal(text(reply), "Sent help reply to job: job-1.");
+  assert.equal(services.manager.get("job-1")?.generation.state, "completed");
+  assert.doesNotMatch(JSON.stringify(reply), /PRIVATE_HELP_REPLY|PRIVATE_OLD_HELP_QUESTION/u);
+});
+
+test("subagent_send reports an old synchronous help reply as sent while status shows new waiting help", async () => {
+  const pi = new FakePi();
+  const { services, runner } = createSynchronousHelpReplyServices(true);
+  registerSubagentTools(pi as never, services);
+  const send = pi.tools.get("subagent_send");
+  const status = pi.tools.get("subagent_status");
+  assert.ok(send && status);
+
+  await startJobs({ tasks: [{ task: "first task" }] }, services, {} as never);
+  const child = runner.sessions[0];
+  assert.ok(child);
+  child.emit({ type: "report", reportId: "old-help", kind: "help_request", message: "PRIVATE_OLD_HELP_QUESTION", timestamp: 101 });
+  child.emit({ type: "settled", result: completed("paused for help") });
+  await flush();
+
+  const reply = await send.execute("call", { id: "job-1", message: "PRIVATE_HELP_REPLY" }, undefined, undefined, {} as never);
+  const currentStatus = await status.execute("call", { id: "job-1" }, undefined, undefined, {} as never);
+
+  assert.equal(text(reply), "Sent help reply to job: job-1.");
+  assert.equal(services.manager.get("job-1")?.generation.state, "waiting_for_parent");
+  assert.match(text(currentStatus), /Work: waiting_for_parent/u);
+  assert.match(text(currentStatus), /Pending help: PRIVATE_NEW_HELP_QUESTION/u);
+  assert.doesNotMatch(JSON.stringify(reply), /PRIVATE_HELP_REPLY|PRIVATE_OLD_HELP_QUESTION|PRIVATE_NEW_HELP_QUESTION/u);
+  assert.doesNotMatch(JSON.stringify(currentStatus), /PRIVATE_HELP_REPLY|PRIVATE_OLD_HELP_QUESTION/u);
 });
 
 test("subagent_send queues a capacity-blocked help reply without exposing it and delivers it after a slot opens", async () => {
