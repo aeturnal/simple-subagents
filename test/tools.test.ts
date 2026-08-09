@@ -1055,6 +1055,68 @@ const runtimeStartTool = async (allowThinkingOverrides: boolean) => {
   return start;
 };
 
+test("runtime keeps legacy displays out of an empty persistent session", async () => {
+  const pi = new FakePi();
+  const manager = new SubagentManager({ runner: new ControlledSessionRunner() });
+  let currentTimeCalls = 0;
+  Object.defineProperty(manager, "currentTime", { value: () => { currentTimeCalls += 1; return 0; } });
+  let subscriptions = 0;
+  const subscribe = manager.subscribe.bind(manager);
+  manager.subscribe = (listener) => {
+    subscriptions += 1;
+    return subscribe(listener);
+  };
+
+  createSimpleSubagentsExtension({
+    createManager: () => manager,
+    loadConfig: async () => ({ config: { confirmWrites: false, allowThinkingOverrides: false } }),
+    discoverProfiles: async () => ({ agents: [], diagnostics: [] }),
+  })(pi as never);
+  await pi.emit("session_start", {}, fakeContext({ hasUI: true, mode: "tui" }, pi));
+  await pi.emit("session_shutdown", {}, fakeContext({ hasUI: true, mode: "tui" }, pi));
+
+  assert.equal(pi.commands.has("subagents"), false);
+  assert.deepEqual(pi.widgetRegistrations, []);
+  assert.equal(currentTimeCalls, 0);
+  assert.equal(subscriptions, 0);
+  assert.deepEqual(manager.list(), []);
+});
+
+test("runtime keeps legacy displays out while a persistent-session tool runs", async () => {
+  const pi = new FakePi();
+  const runner = new ControlledSessionRunner();
+  const manager = new SubagentManager({ runner });
+  let currentTimeCalls = 0;
+  Object.defineProperty(manager, "currentTime", { value: () => { currentTimeCalls += 1; return 0; } });
+  let subscriptions = 0;
+  const subscribe = manager.subscribe.bind(manager);
+  manager.subscribe = (listener) => {
+    subscriptions += 1;
+    return subscribe(listener);
+  };
+
+  createSimpleSubagentsExtension({
+    createManager: () => manager,
+    loadConfig: async () => ({ config: { confirmWrites: false, allowThinkingOverrides: false } }),
+    discoverProfiles: async () => ({
+      agents: [{ ...profile, name: "generic", source: "builtin" }],
+      diagnostics: [],
+    }),
+  })(pi as never);
+  const ctx = fakeContext({ hasUI: true, mode: "tui" }, pi);
+  await pi.emit("session_start", {}, ctx);
+  const start = pi.tools.get("subagent_start");
+  assert.ok(start);
+  await start.execute("call", { tasks: [{ task: "run persistent work" }] }, undefined, undefined, ctx);
+  await pi.emit("session_shutdown", {}, ctx);
+
+  assert.equal(pi.commands.has("subagents"), false);
+  assert.deepEqual(pi.widgetRegistrations, []);
+  assert.equal(currentTimeCalls, 0);
+  assert.equal(subscriptions, 0);
+  assert.deepEqual(runner.sessions.map((session) => [session.abortCalls, session.closeCalls]), [[1, 1]]);
+});
+
 test("runtime constructs a Pi RPC runner for the persistent manager", () => {
   const pi = new FakePi();
   const controlledRunner = new ControlledSessionRunner();
@@ -1278,6 +1340,7 @@ class FakePi {
   readonly confirmations: Array<[string, string]> = [];
   readonly messageRenderers = new Map<string, unknown>();
   readonly commands = new Map<string, unknown>();
+  readonly widgetRegistrations: Array<[string, unknown]> = [];
 
   registerTool(tool: any): void { this.tools.set(tool.name, tool); }
   registerCommand(name: string, command: unknown): void { this.commands.set(name, command); }
@@ -1292,7 +1355,8 @@ class FakePi {
   registerMessageRenderer(type: string, renderer: unknown): void { this.messageRenderers.set(type, renderer); }
 }
 
-const fakeContext = ({ hasUI, confirmResult = true }: { hasUI: boolean; confirmResult?: boolean }, pi: FakePi) => ({
+const fakeContext = ({ hasUI, confirmResult = true, mode }: { hasUI: boolean; confirmResult?: boolean; mode?: "tui" }, pi: FakePi) => ({
+  mode,
   cwd: "/workspace",
   hasUI,
   model: { provider: "parent", id: "model" },
@@ -1303,5 +1367,6 @@ const fakeContext = ({ hasUI, confirmResult = true }: { hasUI: boolean; confirmR
       pi.confirmations.push([title, message]);
       return confirmResult;
     },
+    setWidget: (name: string, widget: unknown) => { pi.widgetRegistrations.push([name, widget]); },
   },
 });

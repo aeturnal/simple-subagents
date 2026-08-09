@@ -652,7 +652,7 @@ test("subagents command rejects non-TUI mode and reads the live terminal row cou
   assert.equal(pi.ui.doneCalls, 1);
 });
 
-test("extension clears the widget before manager shutdown", async () => {
+test("extension shuts the manager down without legacy UI cleanup", async () => {
   const pi = new FakePi();
   const manager = new FakeManager([job("job-1", "running")]);
   const events: string[] = [];
@@ -669,6 +669,6 @@ test("extension clears the widget before manager shutdown", async () => {
   await pi.emit("session_shutdown", context(pi));
   await pi.emit("session_shutdown", context(pi));
 
-  assert.deepEqual(events, ["clear", "shutdown"]);
+  assert.deepEqual(events, ["shutdown"]);
   assert.equal(manager.shutdownCalls, 1);
 });

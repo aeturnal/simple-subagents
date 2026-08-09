@@ -1,6 +1,5 @@
 import { getAgentDir, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { join } from "node:path";
-import { registerSubagentsUi } from "./dashboard.js";
 import { discoverDefaultAgents, type DiscoverAgentsResult } from "./agents.js";
 import { loadConfig, type LoadConfigResult } from "./config.js";
 import { PiRpcSessionRunner, type SessionRunner } from "./session-runner.js";
@@ -45,9 +44,6 @@ export function createSimpleSubagentsExtension(dependencies: ExtensionDependenci
       }),
     };
 
-    // The dashboard remains on its legacy projection until its persistent-session cutover.
-    const removeSubagentsUi = registerSubagentsUi(pi, manager as never);
-
     pi.on("session_start", async (_event, ctx) => {
       const [loadedConfig, discovered] = await Promise.all([
         readConfig(join(resolveAgentDir(), "simple-subagents.json")),
@@ -64,7 +60,6 @@ export function createSimpleSubagentsExtension(dependencies: ExtensionDependenci
     });
 
     pi.on("session_shutdown", async () => {
-      removeSubagentsUi();
       shutdown ??= manager.shutdown();
       await shutdown;
     });
