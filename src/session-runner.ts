@@ -48,6 +48,16 @@ const asRecord = (value: unknown): Record<string, unknown> | undefined =>
 
 const asNumber = (value: unknown): number => typeof value === "number" ? value : 0;
 
+const assistantModelIdentity = (assistant: Record<string, unknown>): string | undefined => {
+  const provider = assistant.provider;
+  const responseModel = assistant.responseModel;
+  const model = typeof responseModel === "string" && responseModel.length > 0 ? responseModel : assistant.model;
+  if (typeof provider !== "string" || provider.length === 0 || typeof model !== "string" || model.length === 0) return undefined;
+
+  // Incomplete records keep the last verified identity instead of coercing untrusted values.
+  return `${provider}/${model}`;
+};
+
 export interface SessionOpenOptions {
   cwd: string;
   profile: AgentProfile;
@@ -523,7 +533,8 @@ export class PiRpcSessionRunner implements SessionRunner {
       const cost = asRecord(usage.cost);
       capture.usage.cost += cost ? asNumber(cost.total) : asNumber(usage.cost);
     }
-    if (typeof assistant.model === "string") capture.model = assistant.model;
+    const modelIdentity = assistantModelIdentity(assistant);
+    if (modelIdentity !== undefined) capture.model = modelIdentity;
 
     this.emit(child, {
       type: "telemetry",

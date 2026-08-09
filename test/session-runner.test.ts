@@ -835,7 +835,8 @@ test("telemetry accumulates each authoritative assistant message without using r
     role: "assistant",
     content: [{ type: "text", text: "First" }],
     usage: { input: 3, output: 5, cacheRead: 7, cacheWrite: 11, cost: { total: 0.25 } },
-    model: "openai-codex/gpt-5.6-terra",
+    provider: "openai-codex",
+    model: "gpt-5.6-terra",
   };
   const emit = (event: unknown): void => {
     child.stdout.emit("data", Buffer.from(`${JSON.stringify(event)}\n`));
@@ -859,6 +860,9 @@ test("telemetry accumulates each authoritative assistant message without using r
       role: "assistant",
       content: [],
       usage: { input: 13, output: 17, cacheRead: 19, cacheWrite: 23, cost: { total: 0.5 } },
+      provider: { name: "untrusted-provider" },
+      model: "gpt-5.6-luna",
+      responseModel: { name: "untrusted-response-model" },
     },
   });
   emit({
@@ -867,7 +871,9 @@ test("telemetry accumulates each authoritative assistant message without using r
       role: "assistant",
       content: [],
       usage: { input: 29, output: 31, cacheRead: 37, cacheWrite: 41, cost: { total: 0.75 } },
-      model: "openai-codex/gpt-5.6-sol",
+      provider: "openai-codex",
+      model: "gpt-5.6-terra",
+      responseModel: "gpt-5.6-sol",
     },
   });
 
