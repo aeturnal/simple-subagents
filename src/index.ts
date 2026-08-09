@@ -178,10 +178,13 @@ export function createSimpleSubagentsExtension(dependencies: ExtensionDependenci
       confirmWritable: async (requests: readonly JobRequest[], ctx: ExtensionContext) => {
         if (!config.confirmWrites || requests.length === 0) return "approved";
         if (!ctx.hasUI) return "unavailable";
-        return (await ctx.ui.confirm(
+        const pluralSuffix = requests.length === 1 ? "" : "s";
+        const confirmed = await ctx.ui.confirm(
           "Allow writable subagents?",
-          `Allow ${requests.length} writable background job${requests.length === 1 ? "" : "s"}? Their work should not overlap.`,
-        )) ? "approved" : "declined";
+          `Allow ${requests.length} writable background job${pluralSuffix}? Their work should not overlap.`,
+        );
+        if (confirmed) return "approved";
+        return "declined";
       },
       defaults: (ctx) => {
         let parentModel: string | undefined;
