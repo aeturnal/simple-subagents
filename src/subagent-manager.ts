@@ -64,6 +64,7 @@ const safeActivity = (event: Extract<SessionEvent, { type: "progress" }>): Subag
 interface InternalSession {
   session: SubagentSession;
   launchOptions: LaunchOptions;
+  childPotentiallyLive: boolean;
   running?: RunningSubagentSession;
   queuedFollowUp?: string;
   helpReply?: string;
@@ -193,7 +194,12 @@ export class SubagentManager {
         launchThinkingLevel: launchOptions.launchThinkingLevel,
         launchThinkingSource: launchOptions.launchThinkingSource,
       };
-      const entry: InternalSession = { session, launchOptions: structuredClone(launchOptions), reportIds: new Set() };
+      const entry: InternalSession = {
+        session,
+        launchOptions: structuredClone(launchOptions),
+        childPotentiallyLive: true,
+        reportIds: new Set(),
+      };
       this.sessions.set(session.id, entry);
       return entry;
     });
@@ -205,6 +211,14 @@ export class SubagentManager {
 
   list(): readonly SubagentSessionSnapshot[] {
     return [...this.sessions.values()].map((entry) => this.snapshot(entry));
+  }
+
+  /** Returns true while any child is opening or has not confirmed that it closed. */
+  hasOpenChildren(): boolean {
+    for (const entry of this.sessions.values()) {
+      if (entry.childPotentiallyLive) return true;
+    }
+    return false;
   }
 
   get(id: string): SubagentSessionSnapshot | undefined {
@@ -533,6 +547,7 @@ export class SubagentManager {
         accessMode: entry.session.request.writeAccess ? "write" : "read-only",
         launchOptions: structuredClone(entry.launchOptions),
       });
+      entry.childPotentiallyLive = true;
       void entry.running.closed.then(
         (exit) => this.handleClosed(entry, exit),
         (error: unknown) => this.handleClosedRejection(entry, error),
@@ -545,6 +560,7 @@ export class SubagentManager {
         entry.session.openedAt = this.now();
       }
     } catch (error) {
+      if (!entry.running) entry.childPotentiallyLive = false;
       entry.session.state = "failed";
       entry.session.failedAt = this.now();
       entry.session.generation.state = "failed";
@@ -706,6 +722,7 @@ export class SubagentManager {
   }
 
   private handleClosed(entry: InternalSession, exit: SessionExit): void {
+    entry.childPotentiallyLive = false;
     if (entry.session.state === "closing") {
       this.finishClose(entry);
       return;
@@ -848,6 +865,7 @@ export class SubagentManager {
   }
 
   private finishClose(entry: InternalSession): void {
+    entry.childPotentiallyLive = false;
     if (entry.session.state !== "closing") return;
 
     const generation = entry.session.generation;

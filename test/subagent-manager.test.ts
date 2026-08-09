@@ -1296,6 +1296,44 @@ test("explicit close rejects when child close throws synchronously instead of le
   assert.equal(runner.sessions[0]?.closeCalls, 1);
 });
 
+test("hasOpenChildren treats opening and close-rejected children as potentially live until exit", async () => {
+  const runner = new ControlledSessionRunner({ deferOpens: true, closeRejects: new Error("child close rejected") });
+  const manager = new SubagentManager({ runner });
+
+  assert.equal(manager.hasOpenChildren(), false);
+  const opening = manager.enqueue(requests(1), profiles, defaults);
+  assert.equal(manager.hasOpenChildren(), true);
+
+  const closing = manager.closeAll();
+  assert.equal(manager.hasOpenChildren(), true);
+  const child = runner.resolveOpen(0);
+  await Promise.all([opening, closing]);
+
+  assert.equal(manager.get("job-1")?.state, "failed");
+  assert.equal(manager.hasOpenChildren(), true);
+
+  child.exit({ exitCode: 0, expected: true, stderr: "" });
+  await flush();
+  assert.equal(manager.hasOpenChildren(), false);
+});
+
+test("hasOpenChildren clears on open failure and successful close", async () => {
+  const failedRunner = new ControlledSessionRunner();
+  failedRunner.failNextOpen(new Error("open failed"));
+  const failedManager = new SubagentManager({ runner: failedRunner });
+
+  await failedManager.enqueue(requests(1), profiles, defaults);
+  assert.equal(failedManager.hasOpenChildren(), false);
+
+  const runner = new ControlledSessionRunner();
+  const manager = new SubagentManager({ runner });
+  await manager.enqueue(requests(1), profiles, defaults);
+  assert.equal(manager.hasOpenChildren(), true);
+
+  await manager.closeAll();
+  assert.equal(manager.hasOpenChildren(), false);
+});
+
 test("closeAll and shutdown share one mixed-state close without starting queued work", async () => {
   const runner = new ControlledSessionRunner({ deferOpens: true });
   const manager = new SubagentManager({ runner });

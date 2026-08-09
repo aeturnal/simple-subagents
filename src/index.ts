@@ -101,15 +101,7 @@ export function createSimpleSubagentsExtension(dependencies: ExtensionDependenci
     };
 
     const confirmParentReplacement = (ctx: ExtensionContext): Promise<{ cancel: true } | undefined> => {
-      const hasPotentiallyLiveChild = (() => {
-        try {
-          return manager.list().some((session) =>
-            session.state === "opening" || session.state === "open" || session.state === "closing");
-        } catch {
-          return true;
-        }
-      })();
-      if (!hasPotentiallyLiveChild) return Promise.resolve(undefined);
+      if (!manager.hasOpenChildren()) return Promise.resolve(undefined);
       if (replacementGuard) return replacementGuard;
 
       const operation = (async (): Promise<{ cancel: true } | undefined> => {
@@ -129,7 +121,7 @@ export function createSimpleSubagentsExtension(dependencies: ExtensionDependenci
         } catch {
           return { cancel: true };
         }
-        return undefined;
+        return manager.hasOpenChildren() ? { cancel: true } : undefined;
       })();
       replacementGuard = operation;
       void operation.finally(() => {

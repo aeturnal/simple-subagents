@@ -1975,6 +1975,38 @@ test("session_before_fork closes child sessions before permitting an accepted re
   assert.equal(manager.get("job-1")?.state, "closed");
 });
 
+for (const event of ["session_before_switch", "session_before_fork"] as const) {
+  test(`${event} cancels an accepted replacement when the child close rejects`, async () => {
+    const runner = new ControlledSessionRunner({ closeRejects: new Error("child close rejected") });
+    const { pi, manager } = await createReplacementRuntime(runner);
+    await openReplacementChild(manager);
+
+    const result = await pi.emit(event, {}, fakeContext({ hasUI: true }, pi));
+
+    assert.deepEqual(result, [{ cancel: true }]);
+    assert.equal(pi.confirmations.length, 1);
+    assert.equal(runner.sessions[0]?.closeCalls, 1);
+    assert.equal(manager.get("job-1")?.state, "failed");
+  });
+}
+
+test("parent replacement is permitted on retry after a close-rejected child exits", async () => {
+  const runner = new ControlledSessionRunner({ closeRejects: new Error("child close rejected") });
+  const { pi, manager } = await createReplacementRuntime(runner);
+  await openReplacementChild(manager);
+
+  const blocked = await pi.emit("session_before_switch", {}, fakeContext({ hasUI: true }, pi));
+  assert.deepEqual(blocked, [{ cancel: true }]);
+
+  runner.sessions[0]?.exit({ exitCode: 0, expected: true, stderr: "" });
+  await flush();
+  const retry = await pi.emit("session_before_switch", {}, fakeContext({ hasUI: false }, pi));
+
+  assert.deepEqual(retry, [undefined]);
+  assert.equal(pi.confirmations.length, 1);
+  assert.equal(manager.get("job-1")?.state, "closed");
+});
+
 test("session_before_switch and session_before_fork permit replacement without UI when no child can be live", async () => {
   const { pi, manager } = await createReplacementRuntime();
   await openReplacementChild(manager);
@@ -2004,7 +2036,11 @@ test("session_before_switch cancels in noninteractive mode and waits for accepte
 
   let resolveClose!: () => void;
   const pendingClose = new Promise<void>((resolve) => { resolveClose = resolve; });
-  manager.closeAll = () => pendingClose;
+  const closeAll = manager.closeAll.bind(manager);
+  manager.closeAll = async () => {
+    await pendingClose;
+    await closeAll();
+  };
   let settled = false;
   const replacing = pi.emit("session_before_switch", {}, fakeContext({ hasUI: true }, pi)).then((result) => {
     settled = true;
