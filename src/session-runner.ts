@@ -26,6 +26,7 @@ import {
 const SESSION_READINESS_TIMEOUT_MS = 10_000;
 const SESSION_CLOSE_GRACE_MS = 5_000;
 const CHILD_SHUTDOWN_COMMAND = "simple-subagent-shutdown";
+const SESSION_STDIN_FAILURE_MESSAGE = "Child Pi RPC stdin failed";
 const SAFE_TOOL_NAMES = new Set(["read", "grep", "find", "ls", "bash", "edit", "write", "subagent_report"]);
 let nextCommandId = 0;
 
@@ -217,7 +218,9 @@ export interface SessionProcessStream {
 }
 
 export interface SessionProcessInput {
-  write(data: string): boolean;
+  write(data: string, callback?: (error?: Error | null) => void): boolean;
+  on(event: "error", listener: (error: Error) => void): unknown;
+  removeListener(event: "error", listener: (error: Error) => void): unknown;
 }
 
 export interface SpawnedSessionProcess {
@@ -351,6 +354,8 @@ export class PiRpcSessionRunner implements SessionRunner {
       let prompt: { dir: string; path: string } | undefined;
       let timer: unknown;
       let settled = false;
+      let handleStdinFailure = () => {};
+      const onStdinError = () => handleStdinFailure();
       const stdoutParser: StdoutParserState = { decoder: new StringDecoder("utf8"), buffer: "", discardUntilLineFeed: false };
       let stderrDecoder = new StringDecoder("utf8");
       let stderrCapture: StderrCapture = { text: "", originalBytes: 0 };
@@ -399,9 +404,13 @@ export class PiRpcSessionRunner implements SessionRunner {
         this.clearTimer(timer);
         let failure = error;
         if (error) {
-          const processExit = child && !childExitConfirmed ? this.terminateFailedOpen(child) : undefined;
+          handleStdinFailure = () => {};
+          const processExit = child && !childExitConfirmed
+            ? this.terminateTrackedProcess(child, removeStdinListener)
+            : undefined;
           removeReadinessListeners();
-          removePersistentListeners();
+          removeDataListeners();
+          if (!processExit) removeStdinListener();
           discardPersistentData();
           if (processExit) failure = new TrackedSessionOpenError(error.message, processExit);
         } else {
@@ -409,13 +418,28 @@ export class PiRpcSessionRunner implements SessionRunner {
         }
         cleanupPrompt();
         if (failure) reject(failure);
-        else if (child) resolve(this.session(child, finishStderr, getStderrCapture, resetStderrCapture, discardPersistentData, removePersistentListeners));
+        else if (child) resolve(this.session(
+          child,
+          finishStderr,
+          getStderrCapture,
+          resetStderrCapture,
+          discardPersistentData,
+          removePersistentListeners,
+          (handler) => { handleStdinFailure = handler; },
+        ));
         else reject(new Error("Child Pi RPC process was not started"));
       };
-      const removePersistentListeners = () => {
+      const removeDataListeners = () => {
         if (!child) return;
         child.stdout.removeListener("data", onStdout);
         child.stderr.removeListener("data", onStderr);
+      };
+      const removeStdinListener = () => {
+        child?.stdin.removeListener("error", onStdinError);
+      };
+      const removePersistentListeners = () => {
+        removeDataListeners();
+        removeStdinListener();
       };
       const removeReadinessListeners = () => {
         if (!child) return;
@@ -448,6 +472,7 @@ export class PiRpcSessionRunner implements SessionRunner {
       const onReadinessError = (error: Error) => {
         settle(new Error(`Child Pi RPC process failed: ${truncateUtf8(error.message, CAPTURED_TEXT_MAX_BYTES).text}`), true);
       };
+      handleStdinFailure = () => settle(new Error(SESSION_STDIN_FAILURE_MESSAGE));
 
       try {
         prompt = writePrompt(options.profile);
@@ -460,12 +485,13 @@ export class PiRpcSessionRunner implements SessionRunner {
           shell: false,
           stdio: ["pipe", "pipe", "pipe"],
         });
+        child.stdin.on("error", onStdinError);
         child.stdout.on("data", onStdout);
         child.stderr.on("data", onStderr);
         child.on("close", onReadinessClose);
         child.on("error", onReadinessError);
         timer = this.setTimer(() => settle(new Error("Timed out waiting for child Pi RPC readiness")), SESSION_READINESS_TIMEOUT_MS);
-        child.stdin.write(`${JSON.stringify({ id: "readiness", type: "get_state" })}\n`);
+        this.writeSessionInput(child, `${JSON.stringify({ id: "readiness", type: "get_state" })}\n`, handleStdinFailure);
       } catch (error) {
         settle(error instanceof Error ? error : new Error(String(error)));
       }
@@ -496,7 +522,23 @@ export class PiRpcSessionRunner implements SessionRunner {
     }
   }
 
-  private terminateFailedOpen(child: SpawnedSessionProcess): Promise<void> {
+  private writeSessionInput(child: SpawnedSessionProcess, data: string, onFailure: () => void): void {
+    let failed = false;
+    const fail = () => {
+      if (failed) return;
+      failed = true;
+      onFailure();
+    };
+    try {
+      child.stdin.write(data, (error) => {
+        if (error) fail();
+      });
+    } catch {
+      fail();
+    }
+  }
+
+  private terminateTrackedProcess(child: SpawnedSessionProcess, onExitCleanup: () => void = () => {}): Promise<void> {
     return new Promise<void>((resolve) => {
       let exited = false;
       let killTimer: unknown;
@@ -509,6 +551,7 @@ export class PiRpcSessionRunner implements SessionRunner {
         exited = true;
         if (killTimer !== undefined) this.clearTimer(killTimer);
         removeListeners();
+        onExitCleanup();
         resolve();
       };
       const onError = () => {
@@ -544,6 +587,7 @@ export class PiRpcSessionRunner implements SessionRunner {
     resetStderrCapture: () => void,
     discardPersistentData: () => void,
     removePersistentListeners: () => void,
+    setStdinFailureHandler: (handler: () => void) => void,
   ): RunningSubagentSession {
     this.pendingCommands.set(child, new Map());
     this.subscribers.set(child, new Set());
@@ -556,6 +600,7 @@ export class PiRpcSessionRunner implements SessionRunner {
     let closePromise: Promise<void> | undefined;
     let closeAttemptSettled = false;
     let resourcesReleased = false;
+    let stdinFailed = false;
     let processError: ReturnType<typeof truncateUtf8> | undefined;
     let resolveClosed: (exit: SessionExit) => void = () => {};
     let resolveCloseAttempt: () => void = () => {};
@@ -596,6 +641,7 @@ export class PiRpcSessionRunner implements SessionRunner {
       child.removeListener("error", onError);
     };
     const removeMinimalExitListeners = () => {
+      child.stdin.removeListener("error", onLateStdinError);
       child.removeListener("close", onLateClose);
       child.removeListener("error", onLateError);
     };
@@ -613,8 +659,12 @@ export class PiRpcSessionRunner implements SessionRunner {
     const onLateError = () => {
       // Only close confirms that the process is no longer live.
     };
+    const onLateStdinError = () => {
+      // The close attempt already failed, but the process can still emit EPIPE before exit.
+    };
     const retainMinimalExitObservation = () => {
       removeExitListeners();
+      child.stdin.on("error", onLateStdinError);
       child.on("close", onLateClose);
       child.on("error", onLateError);
     };
@@ -651,7 +701,7 @@ export class PiRpcSessionRunner implements SessionRunner {
       clearCloseTimer();
       finishStderr();
       const capturedStderr = getStderrCapture();
-      const expected = closePromise !== undefined;
+      const expected = closePromise !== undefined && !stdinFailed;
       const capturedError = expected
         ? undefined
         : processError ?? truncateUtf8(`Child Pi RPC process exited unexpectedly (${signal ? `signal ${signal}` : `code ${code ?? 1}`})`, CAPTURED_TEXT_MAX_BYTES);
@@ -676,6 +726,14 @@ export class PiRpcSessionRunner implements SessionRunner {
       // Retain a bounded diagnostic, but only close confirms process exit.
       processError ??= truncateUtf8(error.message, CAPTURED_TEXT_MAX_BYTES);
     };
+    const onStdinFailure = () => {
+      if (exited || stdinFailed || closePromise) return;
+      stdinFailed = true;
+      const error = new Error(SESSION_STDIN_FAILURE_MESSAGE);
+      processError = truncateUtf8(SESSION_STDIN_FAILURE_MESSAGE, CAPTURED_TEXT_MAX_BYTES);
+      rejectPendingCommands(error);
+      void this.terminateTrackedProcess(child);
+    };
     const sendKill = () => {
       if (exited) return;
       sendSignal("SIGKILL");
@@ -696,25 +754,22 @@ export class PiRpcSessionRunner implements SessionRunner {
         resolveCloseAttempt = resolve;
         rejectCloseAttempt = reject;
       });
-      try {
-        child.stdin.write(`${JSON.stringify({
-          id: `prompt-${++nextCommandId}`,
-          type: "prompt",
-          message: `/${CHILD_SHUTDOWN_COMMAND}`,
-        })}\n`);
-      } catch {
-        // Escalation remains active when the best-effort shutdown prompt cannot be delivered.
-      }
+      this.writeSessionInput(child, `${JSON.stringify({
+        id: `prompt-${++nextCommandId}`,
+        type: "prompt",
+        message: `/${CHILD_SHUTDOWN_COMMAND}`,
+      })}\n`, onStdinFailure);
       schedule(sendTerm);
       return closePromise;
     };
 
+    setStdinFailureHandler(onStdinFailure);
     child.on("close", onClose);
     child.on("error", onError);
     return {
-      prompt: (message, startsNewGeneration = true) => this.sendCommand(child, "prompt", message, startsNewGeneration),
-      steer: (message) => this.sendCommand(child, "steer", message),
-      abort: () => this.sendCommand(child, "abort"),
+      prompt: (message, startsNewGeneration = true) => this.sendCommand(child, "prompt", onStdinFailure, message, startsNewGeneration),
+      steer: (message) => this.sendCommand(child, "steer", onStdinFailure, message),
+      abort: () => this.sendCommand(child, "abort", onStdinFailure),
       close,
       subscribe: (listener) => {
         const subscribers = this.subscribers.get(child);
@@ -924,6 +979,7 @@ export class PiRpcSessionRunner implements SessionRunner {
   private sendCommand(
     child: SpawnedSessionProcess,
     command: ChildCommand,
+    onStdinFailure: () => void,
     message?: string,
     startsNewGeneration?: boolean,
   ): Promise<void> {
@@ -937,7 +993,11 @@ export class PiRpcSessionRunner implements SessionRunner {
         reject(new Error(`Timed out waiting for child Pi RPC ${command} response`));
       }, SESSION_READINESS_TIMEOUT_MS);
       commands.set(id, { command, startsNewGeneration, timer, resolve, reject });
-      child.stdin.write(`${JSON.stringify({ id, type: command, ...(message === undefined ? {} : { message }) })}\n`);
+      this.writeSessionInput(
+        child,
+        `${JSON.stringify({ id, type: command, ...(message === undefined ? {} : { message }) })}\n`,
+        onStdinFailure,
+      );
     });
   }
 

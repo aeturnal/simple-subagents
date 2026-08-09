@@ -1426,7 +1426,9 @@ test("hasOpenChildren treats opening and close-rejected children as potentially 
 
 test("tracked readiness failure reserves open capacity until its resistant child closes", async () => {
   class ReadinessChild extends EventEmitter {
-    readonly stdin = { write: (_data: string) => true };
+    readonly stdin = Object.assign(new EventEmitter(), {
+      write: (_data: string, _callback?: (error?: Error | null) => void) => true,
+    });
     readonly stdout = new EventEmitter();
     readonly stderr = new EventEmitter();
     readonly signals: NodeJS.Signals[] = [];

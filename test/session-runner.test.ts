@@ -16,18 +16,51 @@ import {
   type AgentProfile,
 } from "../src/types.ts";
 
+class FakeSessionInput extends EventEmitter {
+  readonly writes: string[] = [];
+  private synchronousError?: Error;
+  private callbackError?: Error;
+
+  write(chunk: string, callback?: (error?: Error | null) => void): boolean {
+    const synchronousError = this.synchronousError;
+    this.synchronousError = undefined;
+    if (synchronousError) throw synchronousError;
+
+    this.writes.push(chunk);
+    const callbackError = this.callbackError;
+    this.callbackError = undefined;
+    if (callbackError) queueMicrotask(() => callback?.(callbackError));
+    return true;
+  }
+
+  failNextWriteSynchronously(error: Error): void {
+    this.synchronousError = error;
+  }
+
+  failNextWriteInCallback(error: Error): void {
+    this.callbackError = error;
+  }
+
+  emitErrorAsynchronously(error: Error): Promise<void> {
+    return new Promise<void>((resolve, reject) => {
+      setImmediate(() => {
+        try {
+          this.emit("error", error);
+          resolve();
+        } catch (emittedError) {
+          reject(emittedError);
+        }
+      });
+    });
+  }
+}
+
 class FakeChildProcess extends EventEmitter {
   pid?: number;
   command?: string;
   args: string[] = [];
   spawnOptions?: unknown;
-  readonly stdin = {
-    writes: [] as string[],
-    write: (chunk: string): boolean => {
-      this.stdin.writes.push(chunk);
-      return true;
-    },
-  };
+  readonly stdin = new FakeSessionInput();
   readonly stdout = new EventEmitter();
   readonly stderr = new EventEmitter();
   readonly signals: NodeJS.Signals[] = [];
@@ -60,6 +93,7 @@ const argumentValue = (args: string[], name: string): string | undefined => {
 };
 
 const assertSessionListenerCounts = (child: FakeChildProcess, expected: number) => {
+  assert.equal(child.stdin.listenerCount("error"), expected);
   assert.equal(child.stdout.listenerCount("data"), expected);
   assert.equal(child.stderr.listenerCount("data"), expected);
   assert.equal(child.listenerCount("close"), expected);
@@ -276,6 +310,73 @@ test("readiness spawn errors remove prompt data and listeners without exit track
   });
   assert.equal(existsSync(promptPath), false);
   assert.deepEqual(child.signals, []);
+  assertSessionListenerCounts(child, 0);
+});
+
+test("asynchronous stdin error during readiness rejects safely and remains contained until tracked exit", async () => {
+  const child = new FakeChildProcess();
+  const timers: Array<{ callback: () => void; delay: number; cleared: boolean }> = [];
+  const runner = new PiRpcSessionRunner({
+    spawnProcess: () => child,
+    setTimer(callback, delay) {
+      const timer = { callback, delay, cleared: false };
+      timers.push(timer);
+      return timer;
+    },
+    clearTimer(timer) {
+      (timer as { cleared: boolean }).cleared = true;
+    },
+  });
+
+  let rejectionCount = 0;
+  const opening = runner.open(openOptions({ profile: profile({ systemPrompt: "" }) }));
+  void opening.catch(() => { rejectionCount += 1; });
+  assert.equal(child.stdin.listenerCount("error"), 1, "stdin must be guarded immediately after spawn");
+
+  await child.stdin.emitErrorAsynchronously(new Error("write EPIPE PRIVATE_OS_DETAIL"));
+  let failure: (Error & { processExit?: Promise<void> }) | undefined;
+  await assert.rejects(opening, (error: unknown) => {
+    assert.ok(error instanceof Error);
+    failure = error as Error & { processExit?: Promise<void> };
+    assert.equal(error.name, "TrackedSessionOpenError");
+    assert.equal(error.message, "Child Pi RPC stdin failed");
+    assert.doesNotMatch(error.message, /EPIPE|PRIVATE_OS_DETAIL/u);
+    return true;
+  });
+  assert.equal(rejectionCount, 1);
+  assert.ok(failure?.processExit);
+  assert.deepEqual(child.signals, ["SIGTERM"]);
+  assert.equal(child.stdin.listenerCount("error"), 1, "tracked live child must retain a stdin guard");
+
+  await child.stdin.emitErrorAsynchronously(new Error("second EPIPE"));
+  assert.equal(rejectionCount, 1);
+  const killTimer = timers.find((timer) => !timer.cleared);
+  assert.ok(killTimer);
+  assert.equal(killTimer.delay, 5_000);
+  killTimer.callback();
+  assert.deepEqual(child.signals, ["SIGTERM", "SIGKILL"]);
+
+  child.close(1);
+  await failure.processExit;
+  assertSessionListenerCounts(child, 0);
+});
+
+test("readiness write callback failures use the same safe tracked failure", async () => {
+  const child = new FakeChildProcess();
+  child.stdin.failNextWriteInCallback(new Error("callback EPIPE PRIVATE_OS_DETAIL"));
+  const runner = new PiRpcSessionRunner({ spawnProcess: () => child });
+
+  const opening = runner.open(openOptions({ profile: profile({ systemPrompt: "" }) }));
+  let failure: (Error & { processExit?: Promise<void> }) | undefined;
+  await assert.rejects(opening, (error: unknown) => {
+    assert.ok(error instanceof Error);
+    failure = error as Error & { processExit?: Promise<void> };
+    assert.equal(error.message, "Child Pi RPC stdin failed");
+    return true;
+  });
+  assert.ok(failure?.processExit);
+  child.close(1);
+  await failure.processExit;
   assertSessionListenerCounts(child, 0);
 });
 
@@ -882,6 +983,109 @@ const activeCloseTimer = (timers: Array<{ callback: () => void; delay: number; c
   return timer;
 };
 
+for (const command of ["prompt", "steer", "abort"] as const) {
+  test(`asynchronous stdin error during ${command} rejects pending commands once and tracks bounded termination`, async () => {
+    const child = new FakeChildProcess();
+    const { timers, dependencies } = closeTimers();
+    const session = await openReadySession(child, dependencies);
+    let rejectionCount = 0;
+    const operation = command === "prompt"
+      ? session.prompt("Review this change")
+      : command === "steer"
+        ? session.steer("Focus here")
+        : session.abort();
+    void operation.catch(() => { rejectionCount += 1; });
+
+    await child.stdin.emitErrorAsynchronously(new Error(`${command} EPIPE PRIVATE_OS_DETAIL`));
+    await assert.rejects(operation, (error: unknown) => {
+      assert.ok(error instanceof Error);
+      assert.equal(error.message, "Child Pi RPC stdin failed");
+      assert.doesNotMatch(error.message, /EPIPE|PRIVATE_OS_DETAIL/u);
+      return true;
+    });
+    assert.equal(rejectionCount, 1);
+    assert.deepEqual(child.signals, ["SIGTERM"]);
+
+    await child.stdin.emitErrorAsynchronously(new Error("duplicate EPIPE"));
+    assert.equal(rejectionCount, 1);
+    activeCloseTimer(timers).callback();
+    assert.deepEqual(child.signals, ["SIGTERM", "SIGKILL"]);
+
+    child.close(1);
+    assert.deepEqual(await session.closed, {
+      exitCode: 1,
+      expected: false,
+      error: "Child Pi RPC stdin failed",
+      stderr: "",
+    });
+    assertSessionListenerCounts(child, 0);
+  });
+}
+
+test("one asynchronous stdin error rejects every correlated pending command with the same fixed error", async () => {
+  const child = new FakeChildProcess();
+  const { dependencies } = closeTimers();
+  const session = await openReadySession(child, dependencies);
+  const operations = [
+    session.prompt("Review this change"),
+    session.steer("Focus here"),
+    session.abort(),
+  ];
+  for (const operation of operations) void operation.catch(() => {});
+
+  await child.stdin.emitErrorAsynchronously(new Error("shared EPIPE PRIVATE_OS_DETAIL"));
+  const results = await Promise.allSettled(operations);
+  assert.equal(results.length, 3);
+  for (const result of results) {
+    assert.equal(result.status, "rejected");
+    if (result.status === "rejected") {
+      assert.ok(result.reason instanceof Error);
+      assert.equal(result.reason.message, "Child Pi RPC stdin failed");
+    }
+  }
+
+  child.close(1);
+  await session.closed;
+});
+
+test("a close request after stdin failure does not reclassify the tracked exit as expected", async () => {
+  const child = new FakeChildProcess();
+  const { dependencies } = closeTimers();
+  const session = await openReadySession(child, dependencies);
+  const prompting = session.prompt("Review this change");
+  void prompting.catch(() => {});
+
+  await child.stdin.emitErrorAsynchronously(new Error("EPIPE"));
+  await assert.rejects(prompting, /Child Pi RPC stdin failed/u);
+  const closing = session.close();
+  child.close(1);
+
+  await closing;
+  assert.deepEqual(await session.closed, {
+    exitCode: 1,
+    expected: false,
+    error: "Child Pi RPC stdin failed",
+    stderr: "",
+  });
+});
+
+test("synchronous stdin command failure uses the same safe unexpected termination path", async () => {
+  const child = new FakeChildProcess();
+  const { dependencies } = closeTimers();
+  const session = await openReadySession(child, dependencies);
+  child.stdin.failNextWriteSynchronously(new Error("sync EPIPE PRIVATE_OS_DETAIL"));
+
+  const prompting = session.prompt("Review this change");
+  await assert.rejects(prompting, (error: unknown) => {
+    assert.ok(error instanceof Error);
+    assert.equal(error.message, "Child Pi RPC stdin failed");
+    return true;
+  });
+  assert.deepEqual(child.signals, ["SIGTERM"]);
+  child.close(1);
+  assert.equal((await session.closed).error, "Child Pi RPC stdin failed");
+});
+
 test("graceful close requests internal shutdown and resolves after a clean exit", async () => {
   const child = new FakeChildProcess();
   const { timers, dependencies } = closeTimers();
@@ -917,6 +1121,60 @@ test("graceful close requests internal shutdown and resolves after a clean exit"
     stderr: "",
   });
   assertSessionListenerCounts(child, 0);
+});
+
+test("asynchronous stdin error during graceful close cannot defeat bounded TERM and KILL escalation", async () => {
+  const child = new FakeChildProcess();
+  const { timers, dependencies } = closeTimers();
+  const session = await openReadySession(child, dependencies);
+  let closeSettlements = 0;
+  const closing = session.close();
+  void closing.then(
+    () => { closeSettlements += 1; },
+    () => { closeSettlements += 1; },
+  );
+
+  await child.stdin.emitErrorAsynchronously(new Error("close EPIPE PRIVATE_OS_DETAIL"));
+  await Promise.resolve();
+  assert.equal(closeSettlements, 0);
+  assert.deepEqual(child.signals, []);
+
+  activeCloseTimer(timers).callback();
+  assert.deepEqual(child.signals, ["SIGTERM"]);
+  await child.stdin.emitErrorAsynchronously(new Error("close EPIPE again"));
+  assert.equal(closeSettlements, 0);
+
+  activeCloseTimer(timers).callback();
+  assert.deepEqual(child.signals, ["SIGTERM", "SIGKILL"]);
+  assert.equal(closeSettlements, 0);
+  child.close(null, "SIGKILL");
+
+  await closing;
+  assert.equal(closeSettlements, 1);
+  assert.deepEqual(await session.closed, {
+    exitCode: 1,
+    signal: "SIGKILL",
+    expected: true,
+    stderr: "",
+  });
+  assertSessionListenerCounts(child, 0);
+});
+
+test("close write callback failure still waits for actual exit and escalation", async () => {
+  const child = new FakeChildProcess();
+  const { timers, dependencies } = closeTimers();
+  const session = await openReadySession(child, dependencies);
+  child.stdin.failNextWriteInCallback(new Error("close callback EPIPE"));
+
+  let settled = false;
+  const closing = session.close().finally(() => { settled = true; });
+  await Promise.resolve();
+  await Promise.resolve();
+  assert.equal(settled, false);
+  activeCloseTimer(timers).callback();
+  assert.deepEqual(child.signals, ["SIGTERM"]);
+  child.close(0);
+  await closing;
 });
 
 test("failed KILL timeout rejects close but tracks actual exit with minimal resources", async () => {
@@ -958,6 +1216,7 @@ test("failed KILL timeout rejects close but tracks actual exit with minimal reso
   assert.match(pendingPromptError instanceof Error ? pendingPromptError.message : "", /did not exit after SIGKILL/u);
   assert.equal(actualExit, undefined);
   assert.equal(actualExitRejection, undefined);
+  assert.equal(child.stdin.listenerCount("error"), 1);
   assert.equal(child.stdout.listenerCount("data"), 0);
   assert.equal(child.stderr.listenerCount("data"), 0);
   assert.equal(child.listenerCount("close"), 1);
