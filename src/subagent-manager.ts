@@ -1,7 +1,7 @@
 import { resolveLaunchOptions, type LaunchDefaults, type LaunchOptions } from "./launch-options.js";
 import { CAPTURED_TEXT_MAX_BYTES, truncateUtf8 } from "./output.js";
 import type { RunningSubagentSession, SessionEvent, SessionExit, SessionResult, SessionRunner } from "./session-runner.js";
-import { REPORT_INBOX_MAX_BYTES, REPORT_MAX_BYTES, type AgentProfile, type JobRequest, type SubagentGeneration, type SubagentReport, type SubagentSession } from "./types.js";
+import { REPORT_INBOX_MAX_BYTES, REPORT_MAX_BYTES, type AgentProfile, type JobRequest, type SubagentGeneration, type SubagentReport, type SubagentSession, type WorkState } from "./types.js";
 
 const MAX_OPEN_SESSIONS = 8;
 
@@ -34,9 +34,35 @@ export interface SubagentSessionSnapshot extends Omit<SubagentSession, "generati
 
 export type SubagentManagerEvent = { type: "report_added"; report: SubagentReport };
 
+export type WaitUntil = "any" | "all";
+export type WaitOutcome = "completed" | "timed_out" | "aborted";
+
+export interface WaitWorkStatus {
+  id: string;
+  state: WorkState;
+}
+
+export interface WaitResult {
+  operation: "wait";
+  outcome: WaitOutcome;
+  until: WaitUntil;
+  timeoutMs: number;
+  elapsedMs: number;
+  jobs: WaitWorkStatus[];
+}
+
+export interface WaitForOptions {
+  ids: readonly string[];
+  until: WaitUntil;
+  timeoutMs: number;
+  signal?: AbortSignal;
+}
+
 export class SubagentManager {
   private readonly runner: SessionRunner;
   private readonly now: () => number;
+  private readonly setTimer: (callback: () => void, delay: number) => unknown;
+  private readonly clearTimer: (timer: unknown) => void;
   private readonly sessions = new Map<string, InternalSession>();
   private readonly subscribers = new Set<(sessions: readonly SubagentSessionSnapshot[]) => void>();
   private readonly eventSubscribers = new Set<(event: SubagentManagerEvent) => void>();
@@ -47,9 +73,16 @@ export class SubagentManager {
   private nextReadyId = 1;
   private pumping = false;
 
-  constructor(options: { runner: SessionRunner; now?: () => number }) {
+  constructor(options: {
+    runner: SessionRunner;
+    now?: () => number;
+    setTimer?: (callback: () => void, delay: number) => unknown;
+    clearTimer?: (timer: unknown) => void;
+  }) {
     this.runner = options.runner;
     this.now = options.now ?? Date.now;
+    this.setTimer = options.setTimer ?? ((callback, delay) => setTimeout(callback, delay));
+    this.clearTimer = options.clearTimer ?? ((timer) => clearTimeout(timer as NodeJS.Timeout));
   }
 
   async enqueue(
@@ -248,6 +281,80 @@ export class SubagentManager {
   subscribeEvents(listener: (event: SubagentManagerEvent) => void): () => void {
     this.eventSubscribers.add(listener);
     return () => this.eventSubscribers.delete(listener);
+  }
+
+  async waitFor(options: WaitForOptions): Promise<WaitResult> {
+    if (options.ids.length === 0) throw new Error("Wait requires at least one session ID");
+
+    const seen = new Set<string>();
+    for (const id of options.ids) {
+      if (seen.has(id)) throw new Error(`Duplicate session ID: ${id}`);
+      seen.add(id);
+      this.requireSession(id);
+    }
+
+    const startedAt = this.now();
+    const work = this.waitSnapshots(options.ids);
+    if (this.waitSatisfied(work, options.until)) {
+      return this.waitResult("completed", options, startedAt, work);
+    }
+    if (options.signal?.aborted) {
+      return this.waitResult("aborted", options, startedAt, work);
+    }
+
+    return new Promise<WaitResult>((resolve) => {
+      let settled = false;
+      let timer: unknown;
+      let hasTimer = false;
+      let unsubscribe: (() => void) | undefined;
+      let abortSubscribed = false;
+      let settle!: (outcome: WaitOutcome) => void;
+      const onAbort = () => settle("aborted");
+
+      const cleanup = () => {
+        const stop = unsubscribe;
+        unsubscribe = undefined;
+        stop?.();
+        if (hasTimer) {
+          hasTimer = false;
+          this.clearTimer(timer);
+        }
+        if (abortSubscribed) {
+          abortSubscribed = false;
+          options.signal?.removeEventListener("abort", onAbort);
+        }
+      };
+
+      settle = (outcome) => {
+        if (settled) return;
+        const current = this.waitSnapshots(options.ids);
+        if (outcome === "completed" && !this.waitSatisfied(current, options.until)) return;
+        settled = true;
+        cleanup();
+        resolve(this.waitResult(outcome, options, startedAt, current));
+      };
+
+      unsubscribe = this.subscribe(() => settle("completed"));
+      if (settled) {
+        cleanup();
+        return;
+      }
+      if (options.signal?.aborted) {
+        settle("aborted");
+        return;
+      }
+      if (options.signal) {
+        abortSubscribed = true;
+        options.signal.addEventListener("abort", onAbort, { once: true });
+      }
+      if (settled) {
+        cleanup();
+        return;
+      }
+      timer = this.setTimer(() => settle("timed_out"), options.timeoutMs);
+      hasTimer = true;
+      if (settled) cleanup();
+    });
   }
 
   async send(id: string, message: string, delivery: "follow_up" | "redirect" = "follow_up"): Promise<void> {
@@ -658,6 +765,38 @@ export class SubagentManager {
       if (session.state === "opening" || session.state === "open" || session.state === "closing") count += 1;
     }
     return count;
+  }
+
+  private waitResult(
+    outcome: WaitOutcome,
+    options: WaitForOptions,
+    startedAt: number,
+    jobs: WaitWorkStatus[],
+  ): WaitResult {
+    return {
+      operation: "wait",
+      outcome,
+      until: options.until,
+      timeoutMs: options.timeoutMs,
+      elapsedMs: this.now() - startedAt,
+      jobs,
+    };
+  }
+
+  private waitSnapshots(ids: readonly string[]): WaitWorkStatus[] {
+    return ids.map((id) => {
+      const session = this.requireSession(id).session;
+      return { id, state: session.generation.state };
+    });
+  }
+
+  private waitSatisfied(jobs: readonly WaitWorkStatus[], until: WaitUntil): boolean {
+    const isSatisfied = (state: WorkState): boolean =>
+      state === "waiting_for_parent"
+      || state === "completed"
+      || state === "failed"
+      || state === "cancelled";
+    return until === "any" ? jobs.some((job) => isSatisfied(job.state)) : jobs.every((job) => isSatisfied(job.state));
   }
 
   private requireReadyResult(id: string, action: "collect" | "discard"): InternalSession {

@@ -52,6 +52,53 @@ test("open session assigns job-compatible increasing IDs and resolves launch opt
 
 const flush = (): Promise<void> => new Promise((resolve) => setImmediate(resolve));
 
+class WaitClock {
+  now = 0;
+  private nextId = 1;
+  readonly timers = new Map<number, { callback: () => void; delay: number }>();
+  readonly cleared: number[] = [];
+
+  setTimer = (callback: () => void, delay: number): number => {
+    const id = this.nextId++;
+    this.timers.set(id, { callback, delay });
+    return id;
+  };
+
+  clearTimer = (timer: unknown): void => {
+    const id = timer as number;
+    this.cleared.push(id);
+    this.timers.delete(id);
+  };
+
+  fire(): void {
+    const [id, timer] = this.timers.entries().next().value as [number, { callback: () => void; delay: number }];
+    this.timers.delete(id);
+    this.now += timer.delay;
+    timer.callback();
+  }
+}
+
+class TrackedAbortSignal extends EventTarget {
+  aborted = false;
+  addCalls = 0;
+  removeCalls = 0;
+
+  override addEventListener(type: string, listener: EventListenerOrEventListenerObject | null, options?: AddEventListenerOptions | boolean): void {
+    this.addCalls += 1;
+    super.addEventListener(type, listener, options);
+  }
+
+  override removeEventListener(type: string, listener: EventListenerOrEventListenerObject | null, options?: EventListenerOptions | boolean): void {
+    this.removeCalls += 1;
+    super.removeEventListener(type, listener, options);
+  }
+
+  abort(): void {
+    this.aborted = true;
+    this.dispatchEvent(new Event("abort"));
+  }
+}
+
 class PromptFailingSession extends ControlledSession {
   constructor(
     private readonly promptError?: Error,
@@ -1700,6 +1747,230 @@ test("unexpected close from help waiting fails work and clears answerable help",
   assert.equal(session?.pendingHelpReportId, undefined);
   assert.equal(session?.pendingHelpQuestion, undefined);
   await assert.rejects(manager.send("job-1", "Parent answer"), /failed/i);
+});
+
+test("waitFor validates empty, duplicate, and unknown IDs before creating wait resources", async () => {
+  const runner = new ControlledSessionRunner();
+  const timerDelays: number[] = [];
+  const manager = new SubagentManager({
+    runner,
+    setTimer: (_callback, delay) => {
+      timerDelays.push(delay);
+      return delay;
+    },
+    clearTimer: () => {},
+  });
+  await manager.enqueue(requests(1), profiles, defaults);
+  let subscribeCalls = 0;
+  const subscribe = manager.subscribe.bind(manager);
+  manager.subscribe = (listener) => {
+    subscribeCalls += 1;
+    return subscribe(listener);
+  };
+
+  await assert.rejects(manager.waitFor({ ids: [], until: "all", timeoutMs: 1_000 }), /at least one session ID/i);
+  await assert.rejects(manager.waitFor({ ids: ["job-1", "job-1"], until: "all", timeoutMs: 1_000 }), /Duplicate session ID: job-1/);
+  await assert.rejects(manager.waitFor({ ids: ["missing"], until: "all", timeoutMs: 1_000 }), /Unknown subagent session: missing/);
+  assert.deepEqual(timerDelays, []);
+  assert.equal(subscribeCalls, 0);
+});
+
+test("waitFor immediately returns bounded terminal work status without consuming ready work", async () => {
+  let now = 250;
+  const runner = new ControlledSessionRunner();
+  const manager = new SubagentManager({ runner, now: () => now });
+  await manager.enqueue(requests(1), profiles, defaults);
+  await manager.send("job-1", "Queued follow-up");
+  runner.sessions[0]?.emit({
+    type: "report",
+    reportId: "progress",
+    kind: "progress",
+    message: "Unread progress",
+    timestamp: 260,
+  });
+  runner.sessions[0]?.emit({
+    type: "settled",
+    result: {
+      output: "private completed output",
+      stderr: "private stderr",
+      usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0, turns: 1 },
+      malformedEventCount: 0,
+    },
+  });
+  await flush();
+  now = 400;
+
+  const result = await manager.waitFor({ ids: ["job-1"], until: "all", timeoutMs: 15_000 });
+
+  assert.deepEqual(result, {
+    operation: "wait",
+    outcome: "completed",
+    until: "all",
+    timeoutMs: 15_000,
+    elapsedMs: 0,
+    jobs: [{ id: "job-1", state: "completed" }],
+  });
+  assert.equal(JSON.stringify(result).includes("private"), false);
+  assert.equal(manager.get("job-1")?.generation.resultState, "ready");
+  assert.deepEqual(manager.get("job-1")?.reports.map((report) => report.reportId), ["progress"]);
+  assert.deepEqual(runner.sessions[0]?.prompts, ["Task 1"]);
+  assert.equal(runner.sessions[0]?.abortCalls, 0);
+  assert.equal(runner.sessions[0]?.closeCalls, 0);
+});
+
+test("waitFor any completes when one requested generation waits for its parent", async () => {
+  const runner = new ControlledSessionRunner();
+  const manager = new SubagentManager({ runner });
+  await manager.enqueue(requests(2), profiles, defaults);
+
+  const waiting = manager.waitFor({ ids: ["job-1", "job-2"], until: "any", timeoutMs: 30_000 });
+  runner.sessions[1]?.emit({ type: "report", reportId: "need-help", kind: "help_request", message: "Need input", timestamp: 1 });
+  runner.sessions[1]?.emit({
+    type: "settled",
+    result: {
+      output: "paused",
+      stderr: "",
+      usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0, turns: 1 },
+      malformedEventCount: 0,
+    },
+  });
+
+  const result = await waiting;
+  assert.equal(result.outcome, "completed");
+  assert.deepEqual(result.jobs, [
+    { id: "job-1", state: "running" },
+    { id: "job-2", state: "waiting_for_parent" },
+  ]);
+  assert.equal(runner.sessions[0]?.abortCalls, 0);
+  assert.equal(runner.sessions[1]?.abortCalls, 0);
+});
+
+test("waitFor all waits until every requested generation is terminal or waiting", async () => {
+  const runner = new ControlledSessionRunner();
+  const manager = new SubagentManager({ runner });
+  await manager.enqueue(requests(2), profiles, defaults);
+
+  let resolved = false;
+  const waiting = manager.waitFor({ ids: ["job-2", "job-1"], until: "all", timeoutMs: 30_000 });
+  void waiting.then(() => { resolved = true; });
+  runner.sessions[0]?.emit({ type: "report", reportId: "need-help", kind: "help_request", message: "Need input", timestamp: 1 });
+  runner.sessions[0]?.emit({
+    type: "settled",
+    result: {
+      output: "paused",
+      stderr: "",
+      usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0, turns: 1 },
+      malformedEventCount: 0,
+    },
+  });
+  await flush();
+  assert.equal(resolved, false);
+
+  runner.sessions[1]?.emit({
+    type: "settled",
+    result: {
+      output: "done",
+      stderr: "",
+      usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0, turns: 1 },
+      malformedEventCount: 0,
+    },
+  });
+  const result = await waiting;
+  assert.deepEqual(result.jobs, [
+    { id: "job-2", state: "completed" },
+    { id: "job-1", state: "waiting_for_parent" },
+  ]);
+});
+
+test("waitFor times out with current work status and removes its subscription once", async () => {
+  const clock = new WaitClock();
+  const runner = new ControlledSessionRunner();
+  const manager = new SubagentManager({
+    runner,
+    now: () => clock.now,
+    setTimer: clock.setTimer,
+    clearTimer: clock.clearTimer,
+  });
+  await manager.enqueue(requests(1), profiles, defaults);
+  let activeSubscriptions = 0;
+  const subscribe = manager.subscribe.bind(manager);
+  manager.subscribe = (listener) => {
+    activeSubscriptions += 1;
+    const unsubscribe = subscribe(listener);
+    let removed = false;
+    return () => {
+      if (removed) return;
+      removed = true;
+      activeSubscriptions -= 1;
+      unsubscribe();
+    };
+  };
+
+  const waiting = manager.waitFor({ ids: ["job-1"], until: "all", timeoutMs: 15_000 });
+  assert.deepEqual([...clock.timers.values()].map(({ delay }) => delay), [15_000]);
+  assert.equal(activeSubscriptions, 1);
+  clock.fire();
+  const result = await waiting;
+
+  assert.deepEqual(result, {
+    operation: "wait",
+    outcome: "timed_out",
+    until: "all",
+    timeoutMs: 15_000,
+    elapsedMs: 15_000,
+    jobs: [{ id: "job-1", state: "running" }],
+  });
+  assert.equal(clock.timers.size, 0);
+  assert.deepEqual(clock.cleared, [1]);
+  assert.equal(activeSubscriptions, 0);
+  assert.equal(runner.sessions[0]?.abortCalls, 0);
+});
+
+test("waitFor aborts without controlling work and removes every resource once", async () => {
+  const clock = new WaitClock();
+  const signal = new TrackedAbortSignal();
+  const runner = new ControlledSessionRunner();
+  const manager = new SubagentManager({
+    runner,
+    now: () => clock.now,
+    setTimer: clock.setTimer,
+    clearTimer: clock.clearTimer,
+  });
+  await manager.enqueue(requests(1), profiles, defaults);
+  let activeSubscriptions = 0;
+  const subscribe = manager.subscribe.bind(manager);
+  manager.subscribe = (listener) => {
+    activeSubscriptions += 1;
+    const unsubscribe = subscribe(listener);
+    let removed = false;
+    return () => {
+      if (removed) return;
+      removed = true;
+      activeSubscriptions -= 1;
+      unsubscribe();
+    };
+  };
+
+  const waiting = manager.waitFor({
+    ids: ["job-1"],
+    until: "all",
+    timeoutMs: 30_000,
+    signal: signal as unknown as AbortSignal,
+  });
+  clock.now = 25;
+  signal.abort();
+  const result = await waiting;
+
+  assert.equal(result.outcome, "aborted");
+  assert.equal(result.elapsedMs, 25);
+  assert.deepEqual(result.jobs, [{ id: "job-1", state: "running" }]);
+  assert.equal(signal.addCalls, 1);
+  assert.equal(signal.removeCalls, 1);
+  assert.deepEqual(clock.cleared, [1]);
+  assert.equal(clock.timers.size, 0);
+  assert.equal(activeSubscriptions, 0);
+  assert.equal(runner.sessions[0]?.abortCalls, 0);
+  assert.equal(runner.sessions[0]?.closeCalls, 0);
 });
 
 test("snapshot APIs return independent structured clones", async () => {
