@@ -35,7 +35,7 @@
   },
   "scripts": {
     "test": "tsx --test test/*.test.ts",
-    "test:unit": "tsx --test test/config-agents.test.ts test/json-output.test.ts test/session-runner.test.ts test/subagent-manager.test.ts test/tools.test.ts test/dashboard.test.ts test/package.test.ts",
+    "test:unit": "tsx --test test/child-extension.test.ts test/config-agents.test.ts test/dashboard.test.ts test/job-status.test.ts test/json-output.test.ts test/launch-options.test.ts test/live-widget.test.ts test/package.test.ts test/profile-capabilities.test.ts test/profile-discovery.test.ts test/session-runner.test.ts test/subagent-manager.test.ts test/thinking.test.ts test/tools.test.ts",
     "typecheck": "tsc --noEmit"
   },
   "peerDependencies": {
