@@ -1,7 +1,8 @@
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { sliceByColumn, truncateToWidth, visibleWidth, type Component } from "@earendil-works/pi-tui";
-import { projectJobStatus } from "./job-status.js";
-import type { Job } from "./types.js";
+import { projectJobStatus, type JobStatus } from "./job-status.js";
+import type { SubagentGenerationSnapshot, SubagentSessionSnapshot } from "./subagent-manager.js";
+import type { Job, WorkState } from "./types.js";
 
 export interface LiveWidgetTheme {
   fg(color: "accent" | "dim" | "error" | "muted" | "success", text: string): string;
@@ -18,30 +19,91 @@ export interface LiveWidgetRenderOptions {
 const SPINNER = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"] as const;
 const LINGER_MS = 5_000;
 
-const isLingering = (job: Readonly<Job>, now: number): boolean =>
-  (job.state === "completed" || job.state === "failed" || job.state === "cancelled")
-  && job.finishedAt !== undefined
-  && now < job.finishedAt + LINGER_MS;
+const isTerminal = (state: WorkState): boolean => state === "completed" || state === "failed" || state === "cancelled";
 
-const displayJobs = (jobs: readonly Job[], now: number): readonly Job[] => [
-  ...jobs.filter((job) => job.state === "running"),
-  ...jobs.filter((job) => job.state === "queued"),
-  ...jobs.filter((job) => isLingering(job, now)),
-];
+const isLingering = (session: Readonly<SubagentSessionSnapshot>, now: number): boolean =>
+  isTerminal(session.generation.state)
+  && session.generation.finishedAt !== undefined
+  && now < session.generation.finishedAt + LINGER_MS;
 
-const durationMs = (job: Readonly<Job>, now: number): number => {
-  const start = job.state === "queued" ? job.createdAt : job.startedAt ?? job.createdAt;
-  const end = job.state === "running" || job.state === "queued" ? now : job.finishedAt ?? now;
-  return Math.max(0, end - start);
+type SessionRowKind = "opening" | "running" | "cancelling" | "closing" | "queued" | "follow_up" | "waiting" | "completed" | "failed" | "cancelled";
+
+interface SessionRow {
+  session: SubagentSessionSnapshot;
+  status: JobStatus;
+  kind: SessionRowKind;
+}
+
+interface DisplaySessions {
+  rows: readonly SessionRow[];
+  idleOpenCount: number;
+}
+
+const rowKind = (session: Readonly<SubagentSessionSnapshot>, now: number): SessionRowKind | "idle" | undefined => {
+  if (session.state === "closed") return undefined;
+  if (session.state === "opening") return "opening";
+  if (session.state === "closing") return "closing";
+
+  const workState = session.generation.state;
+  if (workState === "running") return "running";
+  if (workState === "cancelling") return "cancelling";
+  if (workState === "queued") return "queued";
+  if (workState === "waiting_for_parent") return "waiting";
+  if (session.state === "open" && session.queuedFollowUp) return "follow_up";
+  if (isLingering(session, now)) return workState;
+  return session.state === "open" ? "idle" : undefined;
 };
 
-const formatDuration = (milliseconds: number): string => `${(milliseconds / 1_000).toFixed(1)}s`;
+const displaySessions = (sessions: readonly SubagentSessionSnapshot[], now: number): DisplaySessions => {
+  const groups: Record<Exclude<SessionRowKind, "queued" | "follow_up">, SessionRow[]> = {
+    opening: [], running: [], cancelling: [], closing: [], waiting: [], completed: [], failed: [], cancelled: [],
+  };
+  const queuedRows: SessionRow[] = [];
+  let idleOpenCount = 0;
 
-const stateIcon = (job: Readonly<Job>, frame: number, theme: LiveWidgetTheme): string => {
-  if (job.state === "running") return theme.fg("accent", SPINNER[((frame % SPINNER.length) + SPINNER.length) % SPINNER.length]!);
-  if (job.state === "queued") return theme.fg("muted", "○");
-  if (job.state === "completed") return theme.fg("success", "✓");
-  if (job.state === "failed") return theme.fg("error", "✗");
+  for (const session of sessions) {
+    const kind = rowKind(session, now);
+    if (kind === "idle") {
+      idleOpenCount += 1;
+      continue;
+    }
+    if (kind === undefined) continue;
+    const row = { session, status: projectJobStatus(session, now), kind };
+    if (kind === "queued" || kind === "follow_up") queuedRows.push(row);
+    else groups[kind].push(row);
+  }
+
+  return {
+    rows: [
+      ...groups.opening,
+      ...groups.running,
+      ...groups.cancelling,
+      ...groups.closing,
+      ...queuedRows,
+      ...groups.waiting,
+      ...groups.completed,
+      ...groups.failed,
+      ...groups.cancelled,
+    ],
+    idleOpenCount,
+  };
+};
+
+const formatDuration = (milliseconds: number): string => `${(Math.max(0, milliseconds) / 1_000).toFixed(1)}s`;
+
+const rowLabel = (kind: SessionRowKind): string => {
+  if (kind === "follow_up") return "follow-up queued";
+  if (kind === "waiting") return "waiting for parent";
+  return kind;
+};
+
+const stateIcon = (kind: SessionRowKind, frame: number, theme: LiveWidgetTheme): string => {
+  if (kind === "running") return theme.fg("accent", SPINNER[((frame % SPINNER.length) + SPINNER.length) % SPINNER.length]!);
+  if (kind === "opening" || kind === "cancelling" || kind === "closing") return theme.fg("accent", "◌");
+  if (kind === "queued" || kind === "follow_up") return theme.fg("muted", "○");
+  if (kind === "waiting") return theme.fg("error", "!");
+  if (kind === "completed") return theme.fg("success", "✓");
+  if (kind === "failed") return theme.fg("error", "✗");
   return theme.fg("dim", "■");
 };
 
@@ -52,19 +114,20 @@ const formatTokens = (count: number): string => {
   return `${safe} token${safe === 1 ? "" : "s"}`;
 };
 
-const formatStats = (job: Readonly<Job>, status: ReturnType<typeof projectJobStatus>, now: number): string => {
+const compactThinking = (thinking: string | undefined): string | undefined => thinking?.replace(/\s+\([^)]*\)$/u, "");
+
+const formatStats = (status: Readonly<JobStatus>): string => {
   const parts: string[] = [];
-  if (job.usage.turns > 0) parts.push(`↻${job.usage.turns}`);
-  const toolUses = job.progress.filter((item) => item.type === "tool" && item.text.startsWith("Started ")).length;
-  if (toolUses > 0) parts.push(`${toolUses} tool use${toolUses === 1 ? "" : "s"}`);
-  const tokens = Math.max(0, job.usage.input + job.usage.output);
+  if (status.usage.turns > 0) parts.push(`↻${status.usage.turns}`);
+  const tokens = Math.max(0, status.usage.input + status.usage.output);
   if (tokens > 0) parts.push(formatTokens(tokens));
   const selectedModel = [status.reportedModel, status.launchModel].find((model) => Boolean(model));
   const model = selectedModel?.split("/").at(-1);
   if (model) parts.push(model);
-  if (job.launchThinkingLevel) parts.push(job.launchThinkingLevel);
-  const duration = formatDuration(durationMs(job, now));
-  parts.push(job.state === "queued" ? `queued ${duration}` : duration);
+  const thinking = compactThinking(status.launchThinking);
+  if (thinking) parts.push(thinking);
+  const duration = status.workState === "queued" ? status.queueDurationMs : status.runDurationMs ?? status.queueDurationMs;
+  if (duration !== undefined) parts.push(status.workState === "queued" ? `queued ${formatDuration(duration)}` : formatDuration(duration));
   return parts.join(" · ");
 };
 
@@ -74,44 +137,41 @@ const tailToWidth = (text: string, width: number): string => {
   return textWidth <= safeWidth ? text : sliceByColumn(text, textWidth - safeWidth, safeWidth, true);
 };
 
-const formatJobRow = (prefix: string, task: string, details: string, width: number): string => {
+const formatSessionRow = (prefix: string, facts: string, details: string, width: number): string => {
   const safeWidth = Math.max(0, width);
   const prefixWidth = visibleWidth(prefix);
   if (prefixWidth >= safeWidth) return truncateToWidth(prefix, safeWidth, "");
 
   const detailsWidth = visibleWidth(details);
-  const taskWidth = safeWidth - prefixWidth - 3 - detailsWidth;
-  if (taskWidth > 0) return `${prefix}  ${truncateToWidth(task, taskWidth)} ${details}`;
+  const factsWidth = safeWidth - prefixWidth - 3 - detailsWidth;
+  if (factsWidth > 0) return `${prefix}  ${truncateToWidth(facts, factsWidth)} ${details}`;
   if (safeWidth >= prefixWidth + 2 + detailsWidth) return `${prefix}  ${details}`;
   return `${prefix}${tailToWidth(`  ${details}`, safeWidth - prefixWidth)}`;
 };
 
-export function formatLiveWidgetLines(jobs: readonly Job[], options: LiveWidgetRenderOptions): string[] {
+const idleSummary = (count: number): string =>
+  `${count} idle subagent session${count === 1 ? " remains" : "s remain"} open`;
+
+export function formatLiveWidgetLines(sessions: readonly SubagentSessionSnapshot[], options: LiveWidgetRenderOptions): string[] {
   const { now, frame, width, theme } = options;
-  const visible = displayJobs(jobs, now);
-  if (visible.length === 0) return [];
+  const visible = displaySessions(sessions, now);
+  if (visible.rows.length === 0 && visible.idleOpenCount === 0) return [];
 
-  const hasActive = visible.some((job) => job.state === "running" || job.state === "queued");
-  const headingColor = hasActive ? "accent" : "dim";
-  const lines = [theme.fg(headingColor, `${hasActive ? "●" : "○"} Subagents`)];
+  const hasActionable = visible.rows.some((row) => !isTerminal(row.session.generation.state));
+  const lines = [theme.fg(hasActionable ? "accent" : "dim", `${hasActionable ? "●" : "○"} Subagents`)];
 
-  visible.forEach((job, index) => {
-    const status = projectJobStatus(job, now);
-    const isLast = index === visible.length - 1;
+  visible.rows.forEach((row, index) => {
+    const isLast = index === visible.rows.length - 1;
     const connector = isLast ? "└─" : "├─";
-    const agent = job.state === "running" ? theme.bold(status.agent) : theme.fg("dim", status.agent);
-    const prefix = `${theme.fg("dim", connector)} ${stateIcon(job, frame, theme)} ${agent}`;
-    const task = theme.fg("muted", status.task);
-    const details = theme.fg("dim", `· ${formatStats(job, status, now)}`);
-    lines.push(formatJobRow(prefix, task, details, width));
-
-    if (job.state === "running") {
-      const activity = status.recentActivity.at(-1)?.summary ?? "thinking…";
-      const indent = isLast ? "   " : "│  ";
-      lines.push(`${theme.fg("dim", indent)}  ${theme.fg("dim", `⎿ ${activity}`)}`);
-    }
+    const agent = row.kind === "running" ? theme.bold(row.status.agent) : theme.fg("dim", row.status.agent);
+    const prefix = `${theme.fg("dim", connector)} ${stateIcon(row.kind, frame, theme)} ${agent}`;
+    const facts = theme.fg("muted", `${row.status.id} · gen ${row.status.generationNumber ?? 0} · ${rowLabel(row.kind)}`);
+    const stats = formatStats(row.status);
+    const details = stats ? theme.fg("dim", `· ${stats}`) : "";
+    lines.push(formatSessionRow(prefix, facts, details, width));
   });
 
+  if (visible.idleOpenCount > 0) lines.push(theme.fg("dim", idleSummary(visible.idleOpenCount)));
   return lines.map((line) => truncateToWidth(line, Math.max(0, width)));
 }
 
@@ -133,7 +193,7 @@ export class LiveSubagentsWidget {
   private readonly startTimeout: (callback: () => void, delay: number) => TimerHandle;
   private readonly stopTimeout: (handle: TimerHandle) => void;
   private ui: WidgetUi | undefined;
-  private jobs: readonly Job[] = [];
+  private sessions: readonly SubagentSessionSnapshot[] = [];
   private requestRender: (() => void) | undefined;
   private animation: TimerHandle | undefined;
   private expiry: TimerHandle | undefined;
@@ -157,10 +217,15 @@ export class LiveSubagentsWidget {
     this.refresh(false);
   }
 
-  setJobs(jobs: readonly Job[]): void {
+  setSessions(sessions: readonly SubagentSessionSnapshot[]): void {
     if (this.disposed) return;
-    this.jobs = jobs;
+    this.sessions = sessions;
     this.refresh(true);
+  }
+
+  /** Temporary adapter for the legacy dashboard until it migrates to SubagentManager. */
+  setJobs(jobs: readonly Job[]): void {
+    this.setSessions(jobs.map((job) => this.legacySnapshot(job)));
   }
 
   dispose(): void {
@@ -170,14 +235,14 @@ export class LiveSubagentsWidget {
     this.stopExpiry();
     this.clearRegistration();
     this.ui = undefined;
-    this.jobs = [];
+    this.sessions = [];
   }
 
-  private refresh(fromJobUpdate: boolean): void {
+  private refresh(fromSessionUpdate: boolean): void {
     if (this.disposed || !this.ui) return;
     const now = this.now();
-    const visible = displayJobs(this.jobs, now);
-    if (visible.length === 0) {
+    const visible = displaySessions(this.sessions, now);
+    if (visible.rows.length === 0 && visible.idleOpenCount === 0) {
       this.stopAnimation();
       this.stopExpiry();
       this.clearRegistration();
@@ -186,10 +251,10 @@ export class LiveSubagentsWidget {
 
     const wasAnimating = this.animation !== undefined;
     this.ensureRegistration();
-    if (visible.some((job) => job.state === "running")) this.ensureAnimation();
+    if (visible.rows.some((row) => row.kind === "running")) this.ensureAnimation();
     else this.stopAnimation();
-    this.syncExpiry(visible, now);
-    if (fromJobUpdate && (!wasAnimating || this.animation === undefined)) this.requestRender?.();
+    this.syncExpiry(this.sessions, now);
+    if (fromSessionUpdate && (!wasAnimating || this.animation === undefined)) this.requestRender?.();
   }
 
   private ensureRegistration(): void {
@@ -197,7 +262,7 @@ export class LiveSubagentsWidget {
     this.ui.setWidget("simple-subagents", (tui, theme): Component => {
       this.requestRender = () => tui.requestRender();
       return {
-        render: (width) => formatLiveWidgetLines(this.jobs, {
+        render: (width) => formatLiveWidgetLines(this.sessions, {
           now: this.now(), frame: this.frame, width, theme: theme as LiveWidgetTheme,
         }),
         invalidate: () => {},
@@ -221,10 +286,10 @@ export class LiveSubagentsWidget {
     this.animation = undefined;
   }
 
-  private syncExpiry(visible: readonly Job[], now: number): void {
-    const deadlines = visible
-      .filter((job) => job.state === "completed" || job.state === "failed" || job.state === "cancelled")
-      .flatMap((job) => job.finishedAt === undefined ? [] : [job.finishedAt + LINGER_MS]);
+  private syncExpiry(sessions: readonly SubagentSessionSnapshot[], now: number): void {
+    const deadlines = sessions
+      .filter((session) => session.state !== "closed" && isLingering(session, now))
+      .flatMap((session) => session.generation.finishedAt === undefined ? [] : [session.generation.finishedAt + LINGER_MS]);
     const deadline = deadlines.length === 0 ? undefined : Math.min(...deadlines);
     if (deadline === this.expiryDeadline) return;
     this.stopExpiry();
@@ -250,5 +315,41 @@ export class LiveSubagentsWidget {
     if (!this.registered) return;
     this.ui?.setWidget("simple-subagents", undefined);
     this.registered = false;
+  }
+
+  private legacySnapshot(job: Readonly<Job>): SubagentSessionSnapshot {
+    const workState: WorkState = job.state === "queued" ? "queued"
+      : job.state === "running" ? "running"
+        : job.state === "failed" ? "failed"
+          : job.state === "cancelled" || job.state === "discarded" ? "cancelled"
+            : "completed";
+    const sessionState = job.state === "collected" || job.state === "discarded" ? "closed" : job.state === "failed" ? "failed" : "open";
+    const generation: SubagentGenerationSnapshot = {
+      number: 1,
+      state: workState,
+      resultState: workState === "completed" || workState === "failed" || workState === "cancelled" ? "ready" : "none",
+      usage: structuredClone(job.usage),
+      reportedModel: job.model,
+      createdAt: job.createdAt,
+      startedAt: job.startedAt,
+      finishedAt: job.finishedAt,
+    };
+    return {
+      id: job.id,
+      request: structuredClone(job.request),
+      profile: structuredClone(job.profile),
+      state: sessionState,
+      createdAt: job.createdAt,
+      ...(job.state === "failed" && job.finishedAt !== undefined ? { failedAt: job.finishedAt } : {}),
+      reports: [],
+      reportBytes: 0,
+      omittedReports: 0,
+      generation,
+      launchModel: job.launchModel,
+      launchThinkingLevel: job.launchThinkingLevel,
+      launchThinkingSource: job.launchThinkingSource,
+      queuedFollowUp: false,
+      blockedByResult: false,
+    };
   }
 }
