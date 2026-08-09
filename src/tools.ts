@@ -77,7 +77,7 @@ export const InboxParams = Type.Object({
 export const ControlParams = Type.Object({
   action: StringEnum(["cancel", "collect", "discard", "close"] as const),
   ids: Type.Array(Type.String(), { minItems: 1, maxItems: 8 }),
-});
+}, { additionalProperties: false });
 export const WaitParams = Type.Object({
   ids: Type.Array(Type.String(), { minItems: 1, maxItems: 8 }),
   until: Type.Optional(StringEnum(["any", "all"] as const, { default: "all" })),
@@ -206,6 +206,8 @@ const response = (
   details: { jobs: jobs.map((job) => toPublicJobDetail(job)), diagnostics, operation },
 });
 
+const unknownJobDiagnostic = (id: string): string => `Unknown job: ${boundedPreview(id)}`;
+
 const toRequest = (
   task: StartInput["tasks"][number],
   allowThinkingOverrides: boolean,
@@ -272,7 +274,10 @@ export async function statusJobs(input: StatusInput, services: ToolServices): Pr
   const now = Date.now();
   if (input.id) {
     const session = services.manager.get(input.id);
-    if (!session) return response(`Unknown job: ${input.id}`, [], [`Unknown job: ${input.id}`], "status");
+    if (!session) {
+      const diagnostic = unknownJobDiagnostic(input.id);
+      return response(diagnostic, [], [diagnostic], "status");
+    }
     const status = projectJobStatus(session, now);
     return {
       content: [{ type: "text", text: formatSingleJobStatus(status, now) }],
@@ -336,7 +341,7 @@ export async function readInbox(input: InboxInput, services: ToolServices): Prom
   } else {
     const session = services.manager.get(input.id);
     if (!session) {
-      const diagnostic = `Unknown job: ${boundedPreview(input.id)}`;
+      const diagnostic = unknownJobDiagnostic(input.id);
       return {
         content: [{ type: "text", text: diagnostic }],
         details: { jobs: [], diagnostics: [diagnostic], operation: "inbox", inboxReports: [], omittedReports: [] },
@@ -367,9 +372,9 @@ const waitSummary = (jobs: readonly WaitWorkStatus[]): string =>
 const expectedWaitDiagnostic = (error: unknown): string | undefined => {
   if (!(error instanceof Error)) return undefined;
   const duplicate = /^Duplicate session ID: (.+)$/u.exec(error.message);
-  if (duplicate) return `Duplicate job ID: ${duplicate[1]}`;
+  if (duplicate) return `Duplicate job ID: ${boundedPreview(duplicate[1] ?? "")}`;
   const unknown = /^Unknown subagent session: (.+)$/u.exec(error.message);
-  if (unknown) return `Unknown job: ${unknown[1]}`;
+  if (unknown) return unknownJobDiagnostic(unknown[1] ?? "");
   return undefined;
 };
 
@@ -402,7 +407,7 @@ const SEND_DELIVERY_FAILURE_DIAGNOSTIC = "Unable to send message. Check the job 
 
 const expectedSendDiagnostic = (delivery: SendInput["delivery"], id: string, error: unknown): string | undefined => {
   if (!(error instanceof Error)) return undefined;
-  if (/^Unknown subagent session: .+$/u.test(error.message)) return `Unknown job: ${boundedPreview(id)}`;
+  if (/^Unknown subagent session: .+$/u.test(error.message)) return unknownJobDiagnostic(id);
   const unavailable = /^Session .+ is (opening|closing|closed|failed) and cannot receive messages$/u.exec(error.message);
   if (unavailable) return `Cannot send to job: ${boundedPreview(id)} is ${unavailable[1]} and cannot receive messages.`;
   if (/^Session .+ already has a queued help reply$/u.test(error.message)) {
@@ -466,7 +471,7 @@ export async function controlJobs(input: ControlInput, services: ToolServices): 
 
   for (const id of input.ids) {
     if (!services.manager.get(id)) {
-      diagnostics.push(`Unknown job: ${id}`);
+      diagnostics.push(unknownJobDiagnostic(id));
       continue;
     }
 

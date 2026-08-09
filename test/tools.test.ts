@@ -460,6 +460,25 @@ test("statusJobs returns an ordinary diagnostic for an unknown ID", async () => 
   assert.deepEqual(result.details.diagnostics, ["Unknown job: missing"]);
 });
 
+test("unknown job diagnostics use bounded terminal-safe IDs", async () => {
+  const { services } = createServices();
+  const unsafeId = `job-\u0000\u0001\u0085\u001b[2J\u001b]0;private\u0007${"x".repeat(10_000)}`;
+  const results = await Promise.all([
+    statusJobs({ id: unsafeId }, services),
+    readInbox({ id: unsafeId }, services),
+    waitJobs({ ids: [unsafeId] }, services),
+    controlJobs({ action: "close", ids: [unsafeId] }, services),
+  ]);
+
+  for (const result of results) {
+    const displayed = text(result);
+    assert.match(displayed, /^((No jobs changed\. )?Unknown job: )job-x+/u);
+    assert.ok(Buffer.byteLength(displayed, "utf8") <= Buffer.byteLength("No jobs changed. Unknown job: ", "utf8") + 512);
+    assert.doesNotMatch(displayed, /[\u0000-\u001f\u007f-\u009f]/u);
+    assert.doesNotMatch(displayed, /private/u);
+  }
+});
+
 test("subagent_inbox reads one session's reports oldest first and then clears them", async () => {
   const { services, runner } = createServices();
   await startJobs({ tasks: [{ task: "PRIVATE_TASK_ONE" }, { task: "PRIVATE_TASK_TWO" }] }, services, {} as never);
@@ -963,6 +982,50 @@ test("controlJobs contains non-error close failures", async () => {
   assert.doesNotMatch(JSON.stringify(result), /PRIVATE_NON_ERROR_CLOSE_FAILURE|\u001b/u);
 });
 
+test("controlJobs waits for close to resolve", async () => {
+  const { services, runner } = createServices();
+  await startJobs({ tasks: [{ task: "close after release" }] }, services, {} as never);
+  const close = services.manager.close.bind(services.manager);
+  let releaseClose!: () => void;
+  services.manager.close = async (id) => {
+    await new Promise<void>((resolve) => { releaseClose = resolve; });
+    return close(id);
+  };
+
+  const closing = controlJobs({ action: "close", ids: ["job-1"] }, services);
+  let settled = false;
+  void closing.then(() => { settled = true; });
+  await flush();
+
+  assert.equal(settled, false);
+  assert.equal(runner.sessions[0]?.closeCalls, 0);
+  releaseClose();
+  const result = await closing;
+
+  assert.equal(result.details.jobs[0]?.sessionState, "closed");
+  assert.equal(runner.sessions[0]?.closeCalls, 1);
+});
+
+test("registered close invokes no writable-job confirmation", async () => {
+  let confirmations = 0;
+  const pi = new FakePi();
+  const { services } = createServices(undefined, {
+    confirmWritable: async () => {
+      confirmations += 1;
+      return "approved";
+    },
+  });
+  registerSubagentTools(pi as never, services);
+  await startJobs({ tasks: [{ task: "write before close", writeAccess: true }] }, services, {} as never);
+  confirmations = 0;
+  const control = pi.tools.get("subagent_control");
+  assert.ok(control);
+
+  await control.execute("call", { action: "close", ids: ["job-1"] }, undefined, undefined, {} as never);
+
+  assert.equal(confirmations, 0);
+});
+
 test("start renderer reads bounded task detail from a legacy persisted job", async () => {
   const pi = new FakePi();
   const { services } = createServices();
@@ -1398,7 +1461,10 @@ test("registered tools expose strict schema boundaries and required guidance", (
     properties: Record<string, unknown>;
     additionalProperties: boolean;
   };
-  const controlSchema = ControlParams as unknown as { properties: { action: { enum: string[] }; ids: { minItems: number; maxItems: number } } };
+  const controlSchema = ControlParams as unknown as {
+    properties: { action: { enum: string[] }; ids: { minItems: number; maxItems: number } };
+    additionalProperties: boolean;
+  };
   assert.equal(startSchema.properties.tasks.minItems, 1);
   assert.equal(startSchema.properties.tasks.maxItems, 8);
   assert.equal(startSchema.properties.tasks.items.properties.task.minLength, 1);
@@ -1413,7 +1479,11 @@ test("registered tools expose strict schema boundaries and required guidance", (
   assert.deepEqual(Object.keys(inboxSchema.properties), ["id"]);
   assert.equal(inboxSchema.additionalProperties, false);
   assert.deepEqual(controlSchema.properties.action.enum, ["cancel", "collect", "discard", "close"]);
-  assert.equal(Check(ControlParams, { action: "close", ids: ["job-1"] }), true);
+  assert.equal(controlSchema.additionalProperties, false);
+  for (const action of ["cancel", "collect", "discard", "close"]) {
+    assert.equal(Check(ControlParams, { action, ids: ["job-1"] }), true);
+  }
+  assert.equal(Check(ControlParams, { action: "close", ids: ["job-1"], unexpected: true }), false);
   assert.equal(controlSchema.properties.ids.minItems, 1);
   assert.equal(controlSchema.properties.ids.maxItems, 8);
   const agentsSchema = AgentsParams as unknown as {

@@ -984,6 +984,23 @@ test("rejected redirect leaves running work unchanged", async () => {
   assert.equal(manager.get("job-1")?.request.task, "Task 1");
 });
 
+test("explicit close of an open session with a failed generation closes the session", async () => {
+  const runner = new PromptFailingRunner([0]);
+  const manager = new SubagentManager({ runner });
+
+  await manager.enqueue(requests(1), profiles, defaults);
+  await flush();
+  assert.equal(manager.get("job-1")?.state, "open");
+  assert.equal(manager.get("job-1")?.generation.state, "failed");
+
+  const closed = await manager.close("job-1");
+
+  assert.equal(closed.state, "closed");
+  assert.equal(closed.generation.state, "failed");
+  assert.equal(runner.sessions[0]?.abortCalls, 0);
+  assert.equal(runner.sessions[0]?.closeCalls, 1);
+});
+
 test("explicit close of an idle session releases its ready result and open slot", async () => {
   const runner = new ControlledSessionRunner();
   const manager = new SubagentManager({ runner });
