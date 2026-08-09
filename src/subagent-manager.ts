@@ -115,11 +115,13 @@ export class SubagentManager {
       generation.state = "cancelling";
       this.notify();
       const cancellation = entry.running.abort().catch((error: unknown) => {
-        if (entry.session.generation.state === "cancelling") {
+        // SessionRunner rejects pending commands before resolving closed on child exit.
+        queueMicrotask(() => {
+          if (entry.session.generation.state !== "cancelling") return;
           entry.session.generation.state = "running";
           entry.session.errorMessage = error instanceof Error ? error.message : String(error);
           this.notify();
-        }
+        });
         throw error;
       });
       entry.cancellation = cancellation;

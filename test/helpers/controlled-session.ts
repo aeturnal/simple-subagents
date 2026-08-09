@@ -10,13 +10,17 @@ import type {
 export class ControlledSession implements RunningSubagentSession {
   readonly prompts: string[] = [];
 
-  constructor(private readonly settleOnPrompt?: SessionResult) {}
+  constructor(
+    private readonly settleOnPrompt?: SessionResult,
+    private readonly rejectAbortOnExit = false,
+  ) {}
   readonly steers: string[] = [];
   abortCalls = 0;
   closeCalls = 0;
   private readonly listeners = new Set<(event: SessionEvent) => void>();
   private resolveClosed!: (exit: SessionExit) => void;
   private rejectClosed!: (error: Error) => void;
+  private rejectAbort?: (error: Error) => void;
   readonly closed = new Promise<SessionExit>((resolve, reject) => {
     this.resolveClosed = resolve;
     this.rejectClosed = reject;
@@ -31,8 +35,12 @@ export class ControlledSession implements RunningSubagentSession {
     this.steers.push(message);
   }
 
-  async abort(): Promise<void> {
+  abort(): Promise<void> {
     this.abortCalls += 1;
+    if (!this.rejectAbortOnExit) return Promise.resolve();
+    return new Promise<void>((_resolve, reject) => {
+      this.rejectAbort = reject;
+    });
   }
 
   async close(): Promise<void> {
@@ -55,6 +63,7 @@ export class ControlledSession implements RunningSubagentSession {
   }
 
   exit(exit: SessionExit): void {
+    this.rejectAbort?.(new Error("Child exited before abort response"));
     this.resolveClosed(structuredClone(exit));
   }
 
@@ -75,10 +84,12 @@ export class ControlledSessionRunner implements SessionRunner {
   private readonly deferredOpens: Array<DeferredOpen | undefined> = [];
   private readonly deferOpens: boolean;
   private readonly settleOnPrompt?: SessionResult;
+  private readonly rejectAbortOnExit: boolean;
 
-  constructor(options: { deferOpens?: boolean; settleOnPrompt?: SessionResult } = {}) {
+  constructor(options: { deferOpens?: boolean; settleOnPrompt?: SessionResult; rejectAbortOnExit?: boolean } = {}) {
     this.deferOpens = options.deferOpens ?? false;
     this.settleOnPrompt = options.settleOnPrompt;
+    this.rejectAbortOnExit = options.rejectAbortOnExit ?? false;
   }
 
   failNextOpen(error: Error): void {
@@ -87,7 +98,7 @@ export class ControlledSessionRunner implements SessionRunner {
 
   resolveOpen(index: number): ControlledSession {
     const deferred = this.takeDeferredOpen(index);
-    const session = new ControlledSession(this.settleOnPrompt);
+    const session = new ControlledSession(this.settleOnPrompt, this.rejectAbortOnExit);
     this.sessions.push(session);
     deferred.resolve(session);
     return session;
@@ -103,7 +114,7 @@ export class ControlledSessionRunner implements SessionRunner {
     if (error) return Promise.reject(error);
 
     if (!this.deferOpens) {
-      const session = new ControlledSession(this.settleOnPrompt);
+      const session = new ControlledSession(this.settleOnPrompt, this.rejectAbortOnExit);
       this.sessions.push(session);
       return Promise.resolve(session);
     }
