@@ -31,7 +31,7 @@ import { PiRpcSessionRunner, type SessionResult } from "../src/session-runner.js
 import { ControlledSessionRunner } from "./helpers/controlled-session.ts";
 import { COLLECTED_OUTPUT_MAX_BYTES } from "../src/output.ts";
 import { REPORT_MAX_BYTES } from "../src/types.ts";
-import type { AgentProfile, SubagentSession, UsageStats } from "../src/types.js";
+import type { AgentProfile, UsageStats } from "../src/types.js";
 
 const usage = (): UsageStats => ({ input: 1, output: 2, cacheRead: 3, cacheWrite: 4, cost: 0.5, turns: 1 });
 const profile: AgentProfile = {
@@ -840,7 +840,7 @@ test("controlJobs formats one generation and collects it without closing the ses
   assert.match(text(result), /# Subagent result: job-1 · Generation: 1/);
   assert.match(text(result), /Session: open/);
   assert.match(text(result), /Work: completed/);
-  assert.match(text(result), /Result: collected/);
+  assert.match(text(result), /Result: ready/);
   assert.match(text(result), /PRIVATE_OUTPUT/);
   assert.doesNotMatch(JSON.stringify(result.details.jobs), /PRIVATE_OUTPUT/u);
   assert.match(text(result), /Reported model: test-model/);
@@ -851,6 +851,115 @@ test("controlJobs formats one generation and collects it without closing the ses
   assertPublicJobDetails(result.details);
   assert.equal(services.manager.get("job-1")?.state, "open");
   assert.equal(services.manager.get("job-1")?.generation.resultState, "collected");
+  assert.equal(runner.sessions[0]?.closeCalls, 0);
+});
+
+test("generation collection fully formats the current ready generation before result release", async () => {
+  const { services, runner } = createServices();
+  await startJobs({ tasks: [{ task: "first generation" }] }, services, {} as never);
+  await services.manager.send("job-1", "PRIVATE_FOLLOW_UP");
+  settle(runner, 0, completed("first generation output"));
+  await flush();
+
+  let outputRead = false;
+  const peekReadyResult = services.manager.peekReadyResult.bind(services.manager);
+  services.manager.peekReadyResult = (id) => {
+    const selected = peekReadyResult(id);
+    const output = selected.generation.result!.output;
+    Object.defineProperty(selected.generation.result!, "output", {
+      get: () => {
+        outputRead = true;
+        return output;
+      },
+    });
+    return selected;
+  };
+  const collect = services.manager.collect.bind(services.manager);
+  services.manager.collect = (id) => {
+    assert.equal(outputRead, true);
+    assert.equal(services.manager.get(id)?.generation.number, 1);
+    assert.equal(services.manager.get(id)?.generation.resultState, "ready");
+    return collect(id);
+  };
+
+  const result = await controlJobs({ action: "collect", ids: ["job-1"] }, services);
+
+  assert.match(text(result), /# Subagent result: job-1 · Generation: 1/);
+  assert.match(text(result), /Result: ready/);
+  assert.match(text(result), /first generation output/);
+  assert.ok(Buffer.byteLength(text(result), "utf8") <= COLLECTED_OUTPUT_MAX_BYTES);
+  assert.deepEqual(result.details.jobs.map((job) => [job.generationNumber, job.resultState, job.sessionState]), [
+    [1, "collected", "open"],
+  ]);
+  assertPublicJobDetails(result.details);
+  assert.doesNotMatch(JSON.stringify(result.details), /first generation output|PRIVATE_FOLLOW_UP/u);
+  assert.equal(services.manager.get("job-1")?.state, "open");
+  assert.equal(services.manager.get("job-1")?.generation.number, 2);
+  assert.equal(services.manager.get("job-1")?.generation.state, "running");
+  assert.deepEqual(runner.sessions[0]?.prompts, ["first generation", "PRIVATE_FOLLOW_UP"]);
+  assert.equal(runner.sessions[0]?.closeCalls, 0);
+});
+
+test("generation collection keeps a ready result blocked when formatting throws and permits retry", async () => {
+  const { services, runner } = createServices();
+  await startJobs({ tasks: [{ task: "retry collection" }] }, services, {} as never);
+  await services.manager.send("job-1", "retry follow-up");
+  settle(runner, 0, completed("retry output"));
+  await flush();
+
+  const peekReadyResult = services.manager.peekReadyResult.bind(services.manager);
+  services.manager.peekReadyResult = (id) => {
+    const selected = peekReadyResult(id);
+    Object.defineProperty(selected.generation.result!, "output", {
+      get: () => { throw new Error("formatting unavailable"); },
+    });
+    return selected;
+  };
+
+  await assert.rejects(
+    controlJobs({ action: "collect", ids: ["job-1"] }, services),
+    /formatting unavailable/,
+  );
+  assert.equal(services.manager.get("job-1")?.generation.number, 1);
+  assert.equal(services.manager.get("job-1")?.generation.resultState, "ready");
+  assert.equal(services.manager.get("job-1")?.blockedByResult, true);
+  assert.deepEqual(runner.sessions[0]?.prompts, ["retry collection"]);
+
+  services.manager.peekReadyResult = peekReadyResult;
+  const retried = await controlJobs({ action: "collect", ids: ["job-1"] }, services);
+  assert.match(text(retried), /retry output/);
+  assert.equal(services.manager.get("job-1")?.generation.number, 2);
+  assert.deepEqual(runner.sessions[0]?.prompts, ["retry collection", "retry follow-up"]);
+
+  const repeated = await controlJobs({ action: "collect", ids: ["job-1"] }, services);
+  assert.equal(text(repeated), "No jobs changed. Cannot collect job: job-1 has no ready result.");
+  assert.deepEqual(repeated.details.jobs, []);
+  assert.doesNotMatch(JSON.stringify(repeated), /retry output/u);
+});
+
+test("result release by discard never selects or formats output", async () => {
+  const { services, runner } = createServices();
+  await startJobs({ tasks: [{ task: "discard generation" }] }, services, {} as never);
+  await services.manager.send("job-1", "discard follow-up");
+  settle(runner, 0, completed("PRIVATE_DISCARDED_OUTPUT"));
+  await flush();
+
+  let peekCalls = 0;
+  services.manager.peekReadyResult = () => {
+    peekCalls += 1;
+    throw new Error("discard must not format");
+  };
+
+  const result = await controlJobs({ action: "discard", ids: ["job-1"] }, services);
+
+  assert.equal(peekCalls, 0);
+  assert.doesNotMatch(text(result), /PRIVATE_DISCARDED_OUTPUT/u);
+  assert.doesNotMatch(JSON.stringify(result.details), /PRIVATE_DISCARDED_OUTPUT/u);
+  assert.deepEqual(result.details.jobs.map((job) => [job.generationNumber, job.resultState, job.sessionState]), [
+    [1, "discarded", "open"],
+  ]);
+  assert.equal(services.manager.get("job-1")?.generation.number, 2);
+  assert.deepEqual(runner.sessions[0]?.prompts, ["discard generation", "discard follow-up"]);
   assert.equal(runner.sessions[0]?.closeCalls, 0);
 });
 
@@ -1333,23 +1442,6 @@ test("startJobs propagates unexpected manager failures", async () => {
     { ...services, manager },
     {} as never,
   ), /manager unavailable/i);
-});
-
-test("controlJobs propagates formatter failures", async () => {
-  const snapshot = { id: "job-1" } as SubagentSessionSnapshot;
-  const collected = {
-    id: "job-1",
-    state: "open",
-    profile,
-    generation: { number: 1, state: "completed", resultState: "collected", result: completed(), usage: usage() },
-  } as SubagentSession;
-  Object.defineProperty(collected, "request", { get: () => { throw new Error("formatting unavailable"); } });
-  const manager = {
-    get: () => snapshot,
-    collect: () => collected,
-  } as unknown as SubagentManager;
-
-  await assert.rejects(controlJobs({ action: "collect", ids: ["job-1"] }, { manager } as ToolServices), /formatting unavailable/);
 });
 
 test("subagent_send validates its public boundary and delivers private messages without echoing them", async () => {

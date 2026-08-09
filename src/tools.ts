@@ -480,8 +480,10 @@ export async function controlJobs(input: ControlInput, services: ToolServices): 
       else if (input.action === "discard") sessions.push(services.manager.discard(id));
       else if (input.action === "close") sessions.push(await services.manager.close(id));
       else {
+        const ready = services.manager.peekReadyResult(id);
+        const formatted = formatCollectedResult(ready);
         const collected = services.manager.collect(id);
-        collectedResults.push(formatCollectedResult(collected));
+        collectedResults.push(formatted);
         sessions.push(collected);
       }
     } catch (error) {

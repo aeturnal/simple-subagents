@@ -299,6 +299,15 @@ export class SubagentManager {
     throw new Error(`Session ${id} has no cancellable work`);
   }
 
+  /**
+   * Internal collection seam. Callers must format this deep clone synchronously with a pure
+   * formatter, then immediately call collect(). With no await between those calls, JavaScript
+   * run-to-completion keeps both validations on the same current ready-result barrier.
+   */
+  peekReadyResult(id: string): SubagentSession {
+    return structuredClone(this.requireReadyResult(id, "collect").session);
+  }
+
   collect(id: string): SubagentSession {
     const entry = this.requireReadyResult(id, "collect");
     const result = structuredClone(entry.session.generation.result!);

@@ -322,6 +322,72 @@ test("ready result snapshots exclude output and error payloads", async () => {
   assert.equal("resultPreview" in (generation ?? {}), false);
 });
 
+test("peekReadyResult returns a deep clone of only the current ready generation", async () => {
+  const runner = new ControlledSessionRunner();
+  const manager = new SubagentManager({ runner, now: () => 100 });
+
+  await manager.enqueue(requests(1), profiles, defaults);
+  runner.sessions[0]?.emit({
+    type: "settled",
+    result: {
+      output: "original result",
+      stderr: "original stderr",
+      usage: { input: 1, output: 2, cacheRead: 3, cacheWrite: 4, cost: 5, turns: 6 },
+      malformedEventCount: 0,
+    },
+  });
+  await flush();
+
+  const peeked = manager.peekReadyResult("job-1");
+  peeked.request.task = "mutated task";
+  peeked.profile.systemPrompt = "mutated prompt";
+  peeked.generation.result!.output = "mutated result";
+  peeked.generation.result!.usage.input = 99;
+
+  const retry = manager.peekReadyResult("job-1");
+  assert.equal(retry.generation.number, 1);
+  assert.equal(retry.generation.resultState, "ready");
+  assert.equal(retry.request.task, "Task 1");
+  assert.equal(retry.profile.systemPrompt, "Review carefully.");
+  assert.equal(retry.generation.result?.output, "original result");
+  assert.equal(retry.generation.result?.usage.input, 1);
+  assert.equal(manager.get("job-1")?.generation.resultState, "ready");
+});
+
+test("peekReadyResult does not notify or release a queued follow-up", async () => {
+  const runner = new ControlledSessionRunner();
+  const manager = new SubagentManager({ runner, now: () => 100 });
+
+  await manager.enqueue(requests(1), profiles, defaults);
+  await manager.send("job-1", "Follow up");
+  runner.sessions[0]?.emit({
+    type: "settled",
+    result: {
+      output: "ready result",
+      stderr: "",
+      usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0, turns: 1 },
+      malformedEventCount: 0,
+    },
+  });
+  await flush();
+  let notifications = 0;
+  const unsubscribe = manager.subscribe(() => { notifications += 1; });
+
+  const peeked = manager.peekReadyResult("job-1");
+
+  assert.equal(peeked.generation.number, 1);
+  assert.equal(peeked.generation.resultState, "ready");
+  assert.equal(notifications, 1);
+  assert.equal(manager.get("job-1")?.blockedByResult, true);
+  assert.deepEqual(runner.sessions[0]?.prompts, ["Task 1"]);
+
+  manager.collect("job-1");
+  unsubscribe();
+  assert.equal(manager.get("job-1")?.generation.number, 2);
+  assert.deepEqual(runner.sessions[0]?.prompts, ["Task 1", "Follow up"]);
+  assert.throws(() => manager.peekReadyResult("job-1"), /ready result/i);
+});
+
 test("safe generation snapshots retain cloned live and final telemetry without payload text", async () => {
   const runner = new ControlledSessionRunner();
   const manager = new SubagentManager({ runner, now: () => 100 });
