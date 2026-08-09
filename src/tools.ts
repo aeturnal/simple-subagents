@@ -380,9 +380,14 @@ const formatInboxReport = (report: DisplayInboxReport): string => [
   `  ${report.message}`,
 ].join("\n");
 
-const formatInboxOmissions = (omissions: readonly InboxOmission[]): string[] =>
-  omissions.filter((omission) => omission.omittedReports > 0)
-    .map((omission) => `Reports omitted: ${omission.session} (${omission.omittedReports}).`);
+const formatInboxOmissions = (omissions: readonly InboxOmission[]): string[] => {
+  const formatted: string[] = [];
+  for (const omission of omissions) {
+    if (omission.omittedReports <= 0) continue;
+    formatted.push(`Reports omitted: ${omission.session} (${omission.omittedReports}).`);
+  }
+  return formatted;
+};
 
 export async function readInbox(input: InboxInput, services: ToolServices): Promise<ToolResponse & { details: ToolDetails }> {
   let selected: readonly SubagentSessionSnapshot[];
@@ -453,15 +458,19 @@ export async function waitJobs(
   }
 
   const jobs = waitSummary(result.jobs);
-  const content = result.outcome === "completed"
-    ? `Wait completed: ${jobs}.`
-    : result.outcome === "timed_out"
-      ? `Wait timed out after ${timeoutMs} ms: ${jobs}.\nDo not wait again immediately; continue other work or return control.`
-      : `Wait aborted: ${jobs}.`;
+  const content = formatWaitContent(result.outcome, timeoutMs, jobs);
   return { content: [{ type: "text", text: content }], details: result };
 }
 
 const SEND_DELIVERY_FAILURE_DIAGNOSTIC = "Unable to send message. Check the job status and try again.";
+
+const formatWaitContent = (outcome: WaitResult["outcome"], timeoutMs: number, jobs: string): string => {
+  if (outcome === "completed") return `Wait completed: ${jobs}.`;
+  if (outcome === "timed_out") {
+    return `Wait timed out after ${timeoutMs} ms: ${jobs}.\nDo not wait again immediately; continue other work or return control.`;
+  }
+  return `Wait aborted: ${jobs}.`;
+};
 
 const expectedSendDiagnostic = (delivery: SendInput["delivery"], id: string, error: unknown): string | undefined => {
   if (!(error instanceof Error)) return undefined;
@@ -507,17 +516,32 @@ export async function sendJob(input: SendInput, services: ToolServices): Promise
   const helpReplyQueued = before?.generation.state === "waiting_for_parent"
     && session.generation.state === "waiting_for_parent"
     && session.pendingHelpReportId === pendingHelpReportId;
-  const content = before?.generation.state === "waiting_for_parent"
-    ? helpReplyQueued
-      ? `Queued help reply to job: ${boundedPreview(input.id)}.`
-      : `Sent help reply to job: ${boundedPreview(input.id)}.`
-    : delivery === "redirect"
-      ? `Redirected running job: ${boundedPreview(input.id)}.`
-      : session.queuedFollowUp || session.generation.state === "queued"
-        ? `Queued follow-up for job: ${boundedPreview(input.id)}.`
-        : `Started follow-up for job: ${boundedPreview(input.id)}.`;
+  const content = formatSendContent(
+    before?.generation.state === "waiting_for_parent",
+    helpReplyQueued,
+    delivery,
+    session.queuedFollowUp || session.generation.state === "queued",
+    input.id,
+  );
   return response(content, [session], [], "send");
 }
+
+const formatSendContent = (
+  wasWaitingForParent: boolean,
+  helpReplyQueued: boolean,
+  delivery: SendInput["delivery"],
+  followUpQueued: boolean,
+  id: string,
+): string => {
+  const displayId = boundedPreview(id);
+  if (wasWaitingForParent) {
+    if (helpReplyQueued) return `Queued help reply to job: ${displayId}.`;
+    return `Sent help reply to job: ${displayId}.`;
+  }
+  if (delivery === "redirect") return `Redirected running job: ${displayId}.`;
+  if (followUpQueued) return `Queued follow-up for job: ${displayId}.`;
+  return `Started follow-up for job: ${displayId}.`;
+};
 
 const expectedControlDiagnostic = (action: ControlInput["action"], id: string, error: unknown): string | undefined => {
   if (action === "close") return `Unable to close job: ${boundedPreview(id)}. Check the job status and try again.`;
@@ -576,10 +600,16 @@ export async function controlJobs(input: ControlInput, services: ToolServices): 
     );
     return response(content, sessions, diagnostics, "collect");
   }
-  const action = input.action === "discard" ? "Discarded" : input.action === "close" ? "Closed" : "Cancelled";
+  const action = controlActionLabel(input.action);
   const compact = sessions.length > 0 ? `${action}: ${summary(sessions)}.` : "No jobs changed.";
   return response(diagnostics.length > 0 ? `${compact} ${diagnostics.join(" ")}` : compact, sessions, diagnostics, input.action);
 }
+
+const controlActionLabel = (action: ControlInput["action"]): string => {
+  if (action === "discard") return "Discarded";
+  if (action === "close") return "Closed";
+  return "Cancelled";
+};
 
 const description = [
   "Start self-contained background tasks.",
@@ -599,6 +629,12 @@ const iconForState = (state: PublicState | WorkState): string => {
   return state === "queued" ? "○" : "…";
 };
 
+const waitOutcomeLabel = (outcome: WaitResult["outcome"]): string => {
+  if (outcome === "completed") return "Wait completed";
+  if (outcome === "timed_out") return "Wait timed out";
+  return "Wait aborted";
+};
+
 const renderWaitResult = (
   result: ToolResponse,
   expanded: boolean,
@@ -606,7 +642,7 @@ const renderWaitResult = (
 ): string => {
   if (!("outcome" in result.details)) return "";
   const { outcome, jobs, until, timeoutMs, elapsedMs } = result.details;
-  const label = outcome === "completed" ? "Wait completed" : outcome === "timed_out" ? "Wait timed out" : "Wait aborted";
+  const label = waitOutcomeLabel(outcome);
   const compact = [
     label,
     ...jobs.map((job) => `${iconForState(job.state)} ${boundedPreview(job.id)} ${waitFacts(job)}`),
@@ -624,11 +660,15 @@ const renderAgentProfiles = (
 ): string => {
   const profiles = result.details.profiles ?? [];
   const omitted = result.details.omittedProfiles ?? 0;
-  const compact = [
+  const compactLines = [
     "Available subagent profiles:",
     ...profiles.map((profile) => `- ${profile.name} — ${profile.description}`),
-    ...(omitted > 0 ? [`- ${omitted} additional profile${omitted === 1 ? "" : "s"} omitted`] : []),
-  ].join("\n");
+  ];
+  if (omitted > 0) {
+    const suffix = omitted === 1 ? "" : "s";
+    compactLines.push(`- ${omitted} additional profile${suffix} omitted`);
+  }
+  const compact = compactLines.join("\n");
   if (!expanded) return theme.fg("muted", compact);
 
   const detail = profiles.map((profile) => [
@@ -643,10 +683,10 @@ const renderAgentProfiles = (
 };
 
 const launchThinking = (job: Pick<PublicJobDetail, "launchThinkingLevel" | "launchThinkingSource">): string => {
-  const source = job.launchThinkingSource === "job" ? "job override"
-    : job.launchThinkingSource === "profile" ? "profile"
-      : job.launchThinkingSource === "parent" ? "parent session"
-        : "model or Pi default";
+  let source = "model or Pi default";
+  if (job.launchThinkingSource === "job") source = "job override";
+  else if (job.launchThinkingSource === "profile") source = "profile";
+  else if (job.launchThinkingSource === "parent") source = "parent session";
   return job.launchThinkingLevel ? `${job.launchThinkingLevel} (${source})` : source;
 };
 
@@ -656,6 +696,12 @@ const launchDetail = (job: PublicJobDetail): string => [
   `  Launch thinking: ${launchThinking(job)}`,
 ].join("\n");
 
+const formatInboxHeading = (reportCount: number): string => {
+  if (reportCount === 0) return "Inbox: empty";
+  if (reportCount === 1) return "Inbox: 1 unread report";
+  return `Inbox: ${reportCount} unread reports`;
+};
+
 const renderInboxResult = (
   result: ToolResponse & { details: ToolDetails },
   expanded: boolean,
@@ -663,8 +709,9 @@ const renderInboxResult = (
 ): string => {
   const reports = result.details.inboxReports ?? [];
   const omissions = formatInboxOmissions(result.details.omittedReports ?? []);
+  const inboxHeading = formatInboxHeading(reports.length);
   const compact = [
-    reports.length === 0 ? "Inbox: empty" : `Inbox: ${reports.length} unread report${reports.length === 1 ? "" : "s"}`,
+    inboxHeading,
     ...omissions,
     ...result.details.diagnostics,
   ].join("\n");
@@ -684,22 +731,38 @@ const renderToolResult = (result: ToolResponse, expanded: boolean, theme: { fg(c
     ].join("\n");
     return theme.fg("muted", expanded ? [compact, content].filter(Boolean).join("\n\n") : compact);
   }
-  const heading = jobs.length === 0 ? "" : operation === "start" ? `Started ${jobs.length} job${jobs.length === 1 ? "" : "s"}`
-    : operation === "collect" ? `Collected ${jobs.length} result${jobs.length === 1 ? "" : "s"}`
-      : operation === "discard" ? `Discarded ${jobs.length} job${jobs.length === 1 ? "" : "s"}`
-        : operation === "cancel" ? `Cancelled ${jobs.length} job${jobs.length === 1 ? "" : "s"}`
-          : operation === "close" ? `Closed ${jobs.length} job${jobs.length === 1 ? "" : "s"}`
-            : `Jobs: ${jobs.length}`;
+  const heading = toolResultHeading(operation, jobs.length);
   const compact = operation === "send"
     ? content
     : [heading, ...jobs.map((job) => `${iconForState(job.state)} ${boundedPreview(job.id)} ${job.state}`), ...diagnostics].filter(Boolean).join("\n") || content;
   if (!expanded) return theme.fg("muted", compact);
 
-  const detail = operation === "collect" || diagnostics.length > 0 ? content
-    : operation === "start" || operation === "cancel" || operation === "discard" || operation === "close" ? jobs.map(launchDetail).join("\n")
-      : "";
+  const detail = toolResultDetail(operation, diagnostics.length > 0, content, jobs);
   const expandedContent = [compact, detail].filter(Boolean).join("\n\n");
   return theme.fg("muted", operation === "collect" ? capCollectedPayload(expandedContent) : expandedContent);
+};
+
+const toolResultHeading = (operation: ToolDetails["operation"], jobCount: number): string => {
+  if (jobCount === 0) return "";
+  if (operation === "start") return `Started ${jobCount} job${jobCount === 1 ? "" : "s"}`;
+  if (operation === "collect") return `Collected ${jobCount} result${jobCount === 1 ? "" : "s"}`;
+  if (operation === "discard") return `Discarded ${jobCount} job${jobCount === 1 ? "" : "s"}`;
+  if (operation === "cancel") return `Cancelled ${jobCount} job${jobCount === 1 ? "" : "s"}`;
+  if (operation === "close") return `Closed ${jobCount} job${jobCount === 1 ? "" : "s"}`;
+  return `Jobs: ${jobCount}`;
+};
+
+const toolResultDetail = (
+  operation: ToolDetails["operation"],
+  hasDiagnostics: boolean,
+  content: string,
+  jobs: readonly PublicJobDetail[],
+): string => {
+  if (operation === "collect" || hasDiagnostics) return content;
+  if (operation === "start" || operation === "cancel" || operation === "discard" || operation === "close") {
+    return jobs.map(launchDetail).join("\n");
+  }
+  return "";
 };
 
 export function registerSubagentTools(
