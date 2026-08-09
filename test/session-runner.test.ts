@@ -449,7 +449,7 @@ test("readiness timeout signals the POSIX tree and tracks a resistant child unti
   assertSessionListenerCounts(child, 0);
 });
 
-test("negative readiness response rejects with tracked child exit", async () => {
+test("negative readiness response discards child rejection details and tracks child exit", async () => {
   const child = new FakeChildProcess();
   const runner = new PiRpcSessionRunner({
     spawnProcess: () => child,
@@ -460,17 +460,19 @@ test("negative readiness response rejects with tracked child exit", async () => 
   let failure: (Error & { processExit?: Promise<void> }) | undefined;
   const opening = runner.open(openOptions({ profile: profile({ systemPrompt: "" }) }));
   void opening.catch((error: unknown) => { failure = error as Error & { processExit?: Promise<void> }; });
+  const privateDetail = "PRIVATE_CHILD_REJECTION\u001b[2J\u001b]0;secret\u0007";
   child.stdout.emit("data", Buffer.from(`${JSON.stringify({
     id: "readiness",
     type: "response",
     command: "get_state",
     success: false,
-    error: "RPC unavailable",
+    error: privateDetail,
   })}\n`));
   await Promise.resolve();
 
   assert.equal(failure?.name, "TrackedSessionOpenError");
-  assert.match(failure?.message ?? "", /readiness.*RPC unavailable/u);
+  assert.equal(failure?.message, "Child Pi RPC readiness protocol failed");
+  assert.doesNotMatch(failure?.message ?? "", /PRIVATE_CHILD_REJECTION|\u001b/u);
   assert.ok(failure?.processExit);
   assert.deepEqual(child.signals, ["SIGTERM"]);
   child.close(1);
@@ -631,35 +633,32 @@ test("abort sends its command and resolves only after its successful response wi
   assert.deepEqual(child.exits, []);
 });
 
-test("rejected steer and abort leave the child process open", async () => {
+test("rejected prompt, steer, and abort discard child rejection details and leave the child process open", async () => {
   const child = new FakeChildProcess();
   const session = await openReadySession(child);
+  const privateDetail = "PRIVATE_CHILD_REJECTION\u001b[2J\u001b]8;;https://secret.example\u0007hidden\u001b]8;;\u0007";
 
-  const steering = session.steer("Stop reviewing the previous change");
-  void steering.catch(() => {});
-  assert.ok(child.stdin.writes[1], "steer must write an RPC command");
-  const steerCommand = JSON.parse(child.stdin.writes[1]) as { id: string };
-  child.stdout.emit("data", Buffer.from(`${JSON.stringify({
-    id: steerCommand.id,
-    type: "response",
-    command: "steer",
-    success: false,
-    error: "Child is not streaming",
-  })}\n`));
-  await assert.rejects(steering, /Child is not streaming/u);
-
-  const aborting = session.abort();
-  void aborting.catch(() => {});
-  assert.ok(child.stdin.writes[2], "abort must write an RPC command");
-  const abortCommand = JSON.parse(child.stdin.writes[2]) as { id: string };
-  child.stdout.emit("data", Buffer.from(`${JSON.stringify({
-    id: abortCommand.id,
-    type: "response",
-    command: "abort",
-    success: false,
-    error: "Child has no active turn",
-  })}\n`));
-  await assert.rejects(aborting, /Child has no active turn/u);
+  for (const [index, command, operation] of [
+    [1, "prompt", session.prompt("Stop reviewing the previous change")],
+    [2, "steer", session.steer("Stop reviewing the previous change")],
+    [3, "abort", session.abort()],
+  ] as const) {
+    void operation.catch(() => {});
+    const request = JSON.parse(child.stdin.writes[index] ?? "") as { id: string };
+    child.stdout.emit("data", Buffer.from(`${JSON.stringify({
+      id: request.id,
+      type: "response",
+      command,
+      success: false,
+      error: privateDetail,
+    })}\n`));
+    await assert.rejects(operation, (error: unknown) => {
+      assert.ok(error instanceof Error);
+      assert.equal(error.message, `Child rejected ${command} command`);
+      assert.doesNotMatch(error.message, /PRIVATE_CHILD_REJECTION|\u001b/u);
+      return true;
+    });
+  }
 
   assert.deepEqual(child.signals, []);
   assert.deepEqual(child.exits, []);
@@ -712,7 +711,7 @@ test("prompt rejects when its response is rejected", async () => {
     error: "Prompt queue is full",
   })}\n`));
 
-  await assert.rejects(acceptance, /Prompt queue is full/u);
+  await assert.rejects(acceptance, /Child rejected prompt command/u);
 });
 
 test("prompt processes split stdout chunks containing multiple response lines", async () => {
@@ -805,7 +804,8 @@ test("prompt preserves a multibyte response message split across stdout chunks",
   child.stdout.emit("data", response.subarray(splitAt));
 
   await assert.rejects(acceptance, (reason: Error) => {
-    assert.equal(reason.message, error);
+    assert.equal(reason.message, "Child rejected prompt command");
+    assert.doesNotMatch(reason.message, /Prompt rejected|café/u);
     return true;
   });
 });

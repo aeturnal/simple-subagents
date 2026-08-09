@@ -14,6 +14,7 @@ import {
   listAgents,
   readInbox,
   registerSubagentTools,
+  sendJob,
   startJobs,
   statusJobs,
   waitJobs,
@@ -1312,6 +1313,48 @@ test("controlJobs contains non-error close failures", async () => {
 
   assert.equal(text(result), "No jobs changed. Unable to close job: job-1. Check the job status and try again.");
   assert.doesNotMatch(JSON.stringify(result), /PRIVATE_NON_ERROR_CLOSE_FAILURE|\u001b/u);
+});
+
+test("subagent_control cancel and subagent_send contain child transport failures without leaking details", async () => {
+  const pi = new FakePi();
+  const privateDetail = "PRIVATE_CHILD_REJECTION\u001b[2J\u001b]0;secret\u0007";
+  const manager = {
+    get: () => ({ id: "job-1" }),
+    cancel: async () => { throw new Error(privateDetail); },
+    send: async () => { throw privateDetail; },
+  } as unknown as SubagentManager;
+  registerSubagentTools(pi as never, { manager } as ToolServices);
+  const control = pi.tools.get("subagent_control");
+  const send = pi.tools.get("subagent_send");
+  assert.ok(control && send);
+
+  const cancelled = await control.execute(
+    "call",
+    { action: "cancel", ids: ["job-1"] },
+    undefined,
+    undefined,
+    {} as never,
+  ) as Awaited<ReturnType<typeof controlJobs>>;
+  const sent = await send.execute(
+    "call",
+    { id: "job-1", message: "private message" },
+    undefined,
+    undefined,
+    {} as never,
+  ) as Awaited<ReturnType<typeof sendJob>>;
+
+  assert.equal(text(cancelled), "No jobs changed. Unable to cancel job: job-1. Check the job status and try again.");
+  assert.deepEqual(cancelled.details.diagnostics, ["Unable to cancel job: job-1. Check the job status and try again."]);
+  assert.equal(text(sent), "Unable to send message. Check the job status and try again.");
+  assert.deepEqual(sent.details.diagnostics, ["Unable to send message. Check the job status and try again."]);
+  for (const result of [cancelled, sent]) {
+    const rendered = (result === cancelled ? control : send).renderResult(
+      result,
+      { expanded: true },
+      { fg: (_color: string, value: string) => value },
+    ).render(160).join("\n");
+    assert.doesNotMatch(`${JSON.stringify(result)}\n${rendered}`, /PRIVATE_CHILD_REJECTION|\u001b/u);
+  }
 });
 
 test("controlJobs waits for close to resolve", async () => {

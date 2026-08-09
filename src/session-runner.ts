@@ -459,7 +459,7 @@ export class PiRpcSessionRunner implements SessionRunner {
           const response = record.value;
           if (!settled && isReadinessResponse(response)) {
             if (isSuccessfulStateResponse(response)) settle();
-            else settle(new Error(readinessFailureMessage(response)));
+            else settle(new Error("Child Pi RPC readiness protocol failed"));
             continue;
           }
           if (child) {
@@ -1073,21 +1073,13 @@ export class PiRpcSessionRunner implements SessionRunner {
         this.beginPrompt(child, resetStderrCapture, pending.startsNewGeneration !== false);
       }
       pending.resolve();
-    } else pending.reject(new Error(typeof response.error === "string" ? response.error : `Child Pi RPC ${pending.command} was rejected`));
+    } else pending.reject(new Error(`Child rejected ${pending.command} command`));
   }
 }
 
 const isReadinessResponse = (value: unknown): boolean => {
   if (value === null || typeof value !== "object" || Array.isArray(value)) return false;
   return (value as Record<string, unknown>).id === "readiness";
-};
-
-const readinessFailureMessage = (value: unknown): string => {
-  const response = value as Record<string, unknown>;
-  const detail = typeof response.error === "string" && response.error.length > 0
-    ? `: ${truncateUtf8(response.error, CAPTURED_TEXT_MAX_BYTES).text}`
-    : "";
-  return `Child Pi RPC readiness protocol failed${detail}`;
 };
 
 const isSuccessfulStateResponse = (value: unknown): boolean => {

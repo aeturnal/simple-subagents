@@ -520,8 +520,10 @@ export async function controlJobs(input: ControlInput, services: ToolServices): 
       }
     } catch (error) {
       const diagnostic = expectedControlDiagnostic(input.action, id, error);
-      if (!diagnostic) throw error;
-      diagnostics.push(diagnostic);
+      if (input.action === "collect" && !diagnostic) throw error;
+      diagnostics.push(
+        diagnostic ?? `Unable to ${input.action} job: ${boundedPreview(id)}. Check the job status and try again.`,
+      );
     }
   }
 

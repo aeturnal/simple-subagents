@@ -891,7 +891,7 @@ test("unexpected child exit during a pending abort rejects cancellation and fail
   assert.deepEqual(sixth.prompts, []);
 });
 
-test("cancel rolls back running work when the child rejects abort", async () => {
+test("cancel rolls back running work when the child rejects abort with a safe diagnostic", async () => {
   const runner = new ControlledSessionRunner({ deferOpens: true });
   const manager = new SubagentManager({ runner });
 
@@ -904,13 +904,15 @@ test("cancel rolls back running work when the child rejects abort", async () => 
   let abortCalls = 0;
   first.abort = async () => {
     abortCalls += 1;
-    throw new Error("child rejected abort");
+    throw new Error("Child rejected abort command");
   };
 
-  await assert.rejects(manager.cancel("job-1"), /child rejected abort/);
+  await assert.rejects(manager.cancel("job-1"), /Child rejected abort command/);
   assert.equal(abortCalls, 1);
-  assert.equal(manager.get("job-1")?.generation.state, "running");
-  assert.equal(manager.get("job-1")?.errorMessage, "child rejected abort");
+  const snapshot = manager.get("job-1");
+  assert.equal(snapshot?.generation.state, "running");
+  assert.equal(snapshot?.errorMessage, "Child rejected abort command");
+  assert.doesNotMatch(JSON.stringify(snapshot), /PRIVATE_CHILD_REJECTION|\\u001b/u);
 
   const fifth = runner.resolveOpen(4);
   await flush();
