@@ -7,7 +7,7 @@ import { fileURLToPath } from "node:url";
 import type { LaunchOptions } from "./launch-options.js";
 import { getChildLaunchToolAllowlist } from "./profile-capabilities.js";
 import { CAPTURED_TEXT_MAX_BYTES, truncateUtf8 } from "./output.js";
-import type { AccessMode, AgentProfile, ReportKind, TextTruncation, UsageStats } from "./types.js";
+import { REPORT_MAX_BYTES, type AccessMode, type AgentProfile, type ReportKind, type TextTruncation, type UsageStats } from "./types.js";
 
 const SESSION_READINESS_TIMEOUT_MS = 10_000;
 const SESSION_CLOSE_GRACE_MS = 5_000;
@@ -55,6 +55,14 @@ const assistantModelIdentity = (assistant: Record<string, unknown>): string | un
 
   // Incomplete records keep the last verified identity instead of coercing untrusted values.
   return `${provider}/${model}`;
+};
+
+const normalizeReport = (value: unknown): { kind: ReportKind; message: string } | undefined => {
+  const payload = asRecord(value);
+  if (!payload || Object.keys(payload).length !== 2) return undefined;
+  if ((payload.kind !== "progress" && payload.kind !== "help_request") || typeof payload.message !== "string" || payload.message.length === 0) return undefined;
+
+  return { kind: payload.kind, message: truncateUtf8(payload.message, REPORT_MAX_BYTES).text };
 };
 
 export interface SessionOpenOptions {
@@ -136,6 +144,7 @@ export interface PiRpcSessionRunnerDependencies {
   setTimer?(callback: () => void, delay: number): unknown;
   clearTimer?(timer: unknown): void;
   fileExists?(path: string): boolean;
+  now?(): number;
 }
 
 const defaultSpawnProcess = (command: string, args: readonly string[], options: SessionSpawnOptions): SpawnedSessionProcess =>
@@ -179,17 +188,20 @@ export class PiRpcSessionRunner implements SessionRunner {
   private readonly setTimer: (callback: () => void, delay: number) => unknown;
   private readonly clearTimer: (timer: unknown) => void;
   private readonly fileExists: (path: string) => boolean;
+  private readonly now: () => number;
   private readonly pendingCommands = new WeakMap<SpawnedSessionProcess, Map<string, PendingCommand>>();
   private readonly subscribers = new WeakMap<SpawnedSessionProcess, Set<(event: SessionEvent) => void>>();
   private readonly outputCaptures = new WeakMap<SpawnedSessionProcess, AssistantOutputCapture>();
   private readonly telemetryCaptures = new WeakMap<SpawnedSessionProcess, AssistantTelemetryCapture>();
   private readonly activeReasoning = new WeakMap<SpawnedSessionProcess, boolean>();
+  private readonly reportedToolCallIds = new WeakMap<SpawnedSessionProcess, Set<string>>();
 
   constructor(dependencies: PiRpcSessionRunnerDependencies = {}) {
     this.spawnProcess = dependencies.spawnProcess ?? defaultSpawnProcess;
     this.setTimer = dependencies.setTimer ?? ((callback, delay) => setTimeout(callback, delay));
     this.clearTimer = dependencies.clearTimer ?? ((timer) => clearTimeout(timer as NodeJS.Timeout));
     this.fileExists = dependencies.fileExists ?? existsSync;
+    this.now = dependencies.now ?? Date.now;
   }
 
   open(options: SessionOpenOptions): Promise<RunningSubagentSession> {
@@ -313,6 +325,7 @@ export class PiRpcSessionRunner implements SessionRunner {
     this.subscribers.set(child, new Set());
     this.outputCaptures.set(child, { text: "", originalBytes: 0, exhausted: false, previewPublished: false });
     this.telemetryCaptures.set(child, { usage: emptyUsage() });
+    this.reportedToolCallIds.set(child, new Set());
     let exited = false;
     let closeTimer: unknown;
     let closePromise: Promise<void> | undefined;
@@ -336,6 +349,7 @@ export class PiRpcSessionRunner implements SessionRunner {
       this.outputCaptures.delete(child);
       this.telemetryCaptures.delete(child);
       this.activeReasoning.delete(child);
+      this.reportedToolCallIds.delete(child);
     };
     const rejectPendingCommands = (error: Error) => {
       const pendingCommands = this.pendingCommands.get(child);
@@ -486,6 +500,14 @@ export class PiRpcSessionRunner implements SessionRunner {
     }
 
     if (event.type === "tool_execution_start" || event.type === "tool_execution_update" || event.type === "tool_execution_end") {
+      if (event.type === "tool_execution_start" && event.toolName === "subagent_report" && typeof event.toolCallId === "string" && event.toolCallId.length > 0) {
+        const report = normalizeReport(event.args);
+        const reportedToolCallIds = this.reportedToolCallIds.get(child);
+        if (report && reportedToolCallIds && !reportedToolCallIds.has(event.toolCallId)) {
+          reportedToolCallIds.add(event.toolCallId);
+          this.emit(child, { type: "report", reportId: event.toolCallId, ...report, timestamp: this.now() });
+        }
+      }
       const toolName = typeof event.toolName === "string" && SAFE_TOOL_NAMES.has(event.toolName) ? event.toolName : "tool";
       const action = event.type === "tool_execution_start" ? "Started" : event.type === "tool_execution_update" ? "Updated" : "Completed";
       this.emitProgress(child, `${action} ${toolName}`);
@@ -552,7 +574,7 @@ export class PiRpcSessionRunner implements SessionRunner {
   }
 
   private emitProgress(child: SpawnedSessionProcess, text: string): void {
-    this.emit(child, { type: "progress", text, timestamp: Date.now() });
+    this.emit(child, { type: "progress", text, timestamp: this.now() });
   }
 
   private emit(child: SpawnedSessionProcess, event: SessionEvent): void {

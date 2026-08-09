@@ -7,7 +7,7 @@ import test from "node:test";
 import { resolveLaunchOptions } from "../src/launch-options.ts";
 import { getChildLaunchToolAllowlist } from "../src/profile-capabilities.ts";
 import { PiRpcSessionRunner, type SessionOpenOptions } from "../src/session-runner.ts";
-import type { AgentProfile } from "../src/types.ts";
+import { REPORT_MAX_BYTES, type AgentProfile } from "../src/types.ts";
 
 class FakeChildProcess extends EventEmitter {
   command?: string;
@@ -1056,6 +1056,95 @@ test("activity labels use only safe tool names and redact reasoning, arguments, 
     ],
   );
   assert.doesNotMatch(JSON.stringify(events), /PRIVATE_|\/private\//u);
+});
+
+test("structured reports normalize progress and help requests with a bounded message", async () => {
+  const child = new FakeChildProcess();
+  const session = await openReadySession(child, { now: () => 1_234 });
+  const events: unknown[] = [];
+  session.subscribe((event) => events.push(event));
+
+  child.stdout.emit("data", Buffer.from(`${JSON.stringify({
+    type: "tool_execution_start",
+    toolCallId: "progress-call",
+    toolName: "subagent_report",
+    args: { kind: "progress", message: "checkpoint reached" },
+  })}\n${JSON.stringify({
+    type: "tool_execution_start",
+    toolCallId: "help-call",
+    toolName: "subagent_report",
+    args: { kind: "help_request", message: "😀".repeat(1_025) },
+  })}\n`));
+
+  assert.deepEqual(
+    events.filter((event): event is { type: "report"; reportId: string; kind: string; message: string; timestamp: number } =>
+      event !== null && typeof event === "object" && (event as { type?: unknown }).type === "report",
+    ),
+    [
+      { type: "report", reportId: "progress-call", kind: "progress", message: "checkpoint reached", timestamp: 1_234 },
+      { type: "report", reportId: "help-call", kind: "help_request", message: "😀".repeat(1_024), timestamp: 1_234 },
+    ],
+  );
+  assert.equal(Buffer.byteLength("😀".repeat(1_024), "utf8"), REPORT_MAX_BYTES);
+});
+
+test("structured reports ignore invalid payloads and unrelated tools", async () => {
+  const child = new FakeChildProcess();
+  const session = await openReadySession(child, { now: () => 1 });
+  const events: unknown[] = [];
+  session.subscribe((event) => events.push(event));
+
+  const starts = [
+    { toolName: "subagent_report", args: { kind: "progress", message: "hidden" } },
+    { toolCallId: "raw-args", toolName: "subagent_report", args: "PRIVATE_RAW_STRING" },
+    { toolCallId: "missing-message", toolName: "subagent_report", args: { kind: "progress" } },
+    { toolCallId: "empty-message", toolName: "subagent_report", args: { kind: "progress", message: "" } },
+    { toolCallId: "invalid-kind", toolName: "subagent_report", args: { kind: "status", message: "hidden" } },
+    { toolCallId: "extra-field", toolName: "subagent_report", args: { kind: "progress", message: "hidden", extra: true } },
+    { toolCallId: "unrelated", toolName: "read", args: { kind: "progress", message: "PRIVATE_UNRELATED_TOOL_ARGS" } },
+    { toolCallId: "valid", toolName: "subagent_report", args: { kind: "progress", message: "visible" } },
+  ];
+  child.stdout.emit("data", Buffer.from(starts.map((start) => JSON.stringify({ type: "tool_execution_start", ...start })).join("\n") + "\n"));
+
+  assert.deepEqual(events.filter((event) => (event as { type?: unknown }).type === "report"), [
+    { type: "report", reportId: "valid", kind: "progress", message: "visible", timestamp: 1 },
+  ]);
+  assert.doesNotMatch(JSON.stringify(events), /PRIVATE_/u);
+});
+
+test("structured reports deduplicate matching Pi tool-call IDs per child", async () => {
+  const firstChild = new FakeChildProcess();
+  const secondChild = new FakeChildProcess();
+  const children = [firstChild, secondChild];
+  const runner = new PiRpcSessionRunner({
+    spawnProcess: () => {
+      const child = children.shift();
+      assert.ok(child, "runner must not open more children than supplied");
+      return child;
+    },
+    now: () => 9,
+  });
+  const firstOpening = runner.open(openOptions({ profile: profile({ systemPrompt: "" }) }));
+  firstChild.stdout.emit("data", Buffer.from('{"id":"readiness","type":"response","command":"get_state","success":true}\n'));
+  const firstSession = await firstOpening;
+  const secondOpening = runner.open(openOptions({ profile: profile({ systemPrompt: "" }) }));
+  secondChild.stdout.emit("data", Buffer.from('{"id":"readiness","type":"response","command":"get_state","success":true}\n'));
+  const secondSession = await secondOpening;
+  const firstEvents: unknown[] = [];
+  const secondEvents: unknown[] = [];
+  firstSession.subscribe((event) => firstEvents.push(event));
+  secondSession.subscribe((event) => secondEvents.push(event));
+
+  const report = { type: "tool_execution_start", toolCallId: "same-call", toolName: "subagent_report", args: { kind: "progress", message: "first" } };
+  firstChild.stdout.emit("data", Buffer.from(`${JSON.stringify(report)}\n${JSON.stringify({ ...report, args: { kind: "help_request", message: "duplicate" } })}\n${JSON.stringify({ ...report, type: "tool_execution_end" })}\n`));
+  secondChild.stdout.emit("data", Buffer.from(`${JSON.stringify(report)}\n`));
+
+  assert.deepEqual(firstEvents.filter((event) => (event as { type?: unknown }).type === "report"), [
+    { type: "report", reportId: "same-call", kind: "progress", message: "first", timestamp: 9 },
+  ]);
+  assert.deepEqual(secondEvents.filter((event) => (event as { type?: unknown }).type === "report"), [
+    { type: "report", reportId: "same-call", kind: "progress", message: "first", timestamp: 9 },
+  ]);
 });
 
 test("activity progress preserves chunk order and isolates throwing listeners and children", async () => {
