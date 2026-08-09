@@ -52,11 +52,15 @@ test("open session assigns job-compatible increasing IDs and resolves launch opt
 const flush = (): Promise<void> => new Promise((resolve) => setImmediate(resolve));
 
 class PromptFailingSession extends ControlledSession {
-  constructor(private readonly promptError?: Error) {
+  constructor(
+    private readonly promptError?: Error,
+    private readonly prompted?: string[],
+  ) {
     super();
   }
 
   override async prompt(message: string): Promise<void> {
+    this.prompted?.push(message);
     await super.prompt(message);
     if (this.promptError) throw this.promptError;
   }
@@ -65,12 +69,35 @@ class PromptFailingSession extends ControlledSession {
 class PromptFailingRunner implements SessionRunner {
   readonly sessions: PromptFailingSession[] = [];
 
-  constructor(private readonly failedSessionIndexes: readonly number[]) {}
+  constructor(
+    private readonly failedSessionIndexes: readonly number[],
+    private readonly prompted?: string[],
+  ) {}
 
   async open(_options: SessionOpenOptions): Promise<PromptFailingSession> {
     const session = new PromptFailingSession(
       this.failedSessionIndexes.includes(this.sessions.length) ? new Error("child rejected prompt") : undefined,
+      this.prompted,
     );
+    this.sessions.push(session);
+    return session;
+  }
+}
+
+class PromptFailOnceSession extends ControlledSession {
+  private promptCount = 0;
+
+  override async prompt(message: string): Promise<void> {
+    await super.prompt(message);
+    if (this.promptCount++ === 0) throw new Error("first generation rejected");
+  }
+}
+
+class PromptFailOnceRunner implements SessionRunner {
+  readonly sessions: PromptFailOnceSession[] = [];
+
+  async open(_options: SessionOpenOptions): Promise<PromptFailOnceSession> {
+    const session = new PromptFailOnceSession();
     this.sessions.push(session);
     return session;
   }
@@ -309,6 +336,59 @@ test("follow-up starts the next numbered generation only after its result barrie
   assert.equal(manager.get("job-1")?.generation.number, 2);
   assert.equal(manager.get("job-1")?.generation.state, "running");
   assert.deepEqual(runner.sessions[0]?.prompts, ["Task 1", "Review the error path next"]);
+});
+
+test("eligible follow-ups behind a ready result barrier start in FIFO order", async () => {
+  const prompted: string[] = [];
+  const runner = new PromptFailingRunner([1, 2], prompted);
+  const manager = new SubagentManager({ runner });
+
+  await manager.enqueue(requests(3), profiles, defaults);
+  await flush();
+  await manager.send("job-1", "Blocked follow-up");
+  await manager.send("job-2", "Second follow-up");
+  await manager.send("job-3", "Third follow-up");
+  runner.sessions[0]?.emit({
+    type: "settled",
+    result: {
+      output: "first result",
+      stderr: "",
+      usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0, turns: 1 },
+      malformedEventCount: 0,
+    },
+  });
+  await flush();
+
+  assert.equal(manager.get("job-1")?.generation.resultState, "ready");
+  assert.deepEqual(prompted.slice(-2), ["Second follow-up", "Third follow-up"]);
+  assert.deepEqual(runner.sessions[1]?.prompts, ["Task 2", "Second follow-up"]);
+  assert.deepEqual(runner.sessions[2]?.prompts, ["Task 3", "Third follow-up"]);
+});
+
+test("follow-up after a prompt failure clears the prior error for its next generation", async () => {
+  const runner = new PromptFailOnceRunner();
+  const manager = new SubagentManager({ runner });
+
+  await manager.enqueue(requests(1), profiles, defaults);
+  await flush();
+  assert.equal(manager.get("job-1")?.errorMessage, "first generation rejected");
+
+  await manager.send("job-1", "Try again");
+  await flush();
+  runner.sessions[0]?.emit({
+    type: "settled",
+    result: {
+      output: "second result",
+      stderr: "",
+      usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0, turns: 1 },
+      malformedEventCount: 0,
+    },
+  });
+
+  assert.equal(manager.get("job-1")?.generation.number, 2);
+  assert.equal(manager.get("job-1")?.generation.state, "completed");
+  assert.equal(manager.get("job-1")?.errorMessage, undefined);
+  assert.deepEqual(runner.sessions[0]?.prompts, ["Task 1", "Try again"]);
 });
 
 test("follow-up retains only one queued prompt", async () => {

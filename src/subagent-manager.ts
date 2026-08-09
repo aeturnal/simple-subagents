@@ -200,20 +200,19 @@ export class SubagentManager {
   }
 
   private scheduleEligibleFollowUps(): void {
-    for (;;) {
-      const id = this.followUpQueue[0];
-      if (!id) return;
+    const queuedIds = this.followUpQueue.splice(0);
+    for (const id of queuedIds) {
       const entry = this.sessions.get(id);
-      if (!entry || entry.queuedFollowUp === undefined || entry.session.state !== "open") {
-        this.followUpQueue.shift();
-        continue;
-      }
+      if (!entry || entry.queuedFollowUp === undefined || entry.session.state !== "open") continue;
 
       const generation = entry.session.generation;
       if (
         generation.resultState === "ready"
         || (generation.state !== "completed" && generation.state !== "failed" && generation.state !== "cancelled")
-      ) return;
+      ) {
+        this.followUpQueue.push(id);
+        continue;
+      }
 
       entry.session.generation = {
         number: generation.number + 1,
@@ -221,9 +220,9 @@ export class SubagentManager {
         resultState: "none",
         createdAt: this.now(),
       };
+      entry.session.errorMessage = undefined;
       entry.generationPrompt = entry.queuedFollowUp;
       entry.queuedFollowUp = undefined;
-      this.followUpQueue.shift();
       this.readyQueue.push(id);
     }
   }
