@@ -1517,6 +1517,52 @@ test("progress inbox returns unread reports once without changing work state", a
   assert.equal(manager.get("job-2")?.generation.state, "running");
 });
 
+test("bounded inbox reads remove only a complete oldest global prefix", async () => {
+  const runner = new ControlledSessionRunner();
+  const manager = new SubagentManager({ runner });
+
+  await manager.enqueue(requests(2), profiles, defaults);
+  runner.sessions[1]?.emit({
+    type: "report",
+    reportId: "second",
+    kind: "progress",
+    message: "b".repeat(REPORT_MAX_BYTES),
+    timestamp: 20,
+  });
+  runner.sessions[0]?.emit({
+    type: "report",
+    reportId: "oldest",
+    kind: "progress",
+    message: "a".repeat(REPORT_MAX_BYTES),
+    timestamp: 10,
+  });
+  runner.sessions[0]?.emit({
+    type: "report",
+    reportId: "third",
+    kind: "progress",
+    message: "third",
+    timestamp: 30,
+  });
+
+  const first = manager.readInbox(undefined, { maxReports: 64, maxMessageBytes: REPORT_MAX_BYTES });
+
+  assert.deepEqual(first.map((report) => report.reportId), ["oldest"]);
+  assert.equal(Buffer.byteLength(first[0]?.message ?? "", "utf8"), REPORT_MAX_BYTES);
+  assert.deepEqual(manager.get("job-1")?.reports.map((report) => report.reportId), ["third"]);
+  assert.equal(manager.get("job-1")?.reportBytes, Buffer.byteLength("third", "utf8"));
+  assert.deepEqual(manager.get("job-2")?.reports.map((report) => report.reportId), ["second"]);
+  assert.equal(manager.get("job-2")?.reportBytes, REPORT_MAX_BYTES);
+  assert.deepEqual(manager.list().map((session) => session.omittedReports), [0, 0]);
+
+  const second = manager.readInbox(undefined, { maxReports: 1, maxMessageBytes: 40 * 1024 });
+
+  assert.deepEqual(second.map((report) => report.reportId), ["second"]);
+  assert.deepEqual(manager.get("job-1")?.reports.map((report) => report.reportId), ["third"]);
+  assert.equal(manager.get("job-1")?.reportBytes, Buffer.byteLength("third", "utf8"));
+  assert.equal(manager.get("job-2")?.reportBytes, 0);
+  assert.deepEqual(manager.list().map((session) => session.omittedReports), [0, 0]);
+});
+
 test("progress inbox report bounds truncate messages, deduplicate IDs, and evict oldest reports", async () => {
   const runner = new ControlledSessionRunner();
   const manager = new SubagentManager({ runner });

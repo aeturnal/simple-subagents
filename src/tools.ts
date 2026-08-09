@@ -37,6 +37,9 @@ import {
 } from "./types.js";
 
 const MODEL_PATTERN = "^(?!\\s)(?![\\s\\S]*\\s$)[^\\u0000-\\u001f\\u007f-\\u009f]+$";
+const INBOX_REPORT_LIMIT = 64;
+const INBOX_MESSAGE_MAX_BYTES = 40 * 1024;
+const INBOX_METADATA_MAX_BYTES = 24;
 
 const StartTaskFields = {
   task: Type.String({ minLength: 1 }),
@@ -125,6 +128,9 @@ export interface PublicInboxReport {
   generation: number;
   kind: "progress" | "help_request";
   timestamp: number;
+}
+
+interface DisplayInboxReport extends PublicInboxReport {
   message: string;
 }
 
@@ -299,24 +305,24 @@ const detailJobsForStatuses = (
   });
 };
 
-const toPublicInboxReport = (report: SubagentReport): PublicInboxReport => ({
-  id: boundedPreview(report.reportId),
-  session: boundedPreview(report.sessionId),
+const toDisplayInboxReport = (report: SubagentReport): DisplayInboxReport => ({
+  id: boundedPreview(report.reportId, INBOX_METADATA_MAX_BYTES, INBOX_METADATA_MAX_BYTES),
+  session: boundedPreview(report.sessionId, INBOX_METADATA_MAX_BYTES, INBOX_METADATA_MAX_BYTES),
   generation: report.generation,
   kind: report.kind === "help_request" ? "help_request" : "progress",
   timestamp: report.timestamp,
-  message: truncateUtf8(sanitizeTerminalText(report.message), REPORT_MAX_BYTES).text,
+  message: truncateUtf8(sanitizeTerminalText(report.message.replace(/\t/gu, " ")), REPORT_MAX_BYTES).text,
 });
 
 const inboxOmissions = (sessions: readonly SubagentSessionSnapshot[]): InboxOmission[] =>
   sessions.map((session) => ({
-    session: boundedPreview(session.id),
+    session: boundedPreview(session.id, INBOX_METADATA_MAX_BYTES, INBOX_METADATA_MAX_BYTES),
     omittedReports: Math.max(0, session.omittedReports),
   }));
 
-const formatInboxReport = (report: PublicInboxReport): string => [
-  `- ${report.id} · Session: ${report.session} · Generation: ${report.generation} · Kind: ${report.kind} · Timestamp: ${report.timestamp}`,
-  `  ${report.message.replace(/\n/gu, "\n  ")}`,
+const formatInboxReport = (report: DisplayInboxReport): string => [
+  `- ${report.id} · ${report.session} · gen ${report.generation} · ${report.kind} · ${report.timestamp}`,
+  `  ${report.message}`,
 ].join("\n");
 
 const formatInboxOmissions = (omissions: readonly InboxOmission[]): string[] =>
@@ -324,28 +330,30 @@ const formatInboxOmissions = (omissions: readonly InboxOmission[]): string[] =>
     .map((omission) => `Reports omitted: ${omission.session} (${omission.omittedReports}).`);
 
 export async function readInbox(input: InboxInput, services: ToolServices): Promise<ToolResponse & { details: ToolDetails }> {
-  const selected = input.id === undefined
-    ? services.manager.list()
-    : [services.manager.get(input.id)].filter((session): session is SubagentSessionSnapshot => session !== undefined);
-  const omittedReports = inboxOmissions(selected);
-  let reports: SubagentReport[];
-  try {
-    reports = services.manager.readInbox(input.id);
-  } catch (error) {
-    if (error instanceof Error && error.message.startsWith("Unknown subagent session: ")) {
-      const diagnostic = `Unknown job: ${boundedPreview(input.id ?? "")}`;
+  let selected: readonly SubagentSessionSnapshot[];
+  if (input.id === undefined) {
+    selected = services.manager.list();
+  } else {
+    const session = services.manager.get(input.id);
+    if (!session) {
+      const diagnostic = `Unknown job: ${boundedPreview(input.id)}`;
       return {
         content: [{ type: "text", text: diagnostic }],
         details: { jobs: [], diagnostics: [diagnostic], operation: "inbox", inboxReports: [], omittedReports: [] },
       };
     }
-    throw error;
+    selected = [session];
   }
 
-  const inboxReports = reports.map(toPublicInboxReport);
+  const omittedReports = inboxOmissions(selected);
+  const displayedReports = services.manager.readInbox(input.id, {
+    maxReports: INBOX_REPORT_LIMIT,
+    maxMessageBytes: INBOX_MESSAGE_MAX_BYTES,
+  }).map(toDisplayInboxReport);
+  const inboxReports = displayedReports.map(({ message: _message, ...report }) => report);
   const omissions = formatInboxOmissions(omittedReports);
-  const content = inboxReports.length > 0
-    ? ["Unread subagent reports:", ...inboxReports.map(formatInboxReport), ...omissions].join("\n")
+  const content = displayedReports.length > 0
+    ? ["Unread subagent reports:", ...displayedReports.map(formatInboxReport), ...omissions].join("\n")
     : ["No unread subagent reports.", ...omissions].join("\n");
   return {
     content: [{ type: "text", text: content }],
@@ -568,8 +576,8 @@ const renderInboxResult = (
     ...omissions,
     ...result.details.diagnostics,
   ].join("\n");
-  const detail = reports.length > 0 ? ["Unread subagent reports:", ...reports.map(formatInboxReport)].join("\n") : "";
-  return theme.fg("muted", expanded ? [compact, detail].filter(Boolean).join("\n\n") : compact);
+  const detail = result.content.find((part) => part.type === "text")?.text ?? compact;
+  return theme.fg("muted", expanded ? detail : compact);
 };
 
 const renderToolResult = (result: ToolResponse, expanded: boolean, theme: { fg(color: string, text: string): string }): string => {
@@ -634,7 +642,7 @@ export function registerSubagentTools(
   pi.registerTool({
     name: "subagent_inbox",
     label: "Subagent Inbox",
-    description: "Read and clear unread progress and help reports from one job or all jobs. Report text is shown to the parent model and terminal after terminal-control stripping and the manager's 4 KiB per-report bound. This does not change job work, results, or session lifecycle.",
+    description: "Read and clear unread progress and help reports from one job or all jobs, with a 50 KiB aggregate cap including report headers. Report text is shown to the parent model and terminal after terminal-control stripping and the manager's 4 KiB per-report bound. Reports beyond the aggregate count or byte limits are returned by later reads; remaining reports stay unread. This does not change job work, results, or session lifecycle.",
     parameters: InboxParams,
     execute: async (_id, input) => readInbox(input, services),
     renderCall: (input, theme) => new Text(theme.fg("toolTitle", input.id ? `subagent_inbox ${boundedPreview(input.id)}` : "subagent_inbox"), 0, 0),

@@ -471,14 +471,14 @@ test("subagent_inbox reads one session's reports oldest first and then clears th
 
   assert.equal(text(result), [
     "Unread subagent reports:",
-    "- help · Session: job-1 · Generation: 1 · Kind: help_request · Timestamp: 10",
+    "- help · job-1 · gen 1 · help_request · 10",
     "  need help",
-    "- progress · Session: job-1 · Generation: 1 · Kind: progress · Timestamp: 20",
+    "- progress · job-1 · gen 1 · progress · 20",
     "  first progress",
   ].join("\n"));
   assert.deepEqual(result.details.inboxReports, [
-    { id: "help", session: "job-1", generation: 1, kind: "help_request", timestamp: 10, message: "need help" },
-    { id: "progress", session: "job-1", generation: 1, kind: "progress", timestamp: 20, message: "first progress" },
+    { id: "help", session: "job-1", generation: 1, kind: "help_request", timestamp: 10 },
+    { id: "progress", session: "job-1", generation: 1, kind: "progress", timestamp: 20 },
   ]);
   assert.deepEqual(result.details.omittedReports, [{ session: "job-1", omittedReports: 0 }]);
   assert.deepEqual(services.manager.get("job-1")?.reports, []);
@@ -547,7 +547,7 @@ test("subagent_inbox reads once and returns a safe diagnostic for an unknown ID"
 
   const result = await readInbox({ id: "missing\n\u001b[2J" }, services);
 
-  assert.equal(reads, 1);
+  assert.equal(reads, 0);
   assert.equal(text(result), "Unknown job: missing");
   assert.deepEqual(result.details.inboxReports, []);
   assert.deepEqual(result.details.omittedReports, []);
@@ -575,12 +575,93 @@ test("subagent_inbox has a strict boundary and retains only sanitized bounded di
   const displayed = result.details.inboxReports[0];
 
   assert.ok(displayed);
-  assert.ok(Buffer.byteLength(displayed.message, "utf8") <= REPORT_MAX_BYTES);
-  assert.doesNotMatch(JSON.stringify(result.details), /PRIVATE_TASK|PRIVATE_PROFILE_PROMPT|\u001b/u);
+  assert.equal("message" in displayed, false);
+  assert.ok(Buffer.byteLength(text(result), "utf8") <= 50 * 1024);
+  assert.doesNotMatch(JSON.stringify(result.details), /visible|PRIVATE_TASK|PRIVATE_PROFILE_PROMPT|\u001b/u);
   assert.match(text(result), /visible/);
   assert.match(rendered, /visible/);
+  assert.ok(Buffer.byteLength(rendered, "utf8") <= 50 * 1024);
   assert.doesNotMatch(rendered, /\u001b/u);
   assert.doesNotMatch(inbox.renderCall({ id: "job-1\u001b[2J" }, { fg: (_color: string, value: string) => value }).render(160).join("\n"), /\u001b/u);
+});
+
+test("subagent_inbox bounds aggregate output for eight full inboxes and many reports", async () => {
+  const pi = new FakePi();
+  const { services, runner } = createServices();
+  registerSubagentTools(pi as never, services);
+  const inbox = pi.tools.get("subagent_inbox");
+  assert.ok(inbox);
+
+  await startJobs({ tasks: Array.from({ length: 8 }, (_, index) => ({ task: `task-${index}` })) }, services, {} as never);
+  const fillSessions = (start: number, end: number): void => {
+    for (let sessionIndex = start; sessionIndex < end; sessionIndex += 1) {
+      for (let reportIndex = 0; reportIndex < 13; reportIndex += 1) {
+        runner.sessions[sessionIndex]?.emit({
+          type: "report",
+          reportId: `full-${sessionIndex}-${reportIndex}`,
+          kind: "progress",
+          message: String(sessionIndex).repeat(REPORT_MAX_BYTES),
+          timestamp: sessionIndex * 100 + reportIndex,
+        });
+      }
+    }
+  };
+  fillSessions(0, 4);
+  for (let sessionIndex = 0; sessionIndex < 4; sessionIndex += 1) settle(runner, sessionIndex);
+  await flush();
+  fillSessions(4, 8);
+
+  const full = await inbox.execute("full", {}, undefined, undefined, {} as never);
+
+  assert.equal(full.details.inboxReports.length, 10);
+  assert.ok(Buffer.byteLength(text(full), "utf8") <= 50 * 1024);
+  assert.equal(services.manager.list().reduce((count, session) => count + session.reports.length, 0), 86);
+  assert.deepEqual(services.manager.list().map((session) => session.omittedReports), Array(8).fill(1));
+  assert.ok(services.manager.list().every((session) =>
+    session.reportBytes === session.reports.reduce((bytes, report) => bytes + Buffer.byteLength(report.message, "utf8"), 0)));
+
+  services.manager.readInbox();
+  for (let reportIndex = 0; reportIndex < 80; reportIndex += 1) {
+    runner.sessions[4 + (reportIndex % 4)]?.emit({
+      type: "report",
+      reportId: `many-${reportIndex}-${"id".repeat(300)}`,
+      kind: "progress",
+      message: `${reportIndex.toString().padStart(2, "0")}:${"x".repeat(637)}`,
+      timestamp: 1_000 + reportIndex,
+    });
+  }
+
+  const many = await inbox.execute("many", {}, undefined, undefined, {} as never);
+  const expanded = inbox.renderResult(
+    many,
+    { expanded: true },
+    { fg: (_color: string, value: string) => value },
+  ).render(160).map((line: string) => line.trimEnd()).join("\n");
+
+  assert.equal(many.details.inboxReports.length, 64);
+  assert.ok(Buffer.byteLength(text(many), "utf8") <= 50 * 1024);
+  assert.ok(Buffer.byteLength(expanded, "utf8") <= 50 * 1024, `expanded inbox is ${Buffer.byteLength(expanded, "utf8")} bytes`);
+  assert.equal("message" in many.details.inboxReports[0], false);
+  assert.doesNotMatch(JSON.stringify(many.details), /x{100}/u);
+  assert.equal(services.manager.list().reduce((count, session) => count + session.reports.length, 0), 16);
+  assert.deepEqual(services.manager.list().map((session) => session.omittedReports), Array(8).fill(1));
+
+  services.manager.readInbox();
+  for (let reportIndex = 0; reportIndex < 80; reportIndex += 1) {
+    runner.sessions[4 + (reportIndex % 4)]?.emit({
+      type: "report",
+      reportId: `tiny-${reportIndex}-${"id".repeat(300)}`,
+      kind: "progress",
+      message: "x",
+      timestamp: 2_000 + reportIndex,
+    });
+  }
+  const tiny = await inbox.execute("tiny", {}, undefined, undefined, {} as never);
+
+  assert.equal(tiny.details.inboxReports.length, 64);
+  assert.ok(Buffer.byteLength(text(tiny), "utf8") <= 50 * 1024);
+  assert.equal(services.manager.list().reduce((count, session) => count + session.reports.length, 0), 16);
+  assert.deepEqual(services.manager.list().map((session) => session.omittedReports), Array(8).fill(1));
 });
 
 test("wait schema bounds IDs, condition, and timeout", () => {
@@ -1301,6 +1382,8 @@ test("registered tools expose strict schema boundaries and required guidance", (
   assert.equal(pi.tools.get("subagent_inbox")?.parameters, InboxParams);
   const inboxDescription = pi.tools.get("subagent_inbox")?.description ?? "";
   assert.match(inboxDescription, /read and clear unread progress and help reports/i);
+  assert.match(inboxDescription, /50 KiB aggregate cap/i);
+  assert.match(inboxDescription, /remaining reports stay unread/i);
   assert.match(inboxDescription, /does not change job work, results, or session lifecycle/i);
   assert.ok(pi.tools.get("subagent_wait"));
   assert.equal(pi.tools.get("subagent_wait")?.parameters, WaitParams);

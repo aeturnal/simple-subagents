@@ -57,6 +57,11 @@ export interface WaitForOptions {
   signal?: AbortSignal;
 }
 
+export interface ReadInboxLimits {
+  maxReports?: number;
+  maxMessageBytes?: number;
+}
+
 export class SubagentManager {
   private readonly runner: SessionRunner;
   private readonly now: () => number;
@@ -148,22 +153,42 @@ export class SubagentManager {
     return entry ? this.snapshot(entry) : undefined;
   }
 
-  readInbox(id?: string): SubagentReport[] {
+  readInbox(id?: string, limits?: ReadInboxLimits): SubagentReport[] {
     const entries = id === undefined ? [...this.sessions.values()] : [this.requireSession(id)];
-    const reports = entries.flatMap((entry, sessionIndex) =>
-      entry.session.reports.map((report, reportIndex) => ({ report, sessionIndex, reportIndex })),
+    const candidates = entries.flatMap((entry, sessionIndex) =>
+      entry.session.reports.map((report, reportIndex) => ({ entry, report, sessionIndex, reportIndex })),
     ).sort((left, right) =>
       left.report.timestamp - right.report.timestamp
       || left.sessionIndex - right.sessionIndex
       || left.reportIndex - right.reportIndex,
-    ).map(({ report }) => structuredClone(report));
-
-    for (const entry of entries) {
-      entry.session.reports = [];
-      entry.session.reportBytes = 0;
+    );
+    const maxReports = limits?.maxReports ?? Number.POSITIVE_INFINITY;
+    const maxMessageBytes = limits?.maxMessageBytes ?? Number.POSITIVE_INFINITY;
+    const selected: typeof candidates = [];
+    let selectedMessageBytes = 0;
+    for (const candidate of candidates) {
+      if (selected.length >= maxReports) break;
+      const messageBytes = Buffer.byteLength(candidate.report.message, "utf8");
+      if (selectedMessageBytes + messageBytes > maxMessageBytes) break;
+      selected.push(candidate);
+      selectedMessageBytes += messageBytes;
     }
-    if (reports.length > 0) this.notify();
-    return reports;
+
+    const selectedByEntry = new Map<InternalSession, Set<SubagentReport>>();
+    for (const { entry, report } of selected) {
+      const reports = selectedByEntry.get(entry) ?? new Set<SubagentReport>();
+      reports.add(report);
+      selectedByEntry.set(entry, reports);
+    }
+    for (const [entry, reports] of selectedByEntry) {
+      entry.session.reports = entry.session.reports.filter((report) => !reports.has(report));
+      entry.session.reportBytes = entry.session.reports.reduce(
+        (bytes, report) => bytes + Buffer.byteLength(report.message, "utf8"),
+        0,
+      );
+    }
+    if (selected.length > 0) this.notify();
+    return selected.map(({ report }) => structuredClone(report));
   }
 
   close(id: string): Promise<SubagentSessionSnapshot> {
