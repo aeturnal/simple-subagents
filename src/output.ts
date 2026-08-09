@@ -52,12 +52,16 @@ type LaunchSelection = {
   launchThinkingSource?: LaunchThinkingSource;
 };
 
+const thinkingSourceLabel = (source?: LaunchThinkingSource): string => {
+  if (source === "job") return "job override";
+  if (source === "profile") return "profile";
+  if (source === "parent") return "parent session";
+  return "model or Pi default";
+};
+
 const thinkingSelection = (job: LaunchSelection): string | undefined => {
   if (job.launchThinkingLevel) {
-    const source = job.launchThinkingSource === "job" ? "job override"
-      : job.launchThinkingSource === "profile" ? "profile"
-        : job.launchThinkingSource === "parent" ? "parent session"
-          : "model or Pi default";
+    const source = thinkingSourceLabel(job.launchThinkingSource);
     const level = boundedMetadataLine(job.launchThinkingLevel);
     return level ? `${level} (${source})` : source;
   }
