@@ -7,6 +7,7 @@ import { fileURLToPath } from "node:url";
 import type { LaunchOptions } from "./launch-options.js";
 import { getChildLaunchToolAllowlist } from "./profile-capabilities.js";
 import { CAPTURED_TEXT_MAX_BYTES, truncateUtf8 } from "./output.js";
+import { BoundedReportIds, normalizeReportId } from "./report-tracking.js";
 import { REPORT_MAX_BYTES, type AccessMode, type AgentProfile, type ReportKind, type TextTruncation, type UsageStats } from "./types.js";
 
 const SESSION_READINESS_TIMEOUT_MS = 10_000;
@@ -19,6 +20,7 @@ type ChildCommand = "prompt" | "steer" | "abort";
 
 interface PendingCommand {
   command: ChildCommand;
+  startsNewGeneration?: boolean;
   timer: unknown;
   resolve: () => void;
   reject: (error: Error) => void;
@@ -125,7 +127,7 @@ export type SessionEvent =
   | { type: "settled"; result: SessionResult };
 
 export interface RunningSubagentSession {
-  prompt(message: string): Promise<void>;
+  prompt(message: string, startsNewGeneration?: boolean): Promise<void>;
   steer(message: string): Promise<void>;
   abort(): Promise<void>;
   close(): Promise<void>;
@@ -228,7 +230,7 @@ export class PiRpcSessionRunner implements SessionRunner {
   private readonly telemetryCaptures = new WeakMap<SpawnedSessionProcess, AssistantTelemetryCapture>();
   private readonly generationCaptures = new WeakMap<SpawnedSessionProcess, GenerationCapture>();
   private readonly activeReasoning = new WeakMap<SpawnedSessionProcess, boolean>();
-  private readonly reportedToolCallIds = new WeakMap<SpawnedSessionProcess, Set<string>>();
+  private readonly reportedToolCallIds = new WeakMap<SpawnedSessionProcess, BoundedReportIds>();
 
   constructor(dependencies: PiRpcSessionRunnerDependencies = {}) {
     this.spawnProcess = dependencies.spawnProcess ?? defaultSpawnProcess;
@@ -421,7 +423,7 @@ export class PiRpcSessionRunner implements SessionRunner {
     this.outputCaptures.set(child, { text: "", originalBytes: 0, exhausted: false, previewPublished: false });
     this.telemetryCaptures.set(child, { usage: emptyUsage() });
     this.generationCaptures.set(child, this.emptyGenerationCapture());
-    this.reportedToolCallIds.set(child, new Set());
+    this.reportedToolCallIds.set(child, new BoundedReportIds());
     let exited = false;
     let closeTimer: unknown;
     let closePromise: Promise<void> | undefined;
@@ -577,7 +579,7 @@ export class PiRpcSessionRunner implements SessionRunner {
     child.on("close", onClose);
     child.on("error", onError);
     return {
-      prompt: (message) => this.sendCommand(child, "prompt", message),
+      prompt: (message, startsNewGeneration = true) => this.sendCommand(child, "prompt", message, startsNewGeneration),
       steer: (message) => this.sendCommand(child, "steer", message),
       abort: () => this.sendCommand(child, "abort"),
       close,
@@ -595,13 +597,18 @@ export class PiRpcSessionRunner implements SessionRunner {
     return { active: false, output: "", malformedEventCount: 0 };
   }
 
-  private beginGeneration(child: SpawnedSessionProcess, resetStderrCapture: () => void): void {
+  private beginPrompt(
+    child: SpawnedSessionProcess,
+    resetStderrCapture: () => void,
+    startsNewGeneration: boolean,
+  ): void {
     const generation = this.generationCaptures.get(child);
     if (!generation || generation.active) return;
     this.generationCaptures.set(child, { ...this.emptyGenerationCapture(), active: true });
     this.outputCaptures.set(child, { text: "", originalBytes: 0, exhausted: false, previewPublished: false });
     this.telemetryCaptures.set(child, { usage: emptyUsage() });
     this.activeReasoning.delete(child);
+    if (startsNewGeneration) this.reportedToolCallIds.get(child)?.clear();
     resetStderrCapture();
   }
 
@@ -680,9 +687,11 @@ export class PiRpcSessionRunner implements SessionRunner {
       if (event.type === "tool_execution_start" && event.toolName === "subagent_report" && typeof event.toolCallId === "string" && event.toolCallId.length > 0) {
         const report = normalizeReport(event.args);
         const reportedToolCallIds = this.reportedToolCallIds.get(child);
-        if (report && reportedToolCallIds && !reportedToolCallIds.has(event.toolCallId)) {
-          reportedToolCallIds.add(event.toolCallId);
-          this.emit(child, { type: "report", reportId: event.toolCallId, ...report, timestamp: this.now() });
+        if (report && reportedToolCallIds) {
+          const reportId = normalizeReportId(event.toolCallId);
+          if (reportedToolCallIds.add(reportId)) {
+            this.emit(child, { type: "report", reportId, ...report, timestamp: this.now() });
+          }
         }
       }
       const toolName = typeof event.toolName === "string" && SAFE_TOOL_NAMES.has(event.toolName) ? event.toolName : "tool";
@@ -779,7 +788,12 @@ export class PiRpcSessionRunner implements SessionRunner {
     }
   }
 
-  private sendCommand(child: SpawnedSessionProcess, command: ChildCommand, message?: string): Promise<void> {
+  private sendCommand(
+    child: SpawnedSessionProcess,
+    command: ChildCommand,
+    message?: string,
+    startsNewGeneration?: boolean,
+  ): Promise<void> {
     const id = `${command}-${++nextCommandId}`;
     const pendingCommands = this.pendingCommands.get(child);
     if (!pendingCommands) return Promise.reject(new Error("Child Pi RPC process has exited"));
@@ -789,7 +803,7 @@ export class PiRpcSessionRunner implements SessionRunner {
         if (!commands.delete(id)) return;
         reject(new Error(`Timed out waiting for child Pi RPC ${command} response`));
       }, SESSION_READINESS_TIMEOUT_MS);
-      commands.set(id, { command, timer, resolve, reject });
+      commands.set(id, { command, startsNewGeneration, timer, resolve, reject });
       child.stdin.write(`${JSON.stringify({ id, type: command, ...(message === undefined ? {} : { message }) })}\n`);
     });
   }
@@ -838,7 +852,9 @@ export class PiRpcSessionRunner implements SessionRunner {
     pendingCommands.delete(response.id);
     this.clearTimer(pending.timer);
     if (response.success) {
-      if (pending.command === "prompt" && resetStderrCapture) this.beginGeneration(child, resetStderrCapture);
+      if (pending.command === "prompt" && resetStderrCapture) {
+        this.beginPrompt(child, resetStderrCapture, pending.startsNewGeneration !== false);
+      }
       pending.resolve();
     } else pending.reject(new Error(typeof response.error === "string" ? response.error : `Child Pi RPC ${pending.command} was rejected`));
   }

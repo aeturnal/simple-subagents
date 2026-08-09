@@ -6,7 +6,19 @@ import { SubagentManager } from "../src/subagent-manager.js";
 import { CAPTURED_TEXT_MAX_BYTES, truncateUtf8 } from "../src/output.js";
 import { ControlledSession, ControlledSessionRunner } from "./helpers/controlled-session.ts";
 import { PiRpcSessionRunner, TrackedSessionOpenError, type SessionOpenOptions, type SessionRunner } from "../src/session-runner.ts";
-import { REPORT_INBOX_MAX_BYTES, REPORT_MAX_BYTES, type AgentProfile, type JobRequest, type SubagentSession, type UsageStats } from "../src/types.ts";
+import {
+  REPORT_DEDUPE_MAX_BYTES,
+  REPORT_DEDUPE_MAX_ITEMS,
+  REPORT_ID_MAX_BYTES,
+  REPORT_INBOX_MAX_BYTES,
+  REPORT_INBOX_MAX_ITEMS,
+  REPORT_MAX_BYTES,
+  REPORT_RECORD_FIXED_BYTES,
+  type AgentProfile,
+  type JobRequest,
+  type SubagentSession,
+  type UsageStats,
+} from "../src/types.ts";
 
 const profile: AgentProfile = {
   name: "reviewer",
@@ -24,6 +36,16 @@ const requests = (count: number): JobRequest[] =>
     agent: profile.name,
     writeAccess: false,
   }));
+
+const retainedReportBytes = (reports: readonly { sessionId: string; reportId: string; message: string }[]): number =>
+  reports.reduce(
+    (bytes, report) => bytes
+      + Buffer.byteLength(report.sessionId, "utf8")
+      + Buffer.byteLength(report.reportId, "utf8")
+      + Buffer.byteLength(report.message, "utf8")
+      + REPORT_RECORD_FIXED_BYTES,
+    0,
+  );
 
 test("open session assigns job-compatible increasing IDs and resolves launch options without prompting", async () => {
   const runner = new ControlledSessionRunner();
@@ -2014,7 +2036,7 @@ test("progress inbox returns unread reports once without changing work state", a
     { sessionId: "job-1", generation: 1, reportId: "first", kind: "progress", message: "first session", timestamp: 10 },
     { sessionId: "job-1", generation: 1, reportId: "later", kind: "progress", message: "later first session", timestamp: 20 },
   ]);
-  assert.equal(beforeRead?.reportBytes, Buffer.byteLength("first sessionlater first session", "utf8"));
+  assert.equal(beforeRead?.reportBytes, retainedReportBytes(beforeRead?.reports ?? []));
   assert.equal(beforeRead?.omittedReports, 0);
   assert.equal(beforeRead?.generation.state, "running");
   assert.deepEqual(runner.sessions[0]?.prompts, ["Task 1"]);
@@ -2078,16 +2100,16 @@ test("bounded inbox reads remove only a complete oldest global prefix", async ()
   assert.deepEqual(first.map((report) => report.reportId), ["oldest"]);
   assert.equal(Buffer.byteLength(first[0]?.message ?? "", "utf8"), REPORT_MAX_BYTES);
   assert.deepEqual(manager.get("job-1")?.reports.map((report) => report.reportId), ["third"]);
-  assert.equal(manager.get("job-1")?.reportBytes, Buffer.byteLength("third", "utf8"));
+  assert.equal(manager.get("job-1")?.reportBytes, retainedReportBytes(manager.get("job-1")?.reports ?? []));
   assert.deepEqual(manager.get("job-2")?.reports.map((report) => report.reportId), ["second"]);
-  assert.equal(manager.get("job-2")?.reportBytes, REPORT_MAX_BYTES);
+  assert.equal(manager.get("job-2")?.reportBytes, retainedReportBytes(manager.get("job-2")?.reports ?? []));
   assert.deepEqual(manager.list().map((session) => session.omittedReports), [0, 0]);
 
   const second = manager.readInbox(undefined, { maxReports: 1, maxMessageBytes: 40 * 1024 });
 
   assert.deepEqual(second.map((report) => report.reportId), ["second"]);
   assert.deepEqual(manager.get("job-1")?.reports.map((report) => report.reportId), ["third"]);
-  assert.equal(manager.get("job-1")?.reportBytes, Buffer.byteLength("third", "utf8"));
+  assert.equal(manager.get("job-1")?.reportBytes, retainedReportBytes(manager.get("job-1")?.reports ?? []));
   assert.equal(manager.get("job-2")?.reportBytes, 0);
   assert.deepEqual(manager.list().map((session) => session.omittedReports), [0, 0]);
 });
@@ -2117,12 +2139,137 @@ test("progress inbox report bounds truncate messages, deduplicate IDs, and evict
   assert.equal(session?.reports.some((report) => report.reportId === "help"), false);
   assert.equal(Buffer.byteLength(session?.reports[0]?.message ?? "", "utf8"), REPORT_MAX_BYTES);
   assert.ok(session?.reports.every((report) => Buffer.byteLength(report.message, "utf8") <= REPORT_MAX_BYTES));
-  assert.equal(session?.reportBytes, 12 * REPORT_MAX_BYTES);
-  assert.ok((session?.reportBytes ?? Infinity) <= 50 * 1024);
+  assert.equal(session?.reportBytes, retainedReportBytes(session?.reports ?? []));
+  assert.ok((session?.reportBytes ?? Infinity) <= REPORT_INBOX_MAX_BYTES);
   assert.equal(session?.omittedReports, 2);
   assert.equal(events.length, 14);
   assert.equal(session?.generation.state, "running");
   assert.equal(runner.sessions[0]?.abortCalls, 0);
+});
+
+test("tiny-report floods retain bounded full records and protect active help", async () => {
+  const runner = new ControlledSessionRunner();
+  const manager = new SubagentManager({ runner });
+  let emittedReports = 0;
+  manager.subscribeEvents((event) => {
+    if (event.type !== "report_added") return;
+    emittedReports += 1;
+    assert.ok(Buffer.byteLength(event.report.reportId, "utf8") <= REPORT_ID_MAX_BYTES);
+    assert.doesNotMatch(event.report.reportId, /[\u0000-\u001f\u007f-\u009f]/u);
+  });
+
+  await manager.enqueue(requests(1), profiles, defaults);
+  const child = runner.sessions[0];
+  assert.ok(child);
+  const hugeHelpId = `help\u001b[2J\n${"😀".repeat(100_000)}`;
+  child.emit({ type: "report", reportId: hugeHelpId, kind: "help_request", message: "h", timestamp: 1 });
+  child.emit({ type: "report", reportId: hugeHelpId, kind: "help_request", message: "duplicate", timestamp: 2 });
+  for (let index = 0; index < 3_000; index += 1) {
+    child.emit({ type: "report", reportId: `progress-${index}`, kind: "progress", message: "x", timestamp: index + 3 });
+  }
+
+  const retained = manager.get("job-1");
+  assert.ok(retained);
+  assert.ok(retained.reports.length <= REPORT_INBOX_MAX_ITEMS);
+  assert.ok(retained.reportBytes <= REPORT_INBOX_MAX_BYTES);
+  assert.ok(retained.reports.every((report) => Buffer.byteLength(report.reportId, "utf8") <= REPORT_ID_MAX_BYTES));
+  assert.doesNotMatch(JSON.stringify(retained.reports.map((report) => report.reportId)), /[\u0000-\u001f\u007f-\u009f]/u);
+  assert.equal(retained.reports.some((report) => report.kind === "help_request" && report.message === "h"), true);
+  assert.equal(retained.reports.some((report) => report.message === "duplicate"), false);
+  assert.equal(retained.omittedReports, 3_001 - retained.reports.length);
+  assert.equal(retained.reportBytes, retainedReportBytes(retained.reports));
+
+  const lastId = "progress-2999";
+  manager.readInbox("job-1");
+  assert.equal(manager.get("job-1")?.reportBytes, 0);
+  child.emit({ type: "report", reportId: lastId, kind: "progress", message: "immediate duplicate", timestamp: 4_000 });
+  assert.deepEqual(manager.get("job-1")?.reports, [], "reading must not clear generation dedupe");
+  for (let cycle = 0; cycle < 3; cycle += 1) {
+    for (let index = 0; index < 1_000; index += 1) {
+      child.emit({
+        type: "report",
+        reportId: `cycle-${cycle}-${index}`,
+        kind: "progress",
+        message: "z",
+        timestamp: 5_000 + cycle * 1_000 + index,
+      });
+    }
+    const cycleSnapshot = manager.get("job-1");
+    assert.ok(cycleSnapshot);
+    assert.ok(cycleSnapshot.reports.length <= REPORT_INBOX_MAX_ITEMS);
+    assert.ok(cycleSnapshot.reportBytes <= REPORT_INBOX_MAX_BYTES);
+    manager.readInbox("job-1");
+    assert.equal(manager.get("job-1")?.reportBytes, 0);
+    child.emit({
+      type: "report",
+      reportId: `cycle-${cycle}-999`,
+      kind: "progress",
+      message: "duplicate after read",
+      timestamp: 9_000 + cycle,
+    });
+    assert.deepEqual(manager.get("job-1")?.reports, []);
+  }
+  assert.equal(emittedReports, 6_001);
+  assert.ok(REPORT_DEDUPE_MAX_ITEMS < 3_000);
+  assert.ok(REPORT_DEDUPE_MAX_BYTES < 3_000 * 10);
+});
+
+test("manager report dedupe survives help replies and resets for a new generation", async () => {
+  const runner = new ControlledSessionRunner();
+  const manager = new SubagentManager({ runner });
+  const events: unknown[] = [];
+  manager.subscribeEvents((event) => events.push(event));
+
+  await manager.enqueue(requests(1), profiles, defaults);
+  const child = runner.sessions[0];
+  assert.ok(child);
+  const report = (message: string): void => child.emit({
+    type: "report",
+    reportId: "generation-scoped",
+    kind: "progress",
+    message,
+    timestamp: events.length + 1,
+  });
+  const reportMessages = (): string[] => events.flatMap((event) =>
+    (event as { type?: string; report?: { message?: string } }).type === "report_added"
+      ? [(event as { report: { message: string } }).report.message]
+      : []);
+
+  report("first");
+  report("immediate duplicate");
+  child.emit({ type: "report", reportId: "help", kind: "help_request", message: "question", timestamp: 3 });
+  child.emit({
+    type: "settled",
+    result: {
+      output: "paused",
+      stderr: "",
+      usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0, turns: 1 },
+      malformedEventCount: 0,
+    },
+  });
+  await flush();
+  await manager.send("job-1", "answer");
+  report("duplicate after help");
+
+  assert.deepEqual(reportMessages().filter((message) => message.includes("duplicate")), []);
+  child.emit({
+    type: "settled",
+    result: {
+      output: "done",
+      stderr: "",
+      usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0, turns: 1 },
+      malformedEventCount: 0,
+    },
+  });
+  await flush();
+  manager.discard("job-1");
+  await manager.send("job-1", "next generation");
+  await flush();
+  report("second generation");
+  report("second immediate duplicate");
+
+  assert.equal(manager.get("job-1")?.generation.number, 2);
+  assert.deepEqual(reportMessages(), ["first", "question", "second generation"]);
 });
 
 test("help request enters the unread inbox before settlement without changing running work", async () => {
@@ -2192,7 +2339,7 @@ test("help request remains in the inbox when later progress exceeds its bound", 
     ...Array.from({ length: 11 }, (_, index) => `progress-${index + 3}`),
   ]);
   assert.equal(session?.pendingHelpReportId, undefined);
-  assert.equal(session?.reportBytes, 12 * REPORT_MAX_BYTES);
+  assert.equal(session?.reportBytes, retainedReportBytes(session?.reports ?? []));
   assert.equal(session?.omittedReports, 2);
 });
 

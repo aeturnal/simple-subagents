@@ -1,8 +1,10 @@
 import { resolveLaunchOptions, type LaunchDefaults, type LaunchOptions } from "./launch-options.js";
 import { CAPTURED_TEXT_MAX_BYTES, truncateUtf8 } from "./output.js";
+import { BoundedReportIds, normalizeReportId, reportRecordBytes } from "./report-tracking.js";
 import { TrackedSessionOpenError, type RunningSubagentSession, type SessionEvent, type SessionExit, type SessionResult, type SessionRunner } from "./session-runner.js";
 import {
   REPORT_INBOX_MAX_BYTES,
+  REPORT_INBOX_MAX_ITEMS,
   REPORT_MAX_BYTES,
   STATUS_ACTIVITY_LIMIT,
   STATUS_ACTIVITY_MAX_BYTES,
@@ -82,7 +84,7 @@ interface InternalSession {
   resolveClose?: (session: SubagentSessionSnapshot) => void;
   rejectClose?: (error: unknown) => void;
   closeStarted?: boolean;
-  reportIds: Set<string>;
+  reportIds: BoundedReportIds;
   sessionFailureEmitted: boolean;
 }
 
@@ -216,7 +218,7 @@ export class SubagentManager {
         session,
         launchOptions: structuredClone(launchOptions),
         childPotentiallyLive: true,
-        reportIds: new Set(),
+        reportIds: new BoundedReportIds(),
         sessionFailureEmitted: false,
       };
       this.sessions.set(session.id, entry);
@@ -275,7 +277,7 @@ export class SubagentManager {
     for (const [entry, reports] of selectedByEntry) {
       entry.session.reports = entry.session.reports.filter((report) => !reports.has(report));
       entry.session.reportBytes = entry.session.reports.reduce(
-        (bytes, report) => bytes + Buffer.byteLength(report.message, "utf8"),
+        (bytes, report) => bytes + reportRecordBytes(report),
         0,
       );
     }
@@ -680,7 +682,7 @@ export class SubagentManager {
     }
     this.notify();
     try {
-      await running.prompt(prompt);
+      await running.prompt(prompt, !resumingHelp);
       if (resumingHelp) {
         entry.helpReply = undefined;
         if (session.pendingHelpReportId === answeredHelpReportId) {
@@ -1027,6 +1029,7 @@ export class SubagentManager {
         continue;
       }
 
+      entry.reportIds.clear();
       entry.session.generation = {
         number: generation.number + 1,
         state: "queued",
@@ -1152,25 +1155,28 @@ export class SubagentManager {
   }
 
   private addReport(entry: InternalSession, event: Extract<SessionEvent, { type: "report" }>): void {
-    if (entry.reportIds.has(event.reportId)) return;
+    const reportId = normalizeReportId(event.reportId);
+    if (!entry.reportIds.add(reportId)) return;
 
     const message = truncateUtf8(event.message, REPORT_MAX_BYTES).text;
-    const messageBytes = Buffer.byteLength(message, "utf8");
     const report: SubagentReport = {
       sessionId: entry.session.id,
       generation: entry.session.generation.number,
-      reportId: event.reportId,
+      reportId,
       kind: event.kind,
       message,
       timestamp: event.timestamp,
     };
-    entry.reportIds.add(event.reportId);
+    const recordBytes = reportRecordBytes(report);
     if (event.kind === "help_request" && entry.helpReportId === undefined) {
       entry.helpReportId = report.reportId;
       entry.helpQuestion = report.message;
     }
     const protectedHelpIds = new Set([entry.helpReportId, entry.session.pendingHelpReportId]);
-    while (entry.session.reportBytes + messageBytes > REPORT_INBOX_MAX_BYTES) {
+    while (
+      entry.session.reports.length >= REPORT_INBOX_MAX_ITEMS
+      || entry.session.reportBytes + recordBytes > REPORT_INBOX_MAX_BYTES
+    ) {
       const progressIndex = entry.session.reports.findIndex((candidate) => candidate.kind === "progress");
       const index = progressIndex >= 0
         ? progressIndex
@@ -1178,11 +1184,11 @@ export class SubagentManager {
       if (index < 0) break;
       const [evicted] = entry.session.reports.splice(index, 1);
       if (!evicted) break;
-      entry.session.reportBytes -= Buffer.byteLength(evicted.message, "utf8");
+      entry.session.reportBytes -= reportRecordBytes(evicted);
       entry.session.omittedReports += 1;
     }
     entry.session.reports.push(report);
-    entry.session.reportBytes += messageBytes;
+    entry.session.reportBytes += recordBytes;
     this.emitEvent({ type: "report_added", report });
     this.notify();
   }

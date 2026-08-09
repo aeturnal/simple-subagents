@@ -30,7 +30,7 @@ import { SubagentManager, type SubagentSessionSnapshot } from "../src/subagent-m
 import { PiRpcSessionRunner, type SessionResult } from "../src/session-runner.js";
 import { ControlledSession, ControlledSessionRunner } from "./helpers/controlled-session.ts";
 import { COLLECTED_OUTPUT_MAX_BYTES } from "../src/output.ts";
-import { REPORT_MAX_BYTES } from "../src/types.ts";
+import { REPORT_MAX_BYTES, REPORT_RECORD_FIXED_BYTES } from "../src/types.ts";
 import type { AgentProfile, UsageStats } from "../src/types.js";
 
 const usage = (): UsageStats => ({ input: 1, output: 2, cacheRead: 3, cacheWrite: 4, cost: 0.5, turns: 1 });
@@ -680,7 +680,14 @@ test("subagent_inbox bounds aggregate output for eight full inboxes and many rep
   assert.equal(services.manager.list().reduce((count, session) => count + session.reports.length, 0), 86);
   assert.deepEqual(services.manager.list().map((session) => session.omittedReports), Array(8).fill(1));
   assert.ok(services.manager.list().every((session) =>
-    session.reportBytes === session.reports.reduce((bytes, report) => bytes + Buffer.byteLength(report.message, "utf8"), 0)));
+    session.reportBytes === session.reports.reduce(
+      (bytes, report) => bytes
+        + Buffer.byteLength(report.sessionId, "utf8")
+        + Buffer.byteLength(report.reportId, "utf8")
+        + Buffer.byteLength(report.message, "utf8")
+        + REPORT_RECORD_FIXED_BYTES,
+      0,
+    )));
 
   services.manager.readInbox();
   for (let reportIndex = 0; reportIndex < 80; reportIndex += 1) {
@@ -2193,7 +2200,7 @@ test("runtime registers the enabled start schema after opt-in", async () => {
   }), true);
 });
 
-test("runtime delivers only new help reports as bounded next-turn context", async () => {
+test("runtime trusts manager-deduplicated help events as bounded next-turn context", async () => {
   const pi = new FakePi();
   const runner = new ControlledSessionRunner();
   const manager = new SubagentManager({ runner });
@@ -2259,17 +2266,6 @@ test("runtime delivers only new help reports as bounded next-turn context", asyn
     kind: "help_request",
     message: "duplicate through the manager",
     timestamp: 3,
-  });
-  subscribedListeners[0]?.({
-    type: "report_added",
-    report: {
-      sessionId: "job-1",
-      generation: 1,
-      reportId: "help-1",
-      kind: "help_request",
-      message: "defensive duplicate",
-      timestamp: 4,
-    },
   });
 
   assert.equal(pi.sendAttempts, 1);

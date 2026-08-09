@@ -11,6 +11,16 @@ import { SubagentManager, type SubagentManagerEvent } from "./subagent-manager.j
 import { registerSubagentTools, type ToolServices } from "./tools.js";
 import { REPORT_MAX_BYTES, type AgentProfile, type JobRequest, type SubagentReport } from "./types.js";
 
+export {
+  REPORT_DEDUPE_MAX_BYTES,
+  REPORT_DEDUPE_MAX_ITEMS,
+  REPORT_ID_MAX_BYTES,
+  REPORT_INBOX_MAX_BYTES,
+  REPORT_INBOX_MAX_ITEMS,
+  REPORT_MAX_BYTES,
+  REPORT_RECORD_FIXED_BYTES,
+} from "./types.js";
+
 const HELP_MESSAGE_TYPE = "simple-subagents-help";
 const SESSION_FAILURE_MESSAGE_TYPE = "simple-subagents-session-failed";
 const HELP_SESSION_ID_MAX_BYTES = 512;
@@ -83,8 +93,6 @@ export function createSimpleSubagentsExtension(dependencies: ExtensionDependenci
       clearHelpListener();
       if (typeof manager.subscribeEvents !== "function") return;
       const listenerToken = {};
-      const seenReports = new Map<string, Set<string>>();
-      const seenFailedSessions = new Set<string>();
       activeHelpListener = listenerToken;
       const unsubscribe = manager.subscribeEvents((event) => {
         if (activeHelpListener !== listenerToken) return;
@@ -97,11 +105,6 @@ export function createSimpleSubagentsExtension(dependencies: ExtensionDependenci
 
         if (event.type === "report_added") {
           if (event.report.kind !== "help_request") return;
-          const reportIds = seenReports.get(event.report.sessionId) ?? new Set<string>();
-          if (reportIds.has(event.report.reportId)) return;
-          reportIds.add(event.report.reportId);
-          seenReports.set(event.report.sessionId, reportIds);
-
           const help = formatHelpMessage(event.report);
           try {
             pi.sendMessage({
@@ -119,9 +122,6 @@ export function createSimpleSubagentsExtension(dependencies: ExtensionDependenci
 
         if (event.type !== "session_failed") return;
         const failure = formatSessionFailureMessage(event);
-        const failureKey = `${failure.sessionId}:${safeGeneration(event.generation)}`;
-        if (seenFailedSessions.has(failureKey)) return;
-        seenFailedSessions.add(failureKey);
         try {
           pi.sendMessage({
             customType: SESSION_FAILURE_MESSAGE_TYPE,

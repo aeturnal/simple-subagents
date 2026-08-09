@@ -11,7 +11,12 @@ export type ResultState = "none" | "ready" | "collected" | "discarded";
 export type AccessMode = "read-only" | "write";
 export type ReportKind = "progress" | "help_request";
 export const REPORT_MAX_BYTES = 4 * 1024;
+export const REPORT_ID_MAX_BYTES = 256;
 export const REPORT_INBOX_MAX_BYTES = 50 * 1024;
+export const REPORT_INBOX_MAX_ITEMS = 128;
+export const REPORT_RECORD_FIXED_BYTES = 64;
+export const REPORT_DEDUPE_MAX_ITEMS = 512;
+export const REPORT_DEDUPE_MAX_BYTES = 16 * 1024;
 export const STATUS_ACTIVITY_LIMIT = 3;
 export const STATUS_ACTIVITY_MAX_BYTES = 256;
 
@@ -86,6 +91,7 @@ export interface SubagentSession {
   pendingHelpReportId?: string;
   pendingHelpQuestion?: string;
   reports: SubagentReport[];
+  /** UTF-8 record bytes retained across report messages, IDs, session IDs, and fixed metadata. */
   reportBytes: number;
   omittedReports: number;
   generation: SubagentGeneration;

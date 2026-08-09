@@ -7,7 +7,13 @@ import test from "node:test";
 import { resolveLaunchOptions } from "../src/launch-options.ts";
 import { getChildLaunchToolAllowlist } from "../src/profile-capabilities.ts";
 import { PiRpcSessionRunner, type SessionOpenOptions } from "../src/session-runner.ts";
-import { REPORT_MAX_BYTES, type AgentProfile } from "../src/types.ts";
+import {
+  REPORT_DEDUPE_MAX_BYTES,
+  REPORT_DEDUPE_MAX_ITEMS,
+  REPORT_ID_MAX_BYTES,
+  REPORT_MAX_BYTES,
+  type AgentProfile,
+} from "../src/types.ts";
 
 class FakeChildProcess extends EventEmitter {
   command?: string;
@@ -1365,6 +1371,65 @@ test("structured reports ignore invalid payloads and unrelated tools", async () 
     { type: "report", reportId: "valid", kind: "progress", message: "visible", timestamp: 1 },
   ]);
   assert.doesNotMatch(JSON.stringify(events), /PRIVATE_/u);
+});
+
+test("structured report IDs and generation-scoped dedupe stay bounded under floods", async () => {
+  const child = new FakeChildProcess();
+  const session = await openReadySession(child, { now: () => 9 });
+  const events: unknown[] = [];
+  session.subscribe((event) => events.push(event));
+  const emit = (event: unknown): void => {
+    child.stdout.emit("data", Buffer.from(`${JSON.stringify(event)}\n`));
+  };
+  const beginPrompt = async (message: string, startsNewGeneration: boolean): Promise<void> => {
+    const prompting = session.prompt(message, startsNewGeneration);
+    const command = JSON.parse(child.stdin.writes.at(-1) ?? "") as { id: string };
+    emit({ id: command.id, type: "response", command: "prompt", success: true });
+    await prompting;
+  };
+  const report = (toolCallId: string, message: string): void => emit({
+    type: "tool_execution_start",
+    toolCallId,
+    toolName: "subagent_report",
+    args: { kind: "progress", message },
+  });
+  const reports = () => events.filter((event): event is { type: "report"; reportId: string; message: string } =>
+    event !== null && typeof event === "object" && (event as { type?: unknown }).type === "report");
+
+  await beginPrompt("first generation", true);
+  const hugeId = `unsafe\u001b[2J\n${"😀".repeat(5_000)}`;
+  report(hugeId, "huge");
+  report(hugeId, "duplicate huge");
+  report("recent", "recent");
+  report("recent", "duplicate recent");
+  for (let index = 0; index < 2_000; index += 1) {
+    report(`flood-${index}-${"x".repeat(220)}`, `flood ${index}`);
+  }
+
+  const firstReports = reports();
+  assert.equal(firstReports.filter((event) => event.message === "huge").length, 1);
+  assert.equal(firstReports.some((event) => event.message === "duplicate huge"), false);
+  assert.equal(firstReports.filter((event) => event.message === "recent").length, 1);
+  assert.equal(firstReports.some((event) => event.message === "duplicate recent"), false);
+  assert.ok(firstReports.every((event) => Buffer.byteLength(event.reportId, "utf8") <= REPORT_ID_MAX_BYTES));
+  assert.doesNotMatch(JSON.stringify(firstReports.map((event) => event.reportId)), /[\u0000-\u001f\u007f-\u009f]/u);
+  assert.ok(REPORT_DEDUPE_MAX_ITEMS < 2_000);
+  assert.ok(REPORT_DEDUPE_MAX_BYTES < 2_000 * 200);
+
+  report("recent", "aged recent");
+  assert.equal(reports().filter((event) => event.reportId === "recent").length, 2, "old IDs may age out of bounded dedupe");
+  report("recent", "immediate duplicate after age-out");
+  assert.equal(reports().some((event) => event.message === "immediate duplicate after age-out"), false);
+
+  emit({ type: "agent_settled" });
+  await beginPrompt("help reply", false);
+  report("recent", "duplicate after help reply");
+  assert.equal(reports().some((event) => event.message === "duplicate after help reply"), false);
+
+  emit({ type: "agent_settled" });
+  await beginPrompt("second generation", true);
+  report("recent", "new generation");
+  assert.equal(reports().filter((event) => event.reportId === "recent").length, 3);
 });
 
 test("structured reports deduplicate matching Pi tool-call IDs per child", async () => {
