@@ -742,6 +742,106 @@ test("rejected redirect leaves running work unchanged", async () => {
   assert.equal(manager.get("job-1")?.request.task, "Task 1");
 });
 
+test("explicit close of an idle session releases its ready result and open slot", async () => {
+  const runner = new ControlledSessionRunner();
+  const manager = new SubagentManager({ runner });
+
+  await manager.enqueue(requests(1), profiles, defaults);
+  runner.sessions[0]?.emit({
+    type: "settled",
+    result: {
+      output: "ready result",
+      stderr: "",
+      usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0, turns: 1 },
+      malformedEventCount: 0,
+    },
+  });
+  await flush();
+
+  const closed = await manager.close("job-1");
+
+  assert.equal(closed.state, "closed");
+  assert.equal(closed.generation.resultState, "discarded");
+  assert.equal(closed.generation.resultPreview, "ready result");
+  assert.throws(() => manager.collect("job-1"), /ready result/i);
+  assert.equal(runner.sessions[0]?.abortCalls, 0);
+  assert.equal(runner.sessions[0]?.closeCalls, 1);
+  await manager.enqueue(requests(8), profiles, defaults);
+});
+
+test("explicit close of active work aborts once and closes without waiting for settlement", async () => {
+  const runner = new ControlledSessionRunner();
+  const manager = new SubagentManager({ runner });
+
+  await manager.enqueue(requests(1), profiles, defaults);
+  const closed = await manager.close("job-1");
+
+  assert.equal(closed.state, "closed");
+  assert.equal(closed.generation.state, "cancelled");
+  assert.equal(closed.generation.resultState, "none");
+  assert.equal(runner.sessions[0]?.abortCalls, 1);
+  assert.equal(runner.sessions[0]?.closeCalls, 1);
+});
+
+test("closing state rejects sends and closes a child obtained by a deferred open without prompting", async () => {
+  const runner = new ControlledSessionRunner({ deferOpens: true });
+  const manager = new SubagentManager({ runner });
+
+  const enqueued = manager.enqueue(requests(1), profiles, defaults);
+  const closing = manager.close("job-1");
+
+  assert.equal(manager.get("job-1")?.state, "closing");
+  await assert.rejects(manager.send("job-1", "Continue"), /closing/i);
+  const child = runner.resolveOpen(0);
+  const [[created], closed] = await Promise.all([enqueued, closing]);
+
+  assert.equal(created?.state, "closed");
+  assert.equal(closed.state, "closed");
+  assert.deepEqual(child.prompts, []);
+  assert.equal(child.closeCalls, 1);
+});
+
+test("repeated explicit close calls share one close operation", async () => {
+  const runner = new ControlledSessionRunner();
+  const manager = new SubagentManager({ runner });
+
+  await manager.enqueue(requests(1), profiles, defaults);
+  const first = manager.close("job-1");
+  const second = manager.close("job-1");
+
+  assert.equal(first, second);
+  await first;
+  assert.equal(runner.sessions[0]?.abortCalls, 1);
+  assert.equal(runner.sessions[0]?.closeCalls, 1);
+});
+
+test("explicit close removes queued follow-up and ready work without prompting", async () => {
+  const runner = new ControlledSessionRunner({ deferOpens: true });
+  const manager = new SubagentManager({ runner });
+
+  const enqueued = manager.enqueue(requests(5), profiles, defaults);
+  for (let index = 0; index < 5; index += 1) runner.resolveOpen(index);
+  await enqueued;
+  await manager.send("job-5", "Do not run this follow-up");
+
+  await manager.close("job-5");
+  runner.sessions[0]?.emit({
+    type: "settled",
+    result: {
+      output: "done",
+      stderr: "",
+      usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0, turns: 1 },
+      malformedEventCount: 0,
+    },
+  });
+  await flush();
+
+  assert.equal(manager.get("job-5")?.state, "closed");
+  assert.deepEqual(runner.sessions[4]?.prompts, []);
+  assert.equal(runner.sessions[4]?.abortCalls, 0);
+  assert.equal(runner.sessions[4]?.closeCalls, 1);
+});
+
 test("send rejects closing, closed, and failed sessions", async () => {
   const runner = new ControlledSessionRunner();
   const manager = new SubagentManager({ runner });

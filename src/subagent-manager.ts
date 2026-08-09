@@ -13,6 +13,10 @@ interface InternalSession {
   generationPrompt?: string;
   resultPreview?: string;
   cancellation?: Promise<void>;
+  closePromise?: Promise<SubagentSessionSnapshot>;
+  resolveClose?: (session: SubagentSessionSnapshot) => void;
+  rejectClose?: (error: unknown) => void;
+  closeStarted?: boolean;
 }
 
 export interface SubagentGenerationSnapshot extends Omit<SubagentGeneration, "result"> {
@@ -97,6 +101,24 @@ export class SubagentManager {
     return entry ? this.snapshot(entry) : undefined;
   }
 
+  close(id: string): Promise<SubagentSessionSnapshot> {
+    const entry = this.sessions.get(id);
+    if (!entry) return Promise.reject(new Error(`Unknown subagent session: ${id}`));
+    if (entry.closePromise) return entry.closePromise;
+    if (entry.session.state === "closed") return Promise.resolve(this.snapshot(entry));
+    if (entry.session.state === "failed") return Promise.reject(new Error(`Session ${id} is failed and cannot be closed`));
+
+    entry.closePromise = new Promise<SubagentSessionSnapshot>((resolve, reject) => {
+      entry.resolveClose = resolve;
+      entry.rejectClose = reject;
+    });
+    entry.session.state = "closing";
+    this.clearQueuedWorkForClose(entry);
+    this.notify();
+    this.startClose(entry);
+    return entry.closePromise;
+  }
+
   async cancel(id: string): Promise<SubagentSessionSnapshot> {
     const entry = this.sessions.get(id);
     if (!entry) throw new Error(`Unknown subagent session: ${id}`);
@@ -117,7 +139,7 @@ export class SubagentManager {
       const cancellation = entry.running.abort().catch((error: unknown) => {
         // SessionRunner rejects pending commands before resolving closed on child exit.
         queueMicrotask(() => {
-          if (entry.session.generation.state !== "cancelling") return;
+          if (entry.session.state !== "open" || entry.session.generation.state !== "cancelling") return;
           entry.session.generation.state = "running";
           entry.session.errorMessage = error instanceof Error ? error.message : String(error);
           this.notify();
@@ -226,13 +248,18 @@ export class SubagentManager {
         () => {},
       );
       entry.running.subscribe((event) => this.handleEvent(entry, event));
-      entry.session.state = "open";
-      entry.session.openedAt = this.now();
+      if (entry.session.state === "closing") {
+        this.startClose(entry);
+      } else {
+        entry.session.state = "open";
+        entry.session.openedAt = this.now();
+      }
     } catch (error) {
       entry.session.state = "failed";
       entry.session.failedAt = this.now();
       entry.session.generation.state = "failed";
       entry.session.errorMessage = error instanceof Error ? error.message : String(error);
+      entry.rejectClose?.(error);
     }
     this.pump();
     this.notify();
@@ -275,7 +302,7 @@ export class SubagentManager {
     try {
       await running.prompt(prompt);
     } catch (error) {
-      if (!this.releaseActiveSlot(entry)) return;
+      if (session.state === "closing" || !this.releaseActiveSlot(entry)) return;
       session.generation.state = "failed";
       session.errorMessage = error instanceof Error ? error.message : String(error);
       this.pump();
@@ -284,7 +311,7 @@ export class SubagentManager {
   }
 
   private handleEvent(entry: InternalSession, event: SessionEvent): void {
-    if (event.type !== "settled" || !this.releaseActiveSlot(entry)) return;
+    if (event.type !== "settled" || entry.session.state === "closing" || !this.releaseActiveSlot(entry)) return;
 
     entry.session.generation.result = structuredClone(event.result);
     entry.resultPreview = truncateUtf8(entry.session.generation.result.output, CAPTURED_TEXT_MAX_BYTES).text;
@@ -296,11 +323,76 @@ export class SubagentManager {
   }
 
   private handleClosed(entry: InternalSession): void {
+    if (entry.session.state === "closing") {
+      this.finishClose(entry);
+      return;
+    }
     if (entry.session.generation.state !== "cancelling" || !this.releaseActiveSlot(entry)) return;
 
     entry.session.generation.state = "cancelled";
     entry.session.generation.finishedAt = this.now();
     this.pump();
+    this.notify();
+  }
+
+  private clearQueuedWorkForClose(entry: InternalSession): void {
+    entry.queuedFollowUp = undefined;
+    entry.generationPrompt = undefined;
+    this.removeQueuedId(this.followUpQueue, entry.session.id);
+    this.removeQueuedId(this.readyQueue, entry.session.id);
+
+    const generation = entry.session.generation;
+    if (generation.resultState === "ready") generation.resultState = "discarded";
+    generation.result = undefined;
+  }
+
+  private startClose(entry: InternalSession): void {
+    if (entry.closeStarted || !entry.running) return;
+    entry.closeStarted = true;
+
+    const { generation, id } = entry.session;
+    if (this.activeIds.has(id) && generation.state === "running") {
+      generation.state = "cancelling";
+      try {
+        void entry.running.abort().catch((error: unknown) => {
+          if (entry.session.state === "closing") {
+            entry.session.errorMessage = error instanceof Error ? error.message : String(error);
+            this.notify();
+          }
+        });
+      } catch (error) {
+        entry.session.errorMessage = error instanceof Error ? error.message : String(error);
+      }
+    }
+
+    void entry.running.close().then(
+      () => this.finishClose(entry),
+      (error: unknown) => this.failClose(entry, error),
+    );
+  }
+
+  private finishClose(entry: InternalSession): void {
+    if (entry.session.state !== "closing") return;
+
+    const generation = entry.session.generation;
+    if (generation.state === "queued" || generation.state === "running" || generation.state === "cancelling") {
+      generation.state = "cancelled";
+      generation.finishedAt = this.now();
+    }
+    if (generation.resultState === "ready") generation.resultState = "discarded";
+    generation.result = undefined;
+    entry.session.state = "closed";
+    this.releaseActiveSlot(entry);
+    const closed = this.snapshot(entry);
+    entry.resolveClose?.(closed);
+    this.pump();
+    this.notify();
+  }
+
+  private failClose(entry: InternalSession, error: unknown): void {
+    if (entry.session.state !== "closing") return;
+    entry.session.errorMessage = error instanceof Error ? error.message : String(error);
+    entry.rejectClose?.(error);
     this.notify();
   }
 
