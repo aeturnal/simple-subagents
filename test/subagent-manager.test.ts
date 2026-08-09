@@ -1,8 +1,9 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { SubagentManager } from "../src/subagent-manager.js";
-import { ControlledSessionRunner } from "./helpers/controlled-session.ts";
-import type { AgentProfile, JobRequest, SubagentGeneration } from "../src/types.ts";
+import { ControlledSession, ControlledSessionRunner } from "./helpers/controlled-session.ts";
+import type { SessionOpenOptions, SessionRunner } from "../src/session-runner.ts";
+import type { AgentProfile, JobRequest, SubagentSession } from "../src/types.ts";
 
 const profile: AgentProfile = {
   name: "reviewer",
@@ -31,8 +32,10 @@ test("open session assigns job-compatible increasing IDs and resolves launch opt
   assert.equal(first?.id, "job-1");
   assert.equal(second?.id, "job-2");
   assert.equal(first?.state, "open");
-  assert.equal(first?.generation.state, "queued");
+  assert.equal(first?.generation.state, "running");
   assert.equal(first?.generation.number, 1);
+  assert.equal(first?.generation.createdAt, 100);
+  assert.equal(first?.generation.startedAt, 100);
   assert.equal(first?.createdAt, 100);
   assert.deepEqual(runner.openCalls.map((call) => call.cwd), ["/request", "/workspace"]);
   assert.deepEqual(runner.openCalls[0]?.launchOptions, {
@@ -43,18 +46,142 @@ test("open session assigns job-compatible increasing IDs and resolves launch opt
     launchThinkingSource: "parent",
     diagnostics: [],
   });
-  assert.deepEqual(runner.sessions.map((session) => session.prompts), [[], []]);
+  assert.deepEqual(runner.sessions.map((session) => session.prompts), [["Task 1"], ["Task 1"]]);
 });
 
-const cancellingGeneration: SubagentGeneration = {
-  number: 1,
-  state: "cancelling",
-  resultState: "none",
-  createdAt: 0,
-};
+const flush = (): Promise<void> => new Promise((resolve) => setImmediate(resolve));
 
-test("work state permits cancelling before an active session is stopped", () => {
-  assert.equal(cancellingGeneration.state, "cancelling");
+class PromptFailingSession extends ControlledSession {
+  constructor(private readonly promptError?: Error) {
+    super();
+  }
+
+  override async prompt(message: string): Promise<void> {
+    if (this.promptError) throw this.promptError;
+    await super.prompt(message);
+  }
+}
+
+class PromptFailingRunner implements SessionRunner {
+  readonly sessions: PromptFailingSession[] = [];
+
+  constructor(private readonly failedSessionIndex: number) {}
+
+  async open(_options: SessionOpenOptions): Promise<PromptFailingSession> {
+    const session = new PromptFailingSession(
+      this.sessions.length === this.failedSessionIndex ? new Error("child rejected prompt") : undefined,
+    );
+    this.sessions.push(session);
+    return session;
+  }
+}
+
+test("active limit starts four generation prompts in original FIFO order after out-of-order opens", async () => {
+  const runner = new ControlledSessionRunner({ deferOpens: true });
+  const manager = new SubagentManager({ runner, now: () => 100 });
+
+  const enqueued = manager.enqueue(requests(8), profiles, defaults);
+  const fifth = runner.resolveOpen(4);
+  await flush();
+  assert.deepEqual(fifth.prompts, []);
+
+  const first = runner.resolveOpen(0);
+  await flush();
+  assert.deepEqual(first.prompts, ["Task 1"]);
+
+  const third = runner.resolveOpen(2);
+  await flush();
+  assert.deepEqual(third.prompts, []);
+
+  const second = runner.resolveOpen(1);
+  const fourth = runner.resolveOpen(3);
+  const sixth = runner.resolveOpen(5);
+  const seventh = runner.resolveOpen(6);
+  const eighth = runner.resolveOpen(7);
+  await enqueued;
+
+  assert.deepEqual(second.prompts, ["Task 2"]);
+  assert.deepEqual(third.prompts, ["Task 3"]);
+  assert.deepEqual(fourth.prompts, ["Task 4"]);
+  assert.deepEqual([fifth, sixth, seventh, eighth].map((session) => session.prompts), [[], [], [], []]);
+  assert.deepEqual(manager.list().map((session) => session.generation.state), [
+    "running", "running", "running", "running", "queued", "queued", "queued", "queued",
+  ]);
+});
+
+test("settlement releases one active slot for the next FIFO generation", async () => {
+  const runner = new ControlledSessionRunner();
+  const manager = new SubagentManager({ runner, now: () => 100 });
+
+  await manager.enqueue(requests(5), profiles, defaults);
+  runner.sessions[0]?.emit({
+    type: "settled",
+    result: {
+      output: "done",
+      stderr: "",
+      usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0, turns: 1 },
+      malformedEventCount: 0,
+    },
+  });
+  await flush();
+
+  assert.deepEqual(runner.sessions.map((session) => session.prompts), [
+    ["Task 1"], ["Task 2"], ["Task 3"], ["Task 4"], ["Task 5"],
+  ]);
+  assert.deepEqual(manager.get("job-1")?.generation, {
+    number: 1,
+    state: "completed",
+    resultState: "ready",
+    createdAt: 100,
+    startedAt: 100,
+    finishedAt: 100,
+  });
+});
+
+test("prompt failure releases one active slot for the next FIFO generation", async () => {
+  const runner = new PromptFailingRunner(1);
+  const manager = new SubagentManager({ runner, now: () => 100 });
+
+  await manager.enqueue(requests(5), profiles, defaults);
+  await flush();
+
+  assert.deepEqual(runner.sessions.map((session) => session.prompts), [
+    ["Task 1"], [], ["Task 3"], ["Task 4"], ["Task 5"],
+  ]);
+  assert.equal(manager.get("job-2")?.state, "failed");
+  assert.equal(manager.get("job-2")?.generation.state, "failed");
+  assert.equal(manager.get("job-2")?.errorMessage, "child rejected prompt");
+});
+
+test("cancelling active generation retains its slot until it settles", async () => {
+  const runner = new ControlledSessionRunner({ deferOpens: true });
+  const manager = new SubagentManager({ runner });
+
+  const enqueued = manager.enqueue(requests(5), profiles, defaults);
+  for (let index = 0; index < 4; index += 1) runner.resolveOpen(index);
+  await flush();
+
+  const internals = manager as unknown as { sessions: Map<string, { session: SubagentSession }> };
+  const first = internals.sessions.get("job-1");
+  assert.ok(first);
+  first.session.generation.state = "cancelling";
+
+  const fifth = runner.resolveOpen(4);
+  await flush();
+  assert.deepEqual(fifth.prompts, []);
+
+  runner.sessions.find((session) => session.prompts[0] === "Task 1")?.emit({
+    type: "settled",
+    result: {
+      output: "",
+      stderr: "",
+      usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0, turns: 1 },
+      malformedEventCount: 0,
+    },
+  });
+  await enqueued;
+
+  assert.deepEqual(fifth.prompts, ["Task 5"]);
 });
 
 test("open session opening state reserves capacity until its deferred open settles", async () => {
@@ -139,6 +266,6 @@ test("snapshot APIs return independent structured clones", async () => {
 
   assert.equal(manager.get(created.id)?.request.task, "Task 1");
   assert.equal(manager.get(created.id)?.profile.description, "Reviews code");
-  assert.equal(manager.get(created.id)?.generation.state, "queued");
+  assert.equal(manager.get(created.id)?.generation.state, "running");
   assert.equal(observedTasks.at(-1), "Task 1");
 });

@@ -1,5 +1,5 @@
 import { resolveLaunchOptions, type LaunchDefaults, type LaunchOptions } from "./launch-options.js";
-import type { RunningSubagentSession, SessionRunner } from "./session-runner.js";
+import type { RunningSubagentSession, SessionEvent, SessionRunner } from "./session-runner.js";
 import type { AgentProfile, JobRequest, SubagentSession } from "./types.js";
 
 const MAX_OPEN_SESSIONS = 8;
@@ -15,7 +15,11 @@ export class SubagentManager {
   private readonly now: () => number;
   private readonly sessions = new Map<string, InternalSession>();
   private readonly subscribers = new Set<(sessions: readonly SubagentSession[]) => void>();
+  private readonly readyQueue: string[] = [];
+  private readonly activeIds = new Set<string>();
   private nextId = 1;
+  private nextReadyId = 1;
+  private pumping = false;
 
   constructor(options: { runner: SessionRunner; now?: () => number }) {
     this.runner = options.runner;
@@ -97,6 +101,7 @@ export class SubagentManager {
         accessMode: entry.session.request.writeAccess ? "write" : "read-only",
         launchOptions: structuredClone(entry.launchOptions),
       });
+      entry.running.subscribe((event) => this.handleEvent(entry, event));
       entry.session.state = "open";
       entry.session.openedAt = this.now();
     } catch (error) {
@@ -105,7 +110,70 @@ export class SubagentManager {
       entry.session.generation.state = "failed";
       entry.session.errorMessage = error instanceof Error ? error.message : String(error);
     }
+    this.pump();
     this.notify();
+  }
+
+  private pump(): void {
+    if (this.pumping) return;
+    this.pumping = true;
+    try {
+      this.moveOpenedSessionsToReadyQueue();
+      while (this.activeIds.size < 4) {
+        const id = this.readyQueue[0];
+        if (!id) return;
+        const entry = this.sessions.get(id);
+        if (!entry || entry.session.state === "failed") {
+          this.readyQueue.shift();
+          continue;
+        }
+        if (entry.session.state !== "open" || !entry.running) return;
+
+        this.readyQueue.shift();
+        this.activeIds.add(id);
+        void this.promptGeneration(entry);
+      }
+    } finally {
+      this.pumping = false;
+    }
+  }
+
+  private async promptGeneration(entry: InternalSession): Promise<void> {
+    const { session, running } = entry;
+    try {
+      await running?.prompt(session.request.task);
+      if (!this.activeIds.has(session.id) || session.generation.state !== "queued") return;
+      session.generation.state = "running";
+      session.generation.startedAt = this.now();
+      this.notify();
+    } catch (error) {
+      if (!this.activeIds.delete(session.id)) return;
+      session.state = "failed";
+      session.failedAt = this.now();
+      session.generation.state = "failed";
+      session.errorMessage = error instanceof Error ? error.message : String(error);
+      this.pump();
+      this.notify();
+    }
+  }
+
+  private handleEvent(entry: InternalSession, event: SessionEvent): void {
+    if (event.type !== "settled" || !this.activeIds.delete(entry.session.id)) return;
+
+    entry.session.generation.state = "completed";
+    entry.session.generation.resultState = "ready";
+    entry.session.generation.finishedAt = this.now();
+    this.pump();
+    this.notify();
+  }
+
+  private moveOpenedSessionsToReadyQueue(): void {
+    for (;;) {
+      const entry = this.sessions.get(`job-${this.nextReadyId}`);
+      if (!entry || entry.session.state === "opening") return;
+      this.nextReadyId += 1;
+      if (entry.session.state === "open") this.readyQueue.push(entry.session.id);
+    }
   }
 
   private openCapacity(): number {
