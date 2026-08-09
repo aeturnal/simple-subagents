@@ -310,13 +310,17 @@ export class SubagentManager {
 
   collect(id: string): SubagentSession {
     const entry = this.requireReadyResult(id, "collect");
-    const result = structuredClone(entry.session.generation.result!);
-    entry.session.generation.resultState = "collected";
-    entry.session.generation.result = undefined;
+    // Build the complete return value before crossing the irreversible result-release barrier.
     const collected = structuredClone({
       ...entry.session,
-      generation: { ...entry.session.generation, result },
+      generation: {
+        ...entry.session.generation,
+        resultState: "collected" as const,
+        result: entry.session.generation.result!,
+      },
     });
+    entry.session.generation.resultState = "collected";
+    entry.session.generation.result = undefined;
     this.pump();
     this.notify();
     return collected;

@@ -493,6 +493,34 @@ test("collect returns the full ready result before releasing it and starts its q
   assert.throws(() => manager.discard("job-1"), /ready result/i);
 });
 
+test("collect prepares its returned snapshot before releasing the ready result", async () => {
+  const runner = new ControlledSessionRunner();
+  const manager = new SubagentManager({ runner, now: () => 100 });
+
+  await manager.enqueue(requests(1), profiles, defaults);
+  runner.sessions[0]?.emit({
+    type: "settled",
+    result: {
+      output: "still ready",
+      stderr: "",
+      usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0, turns: 1 },
+      malformedEventCount: 0,
+    },
+  });
+  await flush();
+
+  type InternalEntry = { session: { profile: AgentProfile & { uncloneable?: () => void } } };
+  const entry = (manager as unknown as { sessions: Map<string, InternalEntry> }).sessions.get("job-1");
+  assert.ok(entry);
+  entry.session.profile.uncloneable = () => {};
+
+  assert.throws(() => manager.collect("job-1"));
+  delete entry.session.profile.uncloneable;
+
+  assert.equal(manager.get("job-1")?.generation.resultState, "ready");
+  assert.equal(manager.peekReadyResult("job-1").generation.result?.output, "still ready");
+});
+
 test("discard releases a ready result without exposing it or closing its session", async () => {
   const runner = new ControlledSessionRunner();
   const manager = new SubagentManager({ runner });

@@ -900,6 +900,45 @@ test("generation collection fully formats the current ready generation before re
   assert.equal(runner.sessions[0]?.closeCalls, 0);
 });
 
+test("a later collection failure preserves earlier output and continues remaining IDs", async () => {
+  const { services, runner } = createServices();
+  await startJobs(
+    { tasks: [{ task: "first" }, { task: "second" }, { task: "third" }] },
+    services,
+    {} as never,
+  );
+  settle(runner, 0, completed("FIRST_VISIBLE_RESULT"));
+  settle(runner, 1, completed("SECOND_UNRELEASED_RESULT"));
+  settle(runner, 2, completed("THIRD_VISIBLE_RESULT"));
+  await flush();
+
+  const collect = services.manager.collect.bind(services.manager);
+  services.manager.collect = (id) => {
+    if (id === "job-2") throw new Error("PRIVATE_COLLECT_FAILURE\u001b[2J");
+    return collect(id);
+  };
+
+  const result = await controlJobs(
+    { action: "collect", ids: ["job-1", "job-2", "job-3"] },
+    services,
+  );
+  const content = text(result);
+
+  assert.match(content, /FIRST_VISIBLE_RESULT/u);
+  assert.match(content, /THIRD_VISIBLE_RESULT/u);
+  assert.match(content, /Unable to collect job: job-2\. Check the job status and try again\./u);
+  assert.doesNotMatch(content, /SECOND_UNRELEASED_RESULT|PRIVATE_COLLECT_FAILURE|\u001b/u);
+  assert.deepEqual(result.details.jobs.map((job) => [job.id, job.state]), [
+    ["job-1", "collected"],
+    ["job-3", "collected"],
+  ]);
+  assert.deepEqual(result.details.diagnostics, [
+    "Unable to collect job: job-2. Check the job status and try again.",
+  ]);
+  assert.doesNotMatch(JSON.stringify(result.details), /VISIBLE_RESULT|UNRELEASED_RESULT|PRIVATE_COLLECT_FAILURE/u);
+  assert.equal(services.manager.get("job-2")?.generation.resultState, "ready");
+});
+
 test("generation collection keeps a ready result blocked when formatting throws and permits retry", async () => {
   const { services, runner } = createServices();
   await startJobs({ tasks: [{ task: "retry collection" }] }, services, {} as never);
@@ -1009,12 +1048,55 @@ test("controlJobs reports invalid transitions while continuing other IDs", async
   await flush();
 
   const result = await controlJobs({ action: "collect", ids: ["job-1", "job-2", "missing"] }, services);
+  const content = text(result);
 
   assert.equal(result.details.jobs[0]?.id, "job-2");
   assert.equal(result.details.jobs[0]?.state, "collected");
   assert.equal(result.details.diagnostics.length, 2);
   assert.match(result.details.diagnostics[0] ?? "", /Cannot collect/i);
   assert.match(result.details.diagnostics[1] ?? "", /Unknown job/i);
+  assert.match(content, /# Subagent result: job-2/u);
+  assert.match(content, /Cannot collect job: job-1 has no ready result\./u);
+  assert.match(content, /Unknown job: missing/u);
+});
+
+test("mixed collection reserves capped model-visible space for every safe diagnostic", async () => {
+  const { services, runner } = createServices();
+  await startJobs(
+    { tasks: [{ task: "maximum result" }, { task: "not ready" }, { task: "collect failure" }] },
+    services,
+    {} as never,
+  );
+  settle(runner, 0, completed("😀".repeat(12_800)));
+  settle(runner, 2, completed("PRIVATE_UNRELEASED_RESULT"));
+  await flush();
+
+  const collect = services.manager.collect.bind(services.manager);
+  services.manager.collect = (id) => {
+    if (id === "job-3") throw new Error("PRIVATE_LATE_COLLECT_ERROR\u001b[31m");
+    return collect(id);
+  };
+  const unsafeUnknownId = `missing\u001b]0;PRIVATE_RAW_ID\u0007${"x".repeat(600)}`;
+
+  const result = await controlJobs(
+    { action: "collect", ids: ["job-1", "job-2", unsafeUnknownId, "job-3"] },
+    services,
+  );
+  const content = text(result);
+
+  assert.ok(Buffer.byteLength(content, "utf8") <= COLLECTED_OUTPUT_MAX_BYTES);
+  assert.equal(Buffer.from(content, "utf8").toString("utf8"), content);
+  assert.doesNotMatch(content, /\uFFFD|\u001b|PRIVATE_RAW_ID|PRIVATE_LATE_COLLECT_ERROR|PRIVATE_UNRELEASED_RESULT/u);
+  assert.match(content, /# Subagent result: job-1/u);
+  assert.match(content, /Output truncated: retained \d+ of \d+ bytes\./u);
+  assert.match(content, /Cannot collect job: job-2 has no ready result\./u);
+  assert.match(content, new RegExp(`Unknown job: missing${"x".repeat(153)}`, "u"));
+  assert.match(content, /Unable to collect job: job-3\. Check the job status and try again\./u);
+  assert.deepEqual(result.details.jobs.map((job) => [job.id, job.state]), [["job-1", "collected"]]);
+  assert.equal(result.details.diagnostics.length, 3);
+  assert.doesNotMatch(JSON.stringify(result.details), /😀|PRIVATE_/u);
+  assert.equal(services.manager.get("job-2")?.generation.resultState, "none");
+  assert.equal(services.manager.get("job-3")?.generation.resultState, "ready");
 });
 
 test("controlJobs discards multiple completed jobs without placing output into model content", async () => {

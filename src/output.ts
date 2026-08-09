@@ -60,19 +60,34 @@ const thinkingSelection = (job: LaunchSelection): string | undefined => {
   return undefined;
 };
 
-export const capCollectedPayload = (content: string): string => {
+const capPayload = (content: string, maxBytes: number): string => {
   const originalBytes = Buffer.byteLength(content, "utf8");
-  if (originalBytes <= COLLECTED_OUTPUT_MAX_BYTES) return content;
+  if (originalBytes <= maxBytes) return content;
 
   let notice = truncationNotice(originalBytes, 0);
   while (true) {
-    const availableBytes = COLLECTED_OUTPUT_MAX_BYTES - Buffer.byteLength(`\n\n${notice}`, "utf8");
+    const availableBytes = maxBytes - Buffer.byteLength(`\n\n${notice}`, "utf8");
     const text = truncateUtf8(content, Math.max(0, availableBytes)).text;
     const nextNotice = truncationNotice(originalBytes, Buffer.byteLength(text, "utf8"));
 
     if (nextNotice === notice) return `${text}\n\n${notice}`;
     notice = nextNotice;
   }
+};
+
+export const capCollectedPayload = (content: string): string =>
+  capPayload(content, COLLECTED_OUTPUT_MAX_BYTES);
+
+export const capCollectedPayloadWithDiagnostics = (
+  content: string,
+  diagnostics: readonly string[],
+): string => {
+  if (diagnostics.length === 0) return capCollectedPayload(content);
+
+  const diagnosticSection = `## Collection diagnostics\n\n${diagnostics.map((diagnostic) => `- ${diagnostic}`).join("\n")}`;
+  const suffix = `\n\n${diagnosticSection}`;
+  const contentBudget = COLLECTED_OUTPUT_MAX_BYTES - Buffer.byteLength(suffix, "utf8");
+  return `${capPayload(content, Math.max(0, contentBudget))}${suffix}`;
 };
 
 const formatLegacyCollectedResult = (job: Job): string => {

@@ -19,7 +19,12 @@ import {
   selectStatusList,
   type JobStatus,
 } from "./job-status.js";
-import { CAPTURED_TEXT_MAX_BYTES, capCollectedPayload, formatCollectedResult, truncateUtf8 } from "./output.js";
+import {
+  CAPTURED_TEXT_MAX_BYTES,
+  capCollectedPayloadWithDiagnostics,
+  formatCollectedResult,
+  truncateUtf8,
+} from "./output.js";
 import { buildPublicAgentDiscovery, formatUnknownProfileDiagnostic, type PublicAgentProfile } from "./profile-discovery.js";
 import {
   REPORT_MAX_BYTES,
@@ -482,9 +487,16 @@ export async function controlJobs(input: ControlInput, services: ToolServices): 
       else {
         const ready = services.manager.peekReadyResult(id);
         const formatted = formatCollectedResult(ready);
-        const collected = services.manager.collect(id);
-        collectedResults.push(formatted);
-        sessions.push(collected);
+        try {
+          const collected = services.manager.collect(id);
+          collectedResults.push(formatted);
+          sessions.push(collected);
+        } catch (error) {
+          diagnostics.push(
+            expectedControlDiagnostic("collect", id, error)
+              ?? `Unable to collect job: ${boundedPreview(id)}. Check the job status and try again.`,
+          );
+        }
       }
     } catch (error) {
       const diagnostic = expectedControlDiagnostic(input.action, id, error);
@@ -494,7 +506,10 @@ export async function controlJobs(input: ControlInput, services: ToolServices): 
   }
 
   if (input.action === "collect" && collectedResults.length > 0) {
-    const content = capCollectedPayload(collectedResults.join("\n\n---\n\n"));
+    const content = capCollectedPayloadWithDiagnostics(
+      collectedResults.join("\n\n---\n\n"),
+      diagnostics,
+    );
     return response(content, sessions, diagnostics, "collect");
   }
   const action = input.action === "discard" ? "Discarded" : input.action === "close" ? "Closed" : "Cancelled";
