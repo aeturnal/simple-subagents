@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { SubagentManager } from "../src/subagent-manager.js";
+import { CAPTURED_TEXT_MAX_BYTES, truncateUtf8 } from "../src/output.js";
 import { ControlledSession, ControlledSessionRunner } from "./helpers/controlled-session.ts";
 import type { SessionOpenOptions, SessionRunner } from "../src/session-runner.ts";
 import type { AgentProfile, JobRequest, SubagentSession } from "../src/types.ts";
@@ -136,43 +137,98 @@ test("active limit starts four generation prompts in original FIFO order after o
   ]);
 });
 
-test("settlement retains an independent complete generation result before marking it ready", async () => {
+test("ready result snapshots retain only a bounded UTF-8 output preview", async () => {
   const runner = new ControlledSessionRunner();
   const manager = new SubagentManager({ runner, now: () => 100 });
   const result = {
-    output: "done",
-    stderr: "warning",
+    output: `${"a".repeat(CAPTURED_TEXT_MAX_BYTES - 1)}😀private tail`,
+    stderr: "private stderr",
     usage: { input: 1, output: 2, cacheRead: 3, cacheWrite: 4, cost: 5, turns: 6 },
     model: "openai/test",
     stopReason: "stop",
-    errorMessage: "partial failure",
+    errorMessage: "private error",
     errorTruncation: { originalBytes: 20, keptBytes: 10 },
     malformedEventCount: 7,
     outputTruncation: { originalBytes: 30, keptBytes: 15 },
     stderrTruncation: { originalBytes: 40, keptBytes: 20 },
   };
 
-  await manager.enqueue(requests(5), profiles, defaults);
+  await manager.enqueue(requests(1), profiles, defaults);
   runner.sessions[0]?.emitUncloned({ type: "settled", result });
   await flush();
 
-  assert.deepEqual(runner.sessions.map((session) => session.prompts), [
-    ["Task 1"], ["Task 2"], ["Task 3"], ["Task 4"], ["Task 5"],
-  ]);
-  assert.deepEqual(manager.get("job-1")?.generation, {
-    number: 1,
-    state: "completed",
-    resultState: "ready",
-    result,
-    createdAt: 100,
-    startedAt: 100,
-    finishedAt: 100,
-  });
+  const generation = manager.get("job-1")?.generation;
+  assert.equal(generation?.resultState, "ready");
+  assert.equal(generation?.resultPreview, truncateUtf8(result.output, CAPTURED_TEXT_MAX_BYTES).text);
+  assert.ok(Buffer.byteLength(generation?.resultPreview ?? "", "utf8") <= CAPTURED_TEXT_MAX_BYTES);
+  assert.equal(generation?.resultPreview?.includes("private tail"), false);
+  assert.equal(JSON.stringify(generation).includes("private stderr"), false);
+  assert.equal(JSON.stringify(generation).includes("private error"), false);
+  assert.equal("result" in (generation ?? {}), false);
+});
 
+test("collect returns the full ready result before releasing it and starts its queued follow-up", async () => {
+  const runner = new ControlledSessionRunner();
+  const manager = new SubagentManager({ runner, now: () => 100 });
+  const result = {
+    output: "full result",
+    stderr: "private stderr",
+    usage: { input: 1, output: 2, cacheRead: 3, cacheWrite: 4, cost: 5, turns: 6 },
+    malformedEventCount: 7,
+  };
+
+  await manager.enqueue(requests(1), profiles, defaults);
+  await manager.send("job-1", "Follow up");
+  runner.sessions[0]?.emitUncloned({ type: "settled", result });
+  await flush();
   result.usage.input = 99;
-  result.outputTruncation.originalBytes = 99;
-  assert.equal(manager.get("job-1")?.generation.result?.usage.input, 1);
-  assert.equal(manager.get("job-1")?.generation.result?.outputTruncation?.originalBytes, 30);
+
+  const collected = manager.collect("job-1");
+  assert.equal(collected.state, "open");
+  assert.equal(collected.generation.resultState, "collected");
+  assert.deepEqual(collected.generation.result, {
+    ...result,
+    usage: { input: 1, output: 2, cacheRead: 3, cacheWrite: 4, cost: 5, turns: 6 },
+  });
+  assert.equal(manager.get("job-1")?.generation.resultState, "none");
+  assert.equal(manager.get("job-1")?.generation.resultPreview, undefined);
+  assert.deepEqual(runner.sessions[0]?.prompts, ["Task 1", "Follow up"]);
+  assert.equal(runner.sessions[0]?.abortCalls, 0);
+  assert.equal(runner.sessions[0]?.closeCalls, 0);
+
+  assert.throws(() => manager.collect("job-1"), /ready result/i);
+  assert.throws(() => manager.discard("job-1"), /ready result/i);
+});
+
+test("discard releases a ready result without exposing it or closing its session", async () => {
+  const runner = new ControlledSessionRunner();
+  const manager = new SubagentManager({ runner });
+
+  await manager.enqueue(requests(1), profiles, defaults);
+  await manager.send("job-1", "Follow up");
+  runner.sessions[0]?.emit({
+    type: "settled",
+    result: {
+      output: "discarded result",
+      stderr: "private stderr",
+      usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0, turns: 1 },
+      errorMessage: "private error",
+      malformedEventCount: 0,
+    },
+  });
+  await flush();
+
+  const discarded = manager.discard("job-1");
+  assert.equal(discarded.state, "open");
+  assert.equal(discarded.generation.resultState, "discarded");
+  assert.equal(discarded.generation.resultPreview, "discarded result");
+  assert.equal("result" in discarded.generation, false);
+  assert.deepEqual(runner.sessions[0]?.prompts, ["Task 1", "Follow up"]);
+  assert.equal(runner.sessions[0]?.abortCalls, 0);
+  assert.equal(runner.sessions[0]?.closeCalls, 0);
+
+  assert.throws(() => manager.collect("job-1"), /ready result/i);
+  assert.throws(() => manager.discard("job-1"), /ready result/i);
 });
 
 test("prompt rejections keep eight opened sessions at capacity", async () => {
@@ -323,14 +379,7 @@ test("follow-up starts the next numbered generation only after its result barrie
   assert.equal(manager.get("job-1")?.generation.resultState, "ready");
   assert.deepEqual(runner.sessions[0]?.prompts, ["Task 1"]);
 
-  const internals = manager as unknown as {
-    sessions: Map<string, { session: SubagentSession }>;
-    pump(): void;
-  };
-  const entry = internals.sessions.get("job-1");
-  assert.ok(entry);
-  entry.session.generation.resultState = "discarded";
-  internals.pump();
+  manager.discard("job-1");
   await flush();
 
   assert.equal(manager.get("job-1")?.generation.number, 2);
@@ -424,14 +473,7 @@ test("follow-up waits for scheduler capacity behind earlier queued work", async 
   });
   await flush();
 
-  const internals = manager as unknown as {
-    sessions: Map<string, { session: SubagentSession }>;
-    pump(): void;
-  };
-  const first = internals.sessions.get("job-1");
-  assert.ok(first);
-  first.session.generation.resultState = "discarded";
-  internals.pump();
+  manager.discard("job-1");
   await flush();
 
   assert.deepEqual(runner.sessions[4]?.prompts, ["Task 5"]);
@@ -464,7 +506,7 @@ test("redirect steers running work without changing its generation or instructio
   assert.equal(session?.generation.number, 1);
   assert.equal(session?.generation.state, "running");
   assert.equal(session?.request.task, "Task 1");
-  assert.equal(session?.generation.result, undefined);
+  assert.equal(session?.generation.resultPreview, undefined);
   assert.deepEqual(runner.sessions[0]?.steers, ["Prioritize the failing test"]);
 });
 

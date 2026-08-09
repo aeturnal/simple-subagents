@@ -1,6 +1,7 @@
 import { resolveLaunchOptions, type LaunchDefaults, type LaunchOptions } from "./launch-options.js";
+import { CAPTURED_TEXT_MAX_BYTES, truncateUtf8 } from "./output.js";
 import type { RunningSubagentSession, SessionEvent, SessionRunner } from "./session-runner.js";
-import type { AgentProfile, JobRequest, SubagentSession } from "./types.js";
+import type { AgentProfile, JobRequest, SubagentGeneration, SubagentSession } from "./types.js";
 
 const MAX_OPEN_SESSIONS = 8;
 
@@ -10,13 +11,22 @@ interface InternalSession {
   running?: RunningSubagentSession;
   queuedFollowUp?: string;
   generationPrompt?: string;
+  resultPreview?: string;
+}
+
+export interface SubagentGenerationSnapshot extends Omit<SubagentGeneration, "result"> {
+  resultPreview?: string;
+}
+
+export interface SubagentSessionSnapshot extends Omit<SubagentSession, "generation"> {
+  generation: SubagentGenerationSnapshot;
 }
 
 export class SubagentManager {
   private readonly runner: SessionRunner;
   private readonly now: () => number;
   private readonly sessions = new Map<string, InternalSession>();
-  private readonly subscribers = new Set<(sessions: readonly SubagentSession[]) => void>();
+  private readonly subscribers = new Set<(sessions: readonly SubagentSessionSnapshot[]) => void>();
   private readonly readyQueue: string[] = [];
   private readonly followUpQueue: string[] = [];
   private readonly activeIds = new Set<string>();
@@ -74,19 +84,43 @@ export class SubagentManager {
 
     this.notify();
     await Promise.all(added.map((entry) => this.open(entry, defaults)));
-    return added.map((entry) => this.snapshot(entry.session));
+    return added.map((entry) => this.snapshot(entry));
   }
 
-  list(): readonly SubagentSession[] {
-    return [...this.sessions.values()].map((entry) => this.snapshot(entry.session));
+  list(): readonly SubagentSessionSnapshot[] {
+    return [...this.sessions.values()].map((entry) => this.snapshot(entry));
   }
 
-  get(id: string): SubagentSession | undefined {
+  get(id: string): SubagentSessionSnapshot | undefined {
     const entry = this.sessions.get(id);
-    return entry ? this.snapshot(entry.session) : undefined;
+    return entry ? this.snapshot(entry) : undefined;
   }
 
-  subscribe(listener: (sessions: readonly SubagentSession[]) => void): () => void {
+  collect(id: string): SubagentSession {
+    const entry = this.requireReadyResult(id, "collect");
+    const result = structuredClone(entry.session.generation.result!);
+    entry.session.generation.resultState = "collected";
+    entry.session.generation.result = undefined;
+    const collected = structuredClone({
+      ...entry.session,
+      generation: { ...entry.session.generation, result },
+    });
+    this.pump();
+    this.notify();
+    return collected;
+  }
+
+  discard(id: string): SubagentSessionSnapshot {
+    const entry = this.requireReadyResult(id, "discard");
+    entry.session.generation.resultState = "discarded";
+    entry.session.generation.result = undefined;
+    const discarded = this.snapshot(entry);
+    this.pump();
+    this.notify();
+    return discarded;
+  }
+
+  subscribe(listener: (sessions: readonly SubagentSessionSnapshot[]) => void): () => void {
     this.subscribers.add(listener);
     try {
       listener(this.list());
@@ -192,6 +226,7 @@ export class SubagentManager {
     if (event.type !== "settled" || !this.activeIds.delete(entry.session.id)) return;
 
     entry.session.generation.result = structuredClone(event.result);
+    entry.resultPreview = truncateUtf8(entry.session.generation.result.output, CAPTURED_TEXT_MAX_BYTES).text;
     entry.session.generation.state = "completed";
     entry.session.generation.resultState = "ready";
     entry.session.generation.finishedAt = this.now();
@@ -220,6 +255,7 @@ export class SubagentManager {
         resultState: "none",
         createdAt: this.now(),
       };
+      entry.resultPreview = undefined;
       entry.session.errorMessage = undefined;
       entry.generationPrompt = entry.queuedFollowUp;
       entry.queuedFollowUp = undefined;
@@ -244,6 +280,16 @@ export class SubagentManager {
     return count;
   }
 
+  private requireReadyResult(id: string, action: "collect" | "discard"): InternalSession {
+    const entry = this.sessions.get(id);
+    if (!entry) throw new Error(`Unknown subagent session: ${id}`);
+    const generation = entry.session.generation;
+    if (generation.resultState !== "ready" || !generation.result) {
+      throw new Error(`Session ${id} generation ${generation.number} has no ready result to ${action}`);
+    }
+    return entry;
+  }
+
   private notify(): void {
     for (const listener of this.subscribers) {
       try {
@@ -254,7 +300,14 @@ export class SubagentManager {
     }
   }
 
-  private snapshot(session: SubagentSession): SubagentSession {
-    return structuredClone(session);
+  private snapshot(entry: InternalSession): SubagentSessionSnapshot {
+    const { result: _result, ...generation } = entry.session.generation;
+    return structuredClone({
+      ...entry.session,
+      generation: {
+        ...generation,
+        ...(entry.resultPreview === undefined ? {} : { resultPreview: entry.resultPreview }),
+      },
+    });
   }
 }
