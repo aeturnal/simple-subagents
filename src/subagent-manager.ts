@@ -76,6 +76,28 @@ const stripActivityControls = (text: string): string => {
 const safeFailureSessionId = (id: string): string =>
   truncateUtf8(stripActivityControls(id), SESSION_FAILURE_ID_MAX_BYTES).text || "unknown";
 
+interface Deferred<T> {
+  promise: Promise<T>;
+  resolve: (value: T | PromiseLike<T>) => void;
+  reject: (reason?: unknown) => void;
+}
+
+const deferred = <T>(): Deferred<T> => {
+  let resolve: Deferred<T>["resolve"] | undefined;
+  let reject: Deferred<T>["reject"] | undefined;
+  const promise = new Promise<T>((resolvePromise, rejectPromise) => {
+    resolve = resolvePromise;
+    reject = rejectPromise;
+  });
+  if (resolve === undefined || reject === undefined) throw new Error("Deferred promise initialization failed");
+  return { promise, resolve, reject };
+};
+
+const withoutResultPreview = (generation: SubagentGeneration): SubagentGeneration => {
+  const { resultPreview: _resultPreview, ...withoutPreview } = generation;
+  return withoutPreview;
+};
+
 const safeResultPreview = (output: string): string => {
   let safe = "";
   for (let index = 0; index < output.length;) {
@@ -390,16 +412,14 @@ export class SubagentManager {
   closeAll(): Promise<void> {
     if (this.closeAllPromise) return this.closeAllPromise;
 
-    let resolveOperation!: () => void;
-    const operation = new Promise<void>((resolve) => {
-      resolveOperation = resolve;
-    });
+    const deferredOperation = deferred<void>();
+    const operation = deferredOperation.promise;
     this.closeAllPromise = operation;
     this.closingAll = true;
 
     const closes = [...this.sessions.values()].map((entry) => this.close(entry.session.id));
     void Promise.allSettled(closes).then(() => {
-      resolveOperation();
+      deferredOperation.resolve();
     });
     void operation.then(() => {
       if (this.closeAllPromise !== operation) return;
@@ -413,23 +433,19 @@ export class SubagentManager {
   shutdown(): Promise<void> {
     if (this.shutdownPromise) return this.shutdownPromise;
 
-    let resolveOperation!: () => void;
-    let rejectOperation!: (error: unknown) => void;
-    const operation = new Promise<void>((resolve, reject) => {
-      resolveOperation = resolve;
-      rejectOperation = reject;
-    });
+    const deferredOperation = deferred<void>();
+    const operation = deferredOperation.promise;
     this.shutdownPromise = operation;
 
     try {
       void this.closeAll().then(
         () => {
-          void this.waitForNoOpenChildren().then(resolveOperation, rejectOperation);
+          void this.waitForNoOpenChildren().then(deferredOperation.resolve, deferredOperation.reject);
         },
-        rejectOperation,
+        deferredOperation.reject,
       );
     } catch (error) {
-      rejectOperation(error);
+      deferredOperation.reject(error);
     }
     const clearOperation = () => {
       if (this.shutdownPromise === operation) this.shutdownPromise = undefined;
@@ -522,7 +538,9 @@ export class SubagentManager {
 
   collect(id: string): SubagentSession {
     const entry = this.requireReadyResult(id, "collect");
-    const preview = safeResultPreview(entry.session.generation.result!.output);
+    const result = entry.session.generation.result;
+    if (!result) throw new Error(`Session ${id} no longer has a ready result to collect`);
+    const preview = safeResultPreview(result.output);
     // Build the complete return value before crossing the irreversible result-release barrier.
     const collected = structuredClone({
       ...entry.session,
@@ -530,12 +548,12 @@ export class SubagentManager {
         ...entry.session.generation,
         resultState: "collected" as const,
         ...(preview ? { resultPreview: preview } : {}),
-        result: entry.session.generation.result!,
+        result,
       },
     });
     entry.session.generation.resultState = "collected";
     if (preview) entry.session.generation.resultPreview = preview;
-    else delete entry.session.generation.resultPreview;
+    else entry.session.generation = withoutResultPreview(entry.session.generation);
     entry.session.generation.result = undefined;
     entry.partialResult = undefined;
     this.pump();
@@ -547,7 +565,7 @@ export class SubagentManager {
   discard(id: string): SubagentSessionSnapshot {
     const entry = this.requireReadyResult(id, "discard");
     entry.session.generation.resultState = "discarded";
-    delete entry.session.generation.resultPreview;
+    entry.session.generation = withoutResultPreview(entry.session.generation);
     entry.session.generation.result = undefined;
     entry.partialResult = undefined;
     const discarded = this.snapshot(entry);
@@ -602,7 +620,14 @@ export class SubagentManager {
       let hasTimer = false;
       let unsubscribe: (() => void) | undefined;
       let abortSubscribed = false;
-      let settle!: (outcome: WaitOutcome, observed?: readonly SubagentSessionSnapshot[]) => void;
+      const settle = (outcome: WaitOutcome, observed?: readonly SubagentSessionSnapshot[]): void => {
+        if (settled) return;
+        const current = this.waitSnapshots(options.ids, observed);
+        if (outcome === "completed" && !this.waitSatisfied(current, options.until)) return;
+        settled = true;
+        cleanup();
+        resolve(this.waitResult(outcome, options, startedAt, current));
+      };
       const onAbort = () => settle("aborted");
 
       const cleanup = () => {
@@ -618,15 +643,6 @@ export class SubagentManager {
           options.signal?.removeEventListener("abort", onAbort);
         }
         releaseTombstones();
-      };
-
-      settle = (outcome, observed?: readonly SubagentSessionSnapshot[]) => {
-        if (settled) return;
-        const current = this.waitSnapshots(options.ids, observed);
-        if (outcome === "completed" && !this.waitSatisfied(current, options.until)) return;
-        settled = true;
-        cleanup();
-        resolve(this.waitResult(outcome, options, startedAt, current));
       };
 
       try {
@@ -784,7 +800,7 @@ export class SubagentManager {
     const resumingHelp = generation.state === "waiting_for_parent" && entry.helpReply !== undefined;
     const answeredHelpReportId = resumingHelp ? session.pendingHelpReportId : undefined;
     const answeredHelpQuestion = resumingHelp ? session.pendingHelpQuestion : undefined;
-    const prompt = resumingHelp ? entry.helpReply! : entry.generationPrompt ?? session.request.task;
+    const prompt = entry.helpReply ?? entry.generationPrompt ?? session.request.task;
     entry.generationPrompt = undefined;
     if (resumingHelp && entry.helpResumeUsage === undefined) {
       entry.helpResumeUsage = structuredClone(generation.usage);
@@ -893,7 +909,8 @@ export class SubagentManager {
       entry.session.generation.state = "waiting_for_parent";
       entry.session.generation.result = undefined;
       entry.session.generation.resultState = "none";
-      this.emitEvent({ type: "help_waiting", report: entry.helpReport! });
+      const helpReport = entry.helpReport;
+      if (helpReport !== undefined) this.emitEvent({ type: "help_waiting", report: helpReport });
       this.pump();
       this.notify();
       return;
@@ -975,7 +992,9 @@ export class SubagentManager {
   }
 
   private normalizeFailure(error: unknown, launchProfile?: AgentProfile): ReturnType<typeof truncateUtf8> {
-    const message = error instanceof Error ? error.message : typeof error === "string" ? error : "Child session failed";
+    let message = "Child session failed";
+    if (error instanceof Error) message = error.message;
+    else if (typeof error === "string") message = error;
     return truncateUtf8(
       launchProfile ? redactLaunchProfileValues(message, launchProfile) : message,
       CAPTURED_TEXT_MAX_BYTES,
@@ -1013,16 +1032,17 @@ export class SubagentManager {
       generation.finishedAt = this.now();
       const partial = entry.partialResult ?? this.emptyPartialResult();
       const { stderr: _stderr, errorMessage: _errorMessage, errorTruncation: _errorTruncation, stderrTruncation: _stderrTruncation, ...fallback } = partial;
-      const stderr = exit && (exit.stderr.length > 0 || exit.stderrTruncation)
-        ? exit.stderrTruncation
+      let stderr: ReturnType<typeof truncateUtf8> = { text: partial.stderr, truncation: partial.stderrTruncation };
+      if (exit && (exit.stderr.length > 0 || exit.stderrTruncation)) {
+        stderr = exit.stderrTruncation
           ? { text: exit.stderr, truncation: exit.stderrTruncation }
-          : truncateUtf8(exit.stderr, CAPTURED_TEXT_MAX_BYTES)
-        : { text: partial.stderr, truncation: partial.stderrTruncation };
-      const error = exit?.error !== undefined
-        ? this.exitFailure(exit)
-        : partial.errorMessage === undefined
-          ? failure
-          : { text: partial.errorMessage, truncation: partial.errorTruncation };
+          : truncateUtf8(exit.stderr, CAPTURED_TEXT_MAX_BYTES);
+      }
+      let error = failure;
+      if (exit?.error !== undefined) error = this.exitFailure(exit);
+      else if (partial.errorMessage !== undefined) {
+        error = { text: partial.errorMessage, truncation: partial.errorTruncation };
+      }
       generation.result = {
         ...fallback,
         stderr: stderr.text,
@@ -1067,9 +1087,9 @@ export class SubagentManager {
     const generation = entry.session.generation;
     if (generation.resultState === "ready") {
       generation.resultState = "discarded";
-      delete generation.resultPreview;
+      entry.session.generation = withoutResultPreview(generation);
     }
-    generation.result = undefined;
+    entry.session.generation.result = undefined;
     entry.partialResult = undefined;
   }
 
@@ -1118,9 +1138,9 @@ export class SubagentManager {
     }
     if (generation.resultState === "ready") {
       generation.resultState = "discarded";
-      delete generation.resultPreview;
+      entry.session.generation = withoutResultPreview(generation);
     }
-    generation.result = undefined;
+    entry.session.generation.result = undefined;
     entry.session.state = "closed";
     this.releaseActiveSlot(entry);
     const closed = this.snapshot(entry);
@@ -1145,9 +1165,9 @@ export class SubagentManager {
     }
     if (generation.resultState === "ready") {
       generation.resultState = "discarded";
-      delete generation.resultPreview;
+      entry.session.generation = withoutResultPreview(generation);
     }
-    generation.result = undefined;
+    entry.session.generation.result = undefined;
     entry.session.state = "failed";
     entry.session.failedAt = this.now();
     entry.session.errorMessage = this.normalizeFailure(error).text;
@@ -1326,7 +1346,8 @@ export class SubagentManager {
     const sessions = observed ?? ids.map((id) => this.snapshot(this.requireSession(id)));
     const byId = new Map(sessions.map((session) => [session.id, session]));
     return ids.map((id) => {
-      const session = byId.get(id)!;
+      const session = byId.get(id);
+      if (!session) throw new Error(`Unknown subagent session: ${id}`);
       return {
         id: session.id,
         generation: session.generation.number,
