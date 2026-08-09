@@ -780,6 +780,124 @@ test("graceful close is idempotent for concurrent calls", async () => {
   assert.deepEqual(child.signals, []);
 });
 
+test("assistant output text deltas publish one rolling preview before authoritative message_end text", async () => {
+  const child = new FakeChildProcess();
+  const session = await openReadySession(child);
+  const events: unknown[] = [];
+  session.subscribe((event) => events.push(event));
+
+  child.stdout.emit("data", Buffer.from(`${JSON.stringify({
+    type: "message_update",
+    assistantMessageEvent: { type: "thinking_delta", delta: "private reasoning" },
+  })}\n${JSON.stringify({
+    type: "message_update",
+    assistantMessageEvent: { type: "toolcall_delta", delta: "private tool arguments" },
+  })}\n${JSON.stringify({
+    type: "message_update",
+    assistantMessageEvent: { type: "text_delta", contentIndex: 0, delta: "Hello" },
+  })}\n${JSON.stringify({
+    type: "message_update",
+    assistantMessageEvent: { type: "text_delta", contentIndex: 0, delta: " world" },
+  })}\n`));
+
+  child.stdout.emit("data", Buffer.from(`${JSON.stringify({
+    type: "message_end",
+    message: {
+      role: "assistant",
+      content: [
+        { type: "text", text: "Authoritative final text" },
+        { type: "thinking", thinking: "private final reasoning" },
+        { type: "toolCall", arguments: { command: "private final tool arguments" } },
+      ],
+    },
+  })}\n`));
+
+  assert.deepEqual(events, [
+    { type: "output", text: "Hello" },
+    { type: "output", text: "Hello world" },
+    { type: "output", text: "Authoritative final text" },
+  ]);
+});
+
+test("assistant output discards its partial preview when an assistant message ends without text", async () => {
+  const child = new FakeChildProcess();
+  const session = await openReadySession(child);
+  const events: unknown[] = [];
+  session.subscribe((event) => events.push(event));
+
+  child.stdout.emit("data", Buffer.from(`${JSON.stringify({
+    type: "message_update",
+    assistantMessageEvent: { type: "text_delta", contentIndex: 0, delta: "Before tool call" },
+  })}\n${JSON.stringify({
+    type: "message_end",
+    message: { role: "assistant", content: [{ type: "toolCall", arguments: { command: "private" } }] },
+  })}\n${JSON.stringify({
+    type: "message_update",
+    assistantMessageEvent: { type: "text_delta", contentIndex: 0, delta: "Next message" },
+  })}\n`));
+
+  assert.deepEqual(events, [
+    { type: "output", text: "Before tool call" },
+    { type: "output", text: "Next message" },
+  ]);
+});
+
+test("assistant output text delta truncation preserves UTF-8 boundaries", async () => {
+  const child = new FakeChildProcess();
+  const session = await openReadySession(child);
+  const events: unknown[] = [];
+  session.subscribe((event) => events.push(event));
+  const text = `${"x".repeat((50 * 1024) - 2)}😀`;
+
+  child.stdout.emit("data", Buffer.from(`${JSON.stringify({
+    type: "message_update",
+    assistantMessageEvent: { type: "text_delta", contentIndex: 0, delta: text },
+  })}\n`));
+
+  assert.deepEqual(events, [{
+    type: "output",
+    text: "x".repeat((50 * 1024) - 2),
+    truncation: { originalBytes: (50 * 1024) + 2, keptBytes: (50 * 1024) - 2 },
+  }]);
+});
+
+test("assistant output truncation metadata tracks all deltas and authoritative output", async () => {
+  const child = new FakeChildProcess();
+  const session = await openReadySession(child);
+  const events: unknown[] = [];
+  session.subscribe((event) => events.push(event));
+  const oversized = "x".repeat(60 * 1024);
+
+  child.stdout.emit("data", Buffer.from(`${JSON.stringify({
+    type: "message_update",
+    assistantMessageEvent: { type: "text_delta", contentIndex: 0, delta: oversized },
+  })}\n${JSON.stringify({
+    type: "message_update",
+    assistantMessageEvent: { type: "text_delta", contentIndex: 0, delta: "y" },
+  })}\n${JSON.stringify({
+    type: "message_end",
+    message: { role: "assistant", content: [{ type: "text", text: oversized }] },
+  })}\n`));
+
+  assert.deepEqual(events, [
+    {
+      type: "output",
+      text: "x".repeat(50 * 1024),
+      truncation: { originalBytes: 60 * 1024, keptBytes: 50 * 1024 },
+    },
+    {
+      type: "output",
+      text: "x".repeat(50 * 1024),
+      truncation: { originalBytes: (60 * 1024) + 1, keptBytes: 50 * 1024 },
+    },
+    {
+      type: "output",
+      text: "x".repeat(50 * 1024),
+      truncation: { originalBytes: 60 * 1024, keptBytes: 50 * 1024 },
+    },
+  ]);
+});
+
 test("settles readiness when private prompt cleanup fails", async (t) => {
   const child = new FakeChildProcess();
   const runner = new PiRpcSessionRunner({

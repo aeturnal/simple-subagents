@@ -28,6 +28,12 @@ interface StdoutParserState {
   buffer: string;
 }
 
+interface AssistantOutputCapture {
+  text: string;
+  originalBytes: number;
+  exhausted: boolean;
+}
+
 export interface SessionOpenOptions {
   cwd: string;
   profile: AgentProfile;
@@ -151,6 +157,8 @@ export class PiRpcSessionRunner implements SessionRunner {
   private readonly clearTimer: (timer: unknown) => void;
   private readonly fileExists: (path: string) => boolean;
   private readonly pendingCommands = new WeakMap<SpawnedSessionProcess, Map<string, PendingCommand>>();
+  private readonly subscribers = new WeakMap<SpawnedSessionProcess, Set<(event: SessionEvent) => void>>();
+  private readonly outputCaptures = new WeakMap<SpawnedSessionProcess, AssistantOutputCapture>();
 
   constructor(dependencies: PiRpcSessionRunnerDependencies = {}) {
     this.spawnProcess = dependencies.spawnProcess ?? defaultSpawnProcess;
@@ -234,7 +242,10 @@ export class PiRpcSessionRunner implements SessionRunner {
             settle();
             continue;
           }
-          if (child) this.handleCommandResponse(child, response);
+          if (child) {
+            this.handleCommandResponse(child, response);
+            this.reduceEvent(child, response);
+          }
         }
       };
       const onStderr = (data: Buffer) => appendStderr(stderrDecoder.write(data));
@@ -274,6 +285,8 @@ export class PiRpcSessionRunner implements SessionRunner {
     removePersistentListeners: () => void,
   ): RunningSubagentSession {
     this.pendingCommands.set(child, new Map());
+    this.subscribers.set(child, new Set());
+    this.outputCaptures.set(child, { text: "", originalBytes: 0, exhausted: false });
     let exited = false;
     let closeTimer: unknown;
     let closePromise: Promise<void> | undefined;
@@ -292,6 +305,9 @@ export class PiRpcSessionRunner implements SessionRunner {
       removePersistentListeners();
       child.removeListener("close", onClose);
       child.removeListener("error", onError);
+      this.subscribers.get(child)?.clear();
+      this.subscribers.delete(child);
+      this.outputCaptures.delete(child);
     };
     const rejectPendingCommands = (error: Error) => {
       const pendingCommands = this.pendingCommands.get(child);
@@ -392,9 +408,70 @@ export class PiRpcSessionRunner implements SessionRunner {
       steer: (message) => this.sendCommand(child, "steer", message),
       abort: () => this.sendCommand(child, "abort"),
       close,
-      subscribe: () => () => {},
+      subscribe: (listener) => {
+        const subscribers = this.subscribers.get(child);
+        if (!subscribers) return () => {};
+        subscribers.add(listener);
+        return () => subscribers.delete(listener);
+      },
       closed,
     };
+  }
+
+  private reduceEvent(child: SpawnedSessionProcess, value: unknown): void {
+    if (value === null || typeof value !== "object" || Array.isArray(value)) return;
+    const event = value as Record<string, unknown>;
+    const capture = this.outputCaptures.get(child);
+    if (!capture) return;
+
+    if (event.type === "message_update") {
+      const assistantEvent = event.assistantMessageEvent;
+      if (assistantEvent === null || typeof assistantEvent !== "object" || Array.isArray(assistantEvent)) return;
+      const deltaEvent = assistantEvent as Record<string, unknown>;
+      if (deltaEvent.type !== "text_delta" || typeof deltaEvent.delta !== "string") return;
+
+      capture.originalBytes += Buffer.byteLength(deltaEvent.delta, "utf8");
+      if (!capture.exhausted) {
+        const captured = truncateUtf8(capture.text + deltaEvent.delta, CAPTURED_TEXT_MAX_BYTES);
+        capture.text = captured.text;
+        capture.exhausted = captured.truncation !== undefined;
+      }
+      this.emitOutput(child, capture.text, capture.originalBytes);
+      return;
+    }
+
+    if (event.type !== "message_end") return;
+    const message = event.message;
+    if (message === null || typeof message !== "object" || Array.isArray(message)) return;
+    const assistant = message as Record<string, unknown>;
+    if (assistant.role !== "assistant" || !Array.isArray(assistant.content)) return;
+
+    let text: string | undefined;
+    for (const part of assistant.content) {
+      if (part === null || typeof part !== "object" || Array.isArray(part)) continue;
+      const content = part as Record<string, unknown>;
+      if (content.type === "text" && typeof content.text === "string") {
+        text = content.text;
+        break;
+      }
+    }
+    if (text !== undefined) {
+      const captured = truncateUtf8(text, CAPTURED_TEXT_MAX_BYTES);
+      this.emitOutput(child, captured.text, Buffer.byteLength(text, "utf8"));
+    }
+    capture.text = "";
+    capture.originalBytes = 0;
+    capture.exhausted = false;
+  }
+
+  private emitOutput(child: SpawnedSessionProcess, text: string, originalBytes: number): void {
+    const keptBytes = Buffer.byteLength(text, "utf8");
+    const event: SessionEvent = {
+      type: "output",
+      text,
+      ...(originalBytes > keptBytes ? { truncation: { originalBytes, keptBytes } } : {}),
+    };
+    for (const listener of this.subscribers.get(child) ?? []) listener(event);
   }
 
   private sendCommand(child: SpawnedSessionProcess, command: ChildCommand, message?: string): Promise<void> {
@@ -422,7 +499,7 @@ export class PiRpcSessionRunner implements SessionRunner {
       try {
         responses.push(JSON.parse(line) as unknown);
       } catch {
-        // Malformed output is discarded because event reduction is not implemented yet.
+        // Malformed output is discarded and never retained.
       }
     }
     return responses;
