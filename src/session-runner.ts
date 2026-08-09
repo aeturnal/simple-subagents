@@ -36,6 +36,18 @@ interface AssistantOutputCapture {
   previewPublished: boolean;
 }
 
+interface AssistantTelemetryCapture {
+  usage: UsageStats;
+  model?: string;
+}
+
+const emptyUsage = (): UsageStats => ({ input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0, turns: 0 });
+
+const asRecord = (value: unknown): Record<string, unknown> | undefined =>
+  value !== null && typeof value === "object" && !Array.isArray(value) ? value as Record<string, unknown> : undefined;
+
+const asNumber = (value: unknown): number => typeof value === "number" ? value : 0;
+
 export interface SessionOpenOptions {
   cwd: string;
   profile: AgentProfile;
@@ -161,6 +173,7 @@ export class PiRpcSessionRunner implements SessionRunner {
   private readonly pendingCommands = new WeakMap<SpawnedSessionProcess, Map<string, PendingCommand>>();
   private readonly subscribers = new WeakMap<SpawnedSessionProcess, Set<(event: SessionEvent) => void>>();
   private readonly outputCaptures = new WeakMap<SpawnedSessionProcess, AssistantOutputCapture>();
+  private readonly telemetryCaptures = new WeakMap<SpawnedSessionProcess, AssistantTelemetryCapture>();
   private readonly activeReasoning = new WeakMap<SpawnedSessionProcess, boolean>();
 
   constructor(dependencies: PiRpcSessionRunnerDependencies = {}) {
@@ -290,6 +303,7 @@ export class PiRpcSessionRunner implements SessionRunner {
     this.pendingCommands.set(child, new Map());
     this.subscribers.set(child, new Set());
     this.outputCaptures.set(child, { text: "", originalBytes: 0, exhausted: false, previewPublished: false });
+    this.telemetryCaptures.set(child, { usage: emptyUsage() });
     let exited = false;
     let closeTimer: unknown;
     let closePromise: Promise<void> | undefined;
@@ -311,6 +325,7 @@ export class PiRpcSessionRunner implements SessionRunner {
       this.subscribers.get(child)?.clear();
       this.subscribers.delete(child);
       this.outputCaptures.delete(child);
+      this.telemetryCaptures.delete(child);
       this.activeReasoning.delete(child);
     };
     const rejectPendingCommands = (error: Error) => {
@@ -472,8 +487,10 @@ export class PiRpcSessionRunner implements SessionRunner {
     const message = event.message;
     if (message === null || typeof message !== "object" || Array.isArray(message)) return;
     const assistant = message as Record<string, unknown>;
-    if (assistant.role !== "assistant" || !Array.isArray(assistant.content)) return;
+    if (assistant.role !== "assistant") return;
     this.activeReasoning.delete(child);
+    this.emitTelemetry(child, assistant);
+    if (!Array.isArray(assistant.content)) return;
 
     const textParts: string[] = [];
     for (const part of assistant.content) {
@@ -490,6 +507,29 @@ export class PiRpcSessionRunner implements SessionRunner {
     capture.originalBytes = 0;
     capture.exhausted = false;
     capture.previewPublished = false;
+  }
+
+  private emitTelemetry(child: SpawnedSessionProcess, assistant: Record<string, unknown>): void {
+    const capture = this.telemetryCaptures.get(child);
+    if (!capture) return;
+
+    capture.usage.turns += 1;
+    const usage = asRecord(assistant.usage);
+    if (usage) {
+      capture.usage.input += asNumber(usage.input);
+      capture.usage.output += asNumber(usage.output);
+      capture.usage.cacheRead += asNumber(usage.cacheRead);
+      capture.usage.cacheWrite += asNumber(usage.cacheWrite);
+      const cost = asRecord(usage.cost);
+      capture.usage.cost += cost ? asNumber(cost.total) : asNumber(usage.cost);
+    }
+    if (typeof assistant.model === "string") capture.model = assistant.model;
+
+    this.emit(child, {
+      type: "telemetry",
+      usage: { ...capture.usage },
+      ...(capture.model === undefined ? {} : { model: capture.model }),
+    });
   }
 
   private emitOutput(child: SpawnedSessionProcess, text: string, originalBytes: number): void {

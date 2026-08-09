@@ -826,6 +826,84 @@ test("assistant output text deltas publish one rolling preview before concatenat
   );
 });
 
+test("telemetry accumulates each authoritative assistant message without using related event copies", async () => {
+  const child = new FakeChildProcess();
+  const session = await openReadySession(child);
+  const events: unknown[] = [];
+  session.subscribe((event) => events.push(event));
+  const firstMessage = {
+    role: "assistant",
+    content: [{ type: "text", text: "First" }],
+    usage: { input: 3, output: 5, cacheRead: 7, cacheWrite: 11, cost: { total: 0.25 } },
+    model: "openai-codex/gpt-5.6-terra",
+  };
+  const emit = (event: unknown): void => {
+    child.stdout.emit("data", Buffer.from(`${JSON.stringify(event)}\n`));
+  };
+
+  emit({
+    type: "message_update",
+    assistantMessageEvent: {
+      type: "text_delta",
+      delta: "preview",
+      usage: { input: 1000 },
+      model: "untrusted-update-model",
+    },
+  });
+  emit({ type: "turn_end", message: firstMessage, toolResults: [] });
+  emit({ type: "agent_end", messages: [firstMessage], willRetry: false });
+  emit({ type: "message_end", message: firstMessage });
+  emit({
+    type: "message_end",
+    message: {
+      role: "assistant",
+      content: [],
+      usage: { input: 13, output: 17, cacheRead: 19, cacheWrite: 23, cost: { total: 0.5 } },
+    },
+  });
+  emit({
+    type: "message_end",
+    message: {
+      role: "assistant",
+      content: [],
+      usage: { input: 29, output: 31, cacheRead: 37, cacheWrite: 41, cost: { total: 0.75 } },
+      model: "openai-codex/gpt-5.6-sol",
+    },
+  });
+
+  assert.deepEqual(
+    events.filter((event): event is { type: "telemetry"; usage: unknown; model?: string } =>
+      event !== null && typeof event === "object" && (event as { type?: unknown }).type === "telemetry",
+    ),
+    [
+      {
+        type: "telemetry",
+        usage: { input: 3, output: 5, cacheRead: 7, cacheWrite: 11, cost: 0.25, turns: 1 },
+        model: "openai-codex/gpt-5.6-terra",
+      },
+      {
+        type: "telemetry",
+        usage: { input: 16, output: 22, cacheRead: 26, cacheWrite: 34, cost: 0.75, turns: 2 },
+        model: "openai-codex/gpt-5.6-terra",
+      },
+      {
+        type: "telemetry",
+        usage: { input: 45, output: 53, cacheRead: 63, cacheWrite: 75, cost: 1.5, turns: 3 },
+        model: "openai-codex/gpt-5.6-sol",
+      },
+    ],
+  );
+  assert.deepEqual(
+    events.filter((event): event is { type: "output"; text: string } =>
+      event !== null && typeof event === "object" && (event as { type?: unknown }).type === "output",
+    ),
+    [
+      { type: "output", text: "preview" },
+      { type: "output", text: "First" },
+    ],
+  );
+});
+
 test("assistant output replaces its partial preview with empty text when an assistant message ends without text", async () => {
   const child = new FakeChildProcess();
   const session = await openReadySession(child);
@@ -843,11 +921,16 @@ test("assistant output replaces its partial preview with empty text when an assi
     assistantMessageEvent: { type: "text_delta", contentIndex: 0, delta: "Next message" },
   })}\n`));
 
-  assert.deepEqual(events, [
-    { type: "output", text: "Before tool call" },
-    { type: "output", text: "" },
-    { type: "output", text: "Next message" },
-  ]);
+  assert.deepEqual(
+    events.filter((event): event is { type: "output"; text: string } =>
+      event !== null && typeof event === "object" && (event as { type?: unknown }).type === "output",
+    ),
+    [
+      { type: "output", text: "Before tool call" },
+      { type: "output", text: "" },
+      { type: "output", text: "Next message" },
+    ],
+  );
 });
 
 test("assistant output isolates throwing subscribers while processing later records", async () => {
@@ -884,11 +967,16 @@ test("assistant output isolates throwing subscribers while processing later reco
   });
 
   await acceptance;
-  assert.deepEqual(events, [
-    { type: "output", text: "Preview" },
-    { type: "output", text: "Final" },
-    { type: "output", text: "Next" },
-  ]);
+  assert.deepEqual(
+    events.filter((event): event is { type: "output"; text: string } =>
+      event !== null && typeof event === "object" && (event as { type?: unknown }).type === "output",
+    ),
+    [
+      { type: "output", text: "Preview" },
+      { type: "output", text: "Final" },
+      { type: "output", text: "Next" },
+    ],
+  );
 });
 
 test("activity labels use only safe tool names and redact reasoning, arguments, and results", async () => {
@@ -1042,23 +1130,28 @@ test("assistant output truncation metadata tracks all deltas and authoritative o
     message: { role: "assistant", content: [{ type: "text", text: oversized }] },
   })}\n`));
 
-  assert.deepEqual(events, [
-    {
-      type: "output",
-      text: "x".repeat(50 * 1024),
-      truncation: { originalBytes: 60 * 1024, keptBytes: 50 * 1024 },
-    },
-    {
-      type: "output",
-      text: "x".repeat(50 * 1024),
-      truncation: { originalBytes: (60 * 1024) + 1, keptBytes: 50 * 1024 },
-    },
-    {
-      type: "output",
-      text: "x".repeat(50 * 1024),
-      truncation: { originalBytes: 60 * 1024, keptBytes: 50 * 1024 },
-    },
-  ]);
+  assert.deepEqual(
+    events.filter((event): event is { type: "output"; text: string } =>
+      event !== null && typeof event === "object" && (event as { type?: unknown }).type === "output",
+    ),
+    [
+      {
+        type: "output",
+        text: "x".repeat(50 * 1024),
+        truncation: { originalBytes: 60 * 1024, keptBytes: 50 * 1024 },
+      },
+      {
+        type: "output",
+        text: "x".repeat(50 * 1024),
+        truncation: { originalBytes: (60 * 1024) + 1, keptBytes: 50 * 1024 },
+      },
+      {
+        type: "output",
+        text: "x".repeat(50 * 1024),
+        truncation: { originalBytes: 60 * 1024, keptBytes: 50 * 1024 },
+      },
+    ],
+  );
 });
 
 test("settles readiness when private prompt cleanup fails", async (t) => {
