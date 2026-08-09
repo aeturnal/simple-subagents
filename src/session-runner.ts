@@ -27,6 +27,7 @@ interface PendingCommand {
 interface StdoutParserState {
   decoder: StringDecoder;
   buffer: string;
+  discardUntilLineFeed: boolean;
 }
 
 interface ParsedStdoutRecord {
@@ -240,7 +241,7 @@ export class PiRpcSessionRunner implements SessionRunner {
       let prompt: { dir: string; path: string } | undefined;
       let timer: unknown;
       let settled = false;
-      const stdoutParser: StdoutParserState = { decoder: new StringDecoder("utf8"), buffer: "" };
+      const stdoutParser: StdoutParserState = { decoder: new StringDecoder("utf8"), buffer: "", discardUntilLineFeed: false };
       let stderrDecoder = new StringDecoder("utf8");
       let stderrCapture: StderrCapture = { text: "", originalBytes: 0 };
       let stderrFinished = false;
@@ -263,16 +264,8 @@ export class PiRpcSessionRunner implements SessionRunner {
         return stderrCapture.text;
       };
       const getStderrCapture = (): StderrCapture => ({ ...stderrCapture });
-      const flushStderrCapture = (): StderrCapture => {
-        appendStderr(stderrDecoder.end(), 0);
-        stderrDecoder = new StringDecoder("utf8");
-        return getStderrCapture();
-      };
       const resetStderrCapture = () => {
-        stderrDecoder.end();
-        stderrDecoder = new StringDecoder("utf8");
         stderrCapture = { text: "", originalBytes: 0 };
-        stderrFinished = false;
       };
       const cleanupPrompt = () => {
         if (!prompt) return;
@@ -301,7 +294,7 @@ export class PiRpcSessionRunner implements SessionRunner {
         }
         cleanupPrompt();
         if (error) reject(error);
-        else if (child) resolve(this.session(child, finishStderr, flushStderrCapture, resetStderrCapture, removePersistentListeners));
+        else if (child) resolve(this.session(child, finishStderr, getStderrCapture, resetStderrCapture, removePersistentListeners));
         else reject(new Error("Child Pi RPC process was not started"));
       };
       const removePersistentListeners = () => {
@@ -327,7 +320,7 @@ export class PiRpcSessionRunner implements SessionRunner {
           }
           if (child) {
             this.handleCommandResponse(child, response, resetStderrCapture);
-            this.reduceEvent(child, response, flushStderrCapture);
+            this.reduceEvent(child, response, getStderrCapture);
           }
         }
       };
@@ -365,7 +358,7 @@ export class PiRpcSessionRunner implements SessionRunner {
   private session(
     child: SpawnedSessionProcess,
     finishStderr: () => string,
-    flushStderrCapture: () => StderrCapture,
+    getStderrCapture: () => StderrCapture,
     resetStderrCapture: () => void,
     removePersistentListeners: () => void,
   ): RunningSubagentSession {
@@ -529,12 +522,12 @@ export class PiRpcSessionRunner implements SessionRunner {
     if (generation?.active) generation.malformedEventCount += 1;
   }
 
-  private settleGeneration(child: SpawnedSessionProcess, flushStderrCapture: () => StderrCapture): void {
+  private settleGeneration(child: SpawnedSessionProcess, getStderrCapture: () => StderrCapture): void {
     const generation = this.generationCaptures.get(child);
     const telemetry = this.telemetryCaptures.get(child);
     if (!generation?.active || !telemetry) return;
 
-    const stderr = flushStderrCapture();
+    const stderr = getStderrCapture();
     const result: SessionResult = {
       output: generation.output,
       stderr: stderr.text,
@@ -551,14 +544,14 @@ export class PiRpcSessionRunner implements SessionRunner {
     this.emit(child, { type: "settled", result });
   }
 
-  private reduceEvent(child: SpawnedSessionProcess, value: unknown, flushStderrCapture: () => StderrCapture): void {
+  private reduceEvent(child: SpawnedSessionProcess, value: unknown, getStderrCapture: () => StderrCapture): void {
     if (value === null || typeof value !== "object" || Array.isArray(value)) return;
     const event = value as Record<string, unknown>;
     const capture = this.outputCaptures.get(child);
     if (!capture) return;
 
     if (event.type === "agent_settled") {
-      this.settleGeneration(child, flushStderrCapture);
+      this.settleGeneration(child, getStderrCapture);
       return;
     }
 
@@ -620,6 +613,8 @@ export class PiRpcSessionRunner implements SessionRunner {
     const generation = this.generationCaptures.get(child);
     if (generation?.active) {
       generation.stopReason = typeof assistant.stopReason === "string" ? assistant.stopReason : generation.stopReason;
+      generation.errorMessage = undefined;
+      generation.errorTruncation = undefined;
       if (typeof assistant.errorMessage === "string") {
         const error = truncateUtf8(assistant.errorMessage, CAPTURED_TEXT_MAX_BYTES);
         generation.errorMessage = error.text;
@@ -712,7 +707,15 @@ export class PiRpcSessionRunner implements SessionRunner {
   }
 
   private parseStdout(parser: StdoutParserState, data: Buffer): ParsedStdoutRecord[] {
-    parser.buffer += parser.decoder.write(data);
+    const decoded = parser.decoder.write(data);
+    if (parser.discardUntilLineFeed) {
+      const lineFeed = decoded.indexOf("\n");
+      if (lineFeed < 0) return [];
+      parser.discardUntilLineFeed = false;
+      parser.buffer = decoded.slice(lineFeed + 1);
+    } else {
+      parser.buffer += decoded;
+    }
     const lines = parser.buffer.split("\n");
     parser.buffer = lines.pop() ?? "";
     const records: ParsedStdoutRecord[] = [];
@@ -728,6 +731,7 @@ export class PiRpcSessionRunner implements SessionRunner {
     }
     if (Buffer.byteLength(parser.buffer, "utf8") > CAPTURED_TEXT_MAX_BYTES) {
       parser.buffer = "";
+      parser.discardUntilLineFeed = true;
       parser.decoder = new StringDecoder("utf8");
       records.push({ malformed: true });
     }

@@ -1408,6 +1408,89 @@ test("an accepted idle prompt resets output, stderr, usage, errors, and malforme
   assert.equal(secondSettled.result.malformedEventCount, 0);
 });
 
+test("a later authoritative assistant message clears a prior error state", async () => {
+  const child = new FakeChildProcess();
+  const session = await openReadySession(child);
+  const events: unknown[] = [];
+  session.subscribe((event) => events.push(event));
+  const emit = (event: unknown): void => { child.stdout.emit("data", Buffer.from(`${JSON.stringify(event)}\n`)); };
+
+  const prompting = session.prompt("Review this change");
+  const prompt = JSON.parse(child.stdin.writes[1] ?? "") as { id: string };
+  emit({ id: prompt.id, type: "response", command: "prompt", success: true });
+  emit({ type: "message_end", message: {
+    role: "assistant", content: [], errorMessage: "first error".repeat(20_000),
+  } });
+  emit({ type: "message_end", message: { role: "assistant", content: [{ type: "text", text: "recovered" }] } });
+  emit({ type: "agent_settled" });
+  await prompting;
+
+  const settled = events.find((event): event is { type: "settled"; result: Record<string, unknown> } =>
+    event !== null && typeof event === "object" && (event as { type?: unknown }).type === "settled",
+  );
+  assert.ok(settled);
+  assert.equal(settled.result.output, "recovered");
+  assert.equal(settled.result.errorMessage, undefined);
+  assert.equal(settled.result.errorTruncation, undefined);
+});
+
+test("an oversized partial stdout record discards its valid-looking suffix until a newline", async () => {
+  const child = new FakeChildProcess();
+  const session = await openReadySession(child);
+  const events: unknown[] = [];
+  session.subscribe((event) => events.push(event));
+
+  const prompting = session.prompt("Review this change");
+  const prompt = JSON.parse(child.stdin.writes[1] ?? "") as { id: string };
+  child.stdout.emit("data", Buffer.from(`${JSON.stringify({ id: prompt.id, type: "response", command: "prompt", success: true })}\n`));
+  child.stdout.emit("data", Buffer.from("x".repeat(50 * 1024 + 1)));
+  child.stdout.emit("data", Buffer.from(`${JSON.stringify({ type: "agent_settled" })}\n${JSON.stringify({
+    type: "message_end",
+    message: { role: "assistant", content: [{ type: "text", text: "after discard" }] },
+  })}\n${JSON.stringify({ type: "agent_settled" })}\n`));
+  await prompting;
+
+  const settled = events.filter((event): event is { type: "settled"; result: Record<string, unknown> } =>
+    event !== null && typeof event === "object" && (event as { type?: unknown }).type === "settled",
+  );
+  assert.equal(settled.length, 1);
+  const result = settled[0]?.result;
+  assert.ok(result);
+  assert.equal(result.output, "after discard");
+  assert.equal(result.malformedEventCount, 1);
+});
+
+test("split multibyte stderr survives settlement and prompt reset without replacement characters", async () => {
+  const child = new FakeChildProcess();
+  const session = await openReadySession(child);
+  const events: unknown[] = [];
+  session.subscribe((event) => events.push(event));
+  const emit = (event: unknown): void => { child.stdout.emit("data", Buffer.from(`${JSON.stringify(event)}\n`)); };
+  const euro = Buffer.from("€");
+
+  const firstPrompting = session.prompt("First task");
+  const firstPrompt = JSON.parse(child.stdin.writes[1] ?? "") as { id: string };
+  emit({ id: firstPrompt.id, type: "response", command: "prompt", success: true });
+  child.stderr.emit("data", euro.subarray(0, 2));
+  emit({ type: "agent_settled" });
+  await firstPrompting;
+
+  const secondPrompting = session.prompt("Second task");
+  const secondPrompt = JSON.parse(child.stdin.writes[2] ?? "") as { id: string };
+  emit({ id: secondPrompt.id, type: "response", command: "prompt", success: true });
+  child.stderr.emit("data", euro.subarray(2));
+  emit({ type: "agent_settled" });
+  await secondPrompting;
+
+  const settled = events.filter((event): event is { type: "settled"; result: Record<string, unknown> } =>
+    event !== null && typeof event === "object" && (event as { type?: unknown }).type === "settled",
+  );
+  assert.equal(settled.length, 2);
+  assert.equal(settled[0]?.result.stderr, "");
+  assert.equal(settled[1]?.result.stderr, "€");
+  assert.doesNotMatch(JSON.stringify(settled), /\uFFFD/u);
+});
+
 test("accepted steer retains the active generation capture", async () => {
   const child = new FakeChildProcess();
   const session = await openReadySession(child);
