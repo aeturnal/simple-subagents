@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
+import { projectJobStatus } from "../src/job-status.js";
 import { SubagentManager } from "../src/subagent-manager.js";
 import { CAPTURED_TEXT_MAX_BYTES, truncateUtf8 } from "../src/output.js";
 import { ControlledSession, ControlledSessionRunner } from "./helpers/controlled-session.ts";
@@ -294,7 +295,7 @@ test("active limit starts four generation prompts in original FIFO order after o
   ]);
 });
 
-test("ready result snapshots retain only a bounded UTF-8 output preview", async () => {
+test("ready result snapshots exclude output and error payloads", async () => {
   const runner = new ControlledSessionRunner();
   const manager = new SubagentManager({ runner, now: () => 100 });
   const result = {
@@ -316,12 +317,82 @@ test("ready result snapshots retain only a bounded UTF-8 output preview", async 
 
   const generation = manager.get("job-1")?.generation;
   assert.equal(generation?.resultState, "ready");
-  assert.equal(generation?.resultPreview, truncateUtf8(result.output, CAPTURED_TEXT_MAX_BYTES).text);
-  assert.ok(Buffer.byteLength(generation?.resultPreview ?? "", "utf8") <= CAPTURED_TEXT_MAX_BYTES);
-  assert.equal(generation?.resultPreview?.includes("private tail"), false);
-  assert.equal(JSON.stringify(generation).includes("private stderr"), false);
-  assert.equal(JSON.stringify(generation).includes("private error"), false);
+  assert.doesNotMatch(JSON.stringify(generation), /private tail|private stderr|private error/);
   assert.equal("result" in (generation ?? {}), false);
+  assert.equal("resultPreview" in (generation ?? {}), false);
+});
+
+test("safe generation snapshots retain cloned live and final telemetry without payload text", async () => {
+  const runner = new ControlledSessionRunner();
+  const manager = new SubagentManager({ runner, now: () => 100 });
+  const liveUsage = { input: 11, output: 12, cacheRead: 13, cacheWrite: 14, cost: 15, turns: 16 };
+
+  await manager.enqueue(requests(1), profiles, defaults);
+  runner.sessions[0]?.emitUncloned({ type: "output", text: "private live output" });
+  runner.sessions[0]?.emitUncloned({ type: "telemetry", usage: liveUsage, model: "openai/live-model" });
+  liveUsage.input = 99;
+
+  const live = manager.get("job-1")?.generation;
+  assert.deepEqual(live?.usage, { input: 11, output: 12, cacheRead: 13, cacheWrite: 14, cost: 15, turns: 16 });
+  assert.equal(live?.reportedModel, "openai/live-model");
+  assert.doesNotMatch(JSON.stringify(live), /private live output/);
+
+  runner.sessions[0]?.emitUncloned({
+    type: "settled",
+    result: {
+      output: "private final output",
+      stderr: "private final stderr",
+      usage: { input: 21, output: 22, cacheRead: 23, cacheWrite: 24, cost: 25, turns: 26 },
+      model: "openai/final-model",
+      errorMessage: "private final error",
+      malformedEventCount: 0,
+    },
+  });
+  await flush();
+
+  const final = manager.get("job-1")?.generation;
+  assert.deepEqual(final?.usage, { input: 21, output: 22, cacheRead: 23, cacheWrite: 24, cost: 25, turns: 26 });
+  assert.equal(final?.reportedModel, "openai/final-model");
+  assert.doesNotMatch(JSON.stringify(final), /private final (output|stderr|error)/);
+  assert.equal("resultPreview" in (final ?? {}), false);
+});
+
+test("safe snapshots and status distinguish queued follow-up from its result barrier", async () => {
+  const runner = new ControlledSessionRunner();
+  const manager = new SubagentManager({ runner, now: () => 100 });
+
+  await manager.enqueue(requests(1), profiles, defaults);
+  await manager.send("job-1", "Follow up after this result");
+
+  const running = manager.get("job-1");
+  assert.equal(running?.queuedFollowUp, true);
+  assert.equal(running?.blockedByResult, false);
+  assert.equal(projectJobStatus(running!, 100).queuedFollowUp, true);
+  assert.equal(projectJobStatus(running!, 100).blockedByResult, false);
+
+  runner.sessions[0]?.emit({
+    type: "settled",
+    result: {
+      output: "private result",
+      stderr: "",
+      usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0, turns: 1 },
+      malformedEventCount: 0,
+    },
+  });
+  await flush();
+
+  const blocked = manager.get("job-1");
+  assert.equal(blocked?.queuedFollowUp, true);
+  assert.equal(blocked?.blockedByResult, true);
+  assert.equal(projectJobStatus(blocked!, 100).queuedFollowUp, true);
+  assert.equal(projectJobStatus(blocked!, 100).blockedByResult, true);
+
+  manager.collect("job-1");
+  const released = manager.get("job-1");
+  assert.equal(released?.queuedFollowUp, false);
+  assert.equal(released?.blockedByResult, false);
+  assert.equal(projectJobStatus(released!, 100).queuedFollowUp, false);
+  assert.equal(projectJobStatus(released!, 100).blockedByResult, false);
 });
 
 test("collect returns the full ready result before releasing it and starts its queued follow-up", async () => {
@@ -348,7 +419,6 @@ test("collect returns the full ready result before releasing it and starts its q
     usage: { input: 1, output: 2, cacheRead: 3, cacheWrite: 4, cost: 5, turns: 6 },
   });
   assert.equal(manager.get("job-1")?.generation.resultState, "none");
-  assert.equal(manager.get("job-1")?.generation.resultPreview, undefined);
   assert.deepEqual(runner.sessions[0]?.prompts, ["Task 1", "Follow up"]);
   assert.equal(runner.sessions[0]?.abortCalls, 0);
   assert.equal(runner.sessions[0]?.closeCalls, 0);
@@ -378,8 +448,8 @@ test("discard releases a ready result without exposing it or closing its session
   const discarded = manager.discard("job-1");
   assert.equal(discarded.state, "open");
   assert.equal(discarded.generation.resultState, "discarded");
-  assert.equal(discarded.generation.resultPreview, "discarded result");
   assert.equal("result" in discarded.generation, false);
+  assert.equal("resultPreview" in discarded.generation, false);
   assert.deepEqual(runner.sessions[0]?.prompts, ["Task 1", "Follow up"]);
   assert.equal(runner.sessions[0]?.abortCalls, 0);
   assert.equal(runner.sessions[0]?.closeCalls, 0);
@@ -863,7 +933,6 @@ test("redirect steers running work without changing its generation or instructio
   assert.equal(session?.generation.number, 1);
   assert.equal(session?.generation.state, "running");
   assert.equal(session?.request.task, "Task 1");
-  assert.equal(session?.generation.resultPreview, undefined);
   assert.deepEqual(runner.sessions[0]?.steers, ["Prioritize the failing test"]);
 });
 
@@ -908,6 +977,7 @@ test("rejected redirect leaves running work unchanged", async () => {
     number: 1,
     state: "running",
     resultState: "none",
+    usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0, turns: 0 },
     createdAt: 100,
     startedAt: 100,
   });
@@ -934,7 +1004,7 @@ test("explicit close of an idle session releases its ready result and open slot"
 
   assert.equal(closed.state, "closed");
   assert.equal(closed.generation.resultState, "discarded");
-  assert.equal(closed.generation.resultPreview, "ready result");
+  assert.equal("resultPreview" in closed.generation, false);
   assert.throws(() => manager.collect("job-1"), /ready result/i);
   assert.equal(runner.sessions[0]?.abortCalls, 0);
   assert.equal(runner.sessions[0]?.closeCalls, 1);
@@ -1523,7 +1593,6 @@ test("waiting for parent begins after a help request settles and releases its ac
   assert.equal(session?.generation.number, 1);
   assert.equal(session?.generation.state, "waiting_for_parent");
   assert.equal(session?.generation.resultState, "none");
-  assert.equal(session?.generation.resultPreview, undefined);
   assert.equal(session?.pendingHelpReportId, "need-guidance");
   assert.equal(session?.pendingHelpQuestion, "Which API should I use?");
   assert.deepEqual(runner.sessions[4]?.prompts, ["Task 5"]);

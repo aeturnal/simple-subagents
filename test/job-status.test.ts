@@ -44,6 +44,9 @@ const session = (overrides: {
   reports?: SubagentReport[];
   pendingHelpQuestion?: string;
   errorMessage?: string;
+  queuedFollowUp?: boolean;
+  blockedByResult?: boolean;
+  omittedReports?: number;
 } = {}): SubagentSessionSnapshot => {
   const value: SubagentSessionSnapshot = {
     id: "session-1",
@@ -55,10 +58,13 @@ const session = (overrides: {
     reports: [],
     reportBytes: 0,
     omittedReports: 0,
+    queuedFollowUp: false,
+    blockedByResult: false,
     generation: {
       number: 2,
       state: "running",
       resultState: "none",
+      usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0, turns: 0 },
       createdAt: 1_600,
       startedAt: 2_000,
     },
@@ -104,6 +110,38 @@ test("projects bounded current session and generation status without private rec
   const formatted = formatSingleJobStatus(status, 6_000);
   assert.doesNotMatch(projected, /Summarize private project instructions|private system instructions|private report (one|two|three|four)/);
   assert.doesNotMatch(formatted, /Summarize private project instructions|private system instructions|private report (one|two|three|four)/);
+});
+
+test("projects safe session telemetry, queue barriers, and report omissions without report text", () => {
+  const status = projectJobStatus(session({
+    queuedFollowUp: true,
+    blockedByResult: true,
+    omittedReports: 2,
+    reports: [{
+      sessionId: "session-1",
+      generation: 2,
+      reportId: "private-report",
+      kind: "progress",
+      message: "private omitted report text",
+      timestamp: 2_100,
+    }],
+    generation: {
+      usage: { input: 101, output: 202, cacheRead: 303, cacheWrite: 404, cost: 5.5, turns: 6 },
+      reportedModel: "openai/reported-model",
+    },
+  }), 6_000);
+
+  assert.deepEqual(status.usage, { input: 101, output: 202, cacheRead: 303, cacheWrite: 404, cost: 5.5, turns: 6 });
+  assert.equal(status.reportedModel, "openai/reported-model");
+  assert.equal(status.queuedFollowUp, true);
+  assert.equal(status.blockedByResult, true);
+  assert.equal(status.omittedReports, 2);
+
+  const formatted = formatSingleJobStatus(status, 6_000);
+  assert.match(formatted, /Queued follow-up: yes/);
+  assert.match(formatted, /Blocked by result: yes/);
+  assert.match(formatted, /Reports omitted: 2/);
+  assert.doesNotMatch(formatted, /private omitted report text/);
 });
 
 test("projects opening, failed, closed, queued, and result-ready session states", () => {

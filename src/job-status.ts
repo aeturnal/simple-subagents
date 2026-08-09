@@ -70,7 +70,13 @@ export interface JobStatus {
   /** Present for persistent-session projections. */
   queued?: boolean;
   /** Present for persistent-session projections. */
+  queuedFollowUp?: boolean;
+  /** Present for persistent-session projections. */
+  blockedByResult?: boolean;
+  /** Present for persistent-session projections. */
   unreadReportCount?: number;
+  /** Present for persistent-session projections. */
+  omittedReports?: number;
   /** The sole report text status may expose, terminal-safe and bounded. */
   pendingHelpQuestion?: string;
   task: string;
@@ -144,7 +150,10 @@ const projectSessionStatus = (session: Readonly<SubagentSessionSnapshot>, now: n
     generationNumber: generation?.number,
     workState,
     queued: workState === "queued",
+    queuedFollowUp: session.queuedFollowUp,
+    blockedByResult: session.blockedByResult,
     unreadReportCount: session.reports.length,
+    omittedReports: session.omittedReports,
     pendingHelpQuestion: session.pendingHelpQuestion && boundedPreview(session.pendingHelpQuestion),
     // The request task is a child prompt. Keep the legacy renderer's field non-sensitive until cutover.
     task: "Task details withheld.",
@@ -157,7 +166,8 @@ const projectSessionStatus = (session: Readonly<SubagentSessionSnapshot>, now: n
     runDurationMs: generation?.startedAt === undefined || runEnd === undefined ? undefined : clampDuration(runEnd, generation.startedAt),
     launchModel: session.launchModel && boundedPreview(session.launchModel),
     launchThinking: thinkingSelection(session),
-    usage: emptyUsage(),
+    usage: structuredClone(generation?.usage ?? emptyUsage()),
+    reportedModel: generation?.reportedModel && boundedPreview(generation.reportedModel),
     recentActivity,
     resultReady: generation?.resultState === "ready",
     hasError: session.state === "failed" || workState === "failed",
@@ -273,7 +283,8 @@ export function formatSingleJobStatus(status: JobStatus, now: number): string {
     `Usage: ${usageText(status.usage)}`,
     ...(status.sessionState === undefined ? [] : [
       `Session: ${status.sessionState}${status.generationNumber === undefined ? "" : ` · Generation: ${status.generationNumber}`}${status.workState === undefined ? "" : ` · Work: ${status.workState}`}`,
-      `Queued: ${status.queued ? "yes" : "no"} · Unread reports: ${status.unreadReportCount ?? 0}`,
+      `Queued: ${status.queued ? "yes" : "no"} · Queued follow-up: ${status.queuedFollowUp ? "yes" : "no"} · Blocked by result: ${status.blockedByResult ? "yes" : "no"} · Unread reports: ${status.unreadReportCount ?? 0}`,
+      ...(status.omittedReports ? [`Reports omitted: ${status.omittedReports}`] : []),
       ...(status.pendingHelpQuestion ? [`Pending help: ${status.pendingHelpQuestion}`] : []),
     ]),
     ...(status.recentActivity.length ? ["Recent activity:", ...status.recentActivity.map((item) => `  ${activityAge(item.timestamp, now)}  ${item.summary}`)] : ["Recent activity: No activity reported yet"]),

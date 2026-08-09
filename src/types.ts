@@ -47,6 +47,10 @@ export interface SubagentGeneration {
   number: number;
   state: WorkState;
   resultState: ResultState;
+  /** Safe telemetry retained after the full result is collected or discarded. */
+  usage: UsageStats;
+  /** Model identity reported by child telemetry, not the requested launch model. */
+  reportedModel?: string;
   result?: SessionResult;
   createdAt: number;
   startedAt?: number;

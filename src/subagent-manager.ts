@@ -14,7 +14,6 @@ interface InternalSession {
   helpReportId?: string;
   helpQuestion?: string;
   generationPrompt?: string;
-  resultPreview?: string;
   partialResult?: SessionResult;
   cancellation?: Promise<void>;
   closePromise?: Promise<SubagentSessionSnapshot>;
@@ -24,12 +23,12 @@ interface InternalSession {
   reportIds: Set<string>;
 }
 
-export interface SubagentGenerationSnapshot extends Omit<SubagentGeneration, "result"> {
-  resultPreview?: string;
-}
+export interface SubagentGenerationSnapshot extends Omit<SubagentGeneration, "result"> {}
 
 export interface SubagentSessionSnapshot extends Omit<SubagentSession, "generation"> {
   generation: SubagentGenerationSnapshot;
+  queuedFollowUp: boolean;
+  blockedByResult: boolean;
 }
 
 export type SubagentManagerEvent = { type: "report_added"; report: SubagentReport };
@@ -123,6 +122,7 @@ export class SubagentManager {
           number: 1,
           state: "queued",
           resultState: "none",
+          usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0, turns: 0 },
           createdAt,
         },
         launchModel: launchOptions.launchModel,
@@ -548,6 +548,8 @@ export class SubagentManager {
       const partial = entry.partialResult ?? this.emptyPartialResult();
       partial.usage = structuredClone(event.usage);
       partial.model = event.model === undefined ? undefined : truncateUtf8(event.model, CAPTURED_TEXT_MAX_BYTES).text;
+      entry.session.generation.usage = structuredClone(partial.usage);
+      entry.session.generation.reportedModel = partial.model;
       entry.partialResult = partial;
       return;
     }
@@ -559,7 +561,6 @@ export class SubagentManager {
       entry.session.generation.state = "waiting_for_parent";
       entry.session.generation.result = undefined;
       entry.session.generation.resultState = "none";
-      entry.resultPreview = undefined;
       this.pump();
       this.notify();
       return;
@@ -568,7 +569,10 @@ export class SubagentManager {
     entry.helpReportId = undefined;
     entry.helpQuestion = undefined;
     entry.session.generation.result = structuredClone(event.result);
-    entry.resultPreview = truncateUtf8(entry.session.generation.result.output, CAPTURED_TEXT_MAX_BYTES).text;
+    entry.session.generation.usage = structuredClone(entry.session.generation.result.usage);
+    entry.session.generation.reportedModel = entry.session.generation.result.model === undefined
+      ? undefined
+      : truncateUtf8(entry.session.generation.result.model, CAPTURED_TEXT_MAX_BYTES).text;
     entry.session.generation.state = entry.session.generation.state === "cancelling" ? "cancelled" : "completed";
     entry.session.generation.resultState = "ready";
     entry.session.generation.finishedAt = this.now();
@@ -653,7 +657,10 @@ export class SubagentManager {
         ...(stderr.truncation ? { stderrTruncation: stderr.truncation } : {}),
       };
       generation.resultState = "ready";
-      entry.resultPreview = truncateUtf8(generation.result.output, CAPTURED_TEXT_MAX_BYTES).text;
+      generation.usage = structuredClone(generation.result.usage);
+      generation.reportedModel = generation.result.model === undefined
+        ? undefined
+        : truncateUtf8(generation.result.model, CAPTURED_TEXT_MAX_BYTES).text;
     }
 
     this.releaseActiveSlot(entry);
@@ -780,10 +787,10 @@ export class SubagentManager {
         number: generation.number + 1,
         state: "queued",
         resultState: "none",
+        usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0, turns: 0 },
         createdAt: this.now(),
       };
       entry.partialResult = undefined;
-      entry.resultPreview = undefined;
       entry.session.errorMessage = undefined;
       entry.generationPrompt = entry.queuedFollowUp;
       entry.queuedFollowUp = undefined;
@@ -927,10 +934,9 @@ export class SubagentManager {
     const { result: _result, ...generation } = entry.session.generation;
     return structuredClone({
       ...entry.session,
-      generation: {
-        ...generation,
-        ...(entry.resultPreview === undefined ? {} : { resultPreview: entry.resultPreview }),
-      },
+      generation,
+      queuedFollowUp: entry.queuedFollowUp !== undefined,
+      blockedByResult: entry.queuedFollowUp !== undefined && entry.session.generation.resultState === "ready",
     });
   }
 }
