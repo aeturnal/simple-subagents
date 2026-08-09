@@ -219,6 +219,10 @@ export class SubagentManager {
         accessMode: entry.session.request.writeAccess ? "write" : "read-only",
         launchOptions: structuredClone(entry.launchOptions),
       });
+      void entry.running.closed.then(
+        () => this.handleClosed(entry),
+        () => {},
+      );
       entry.running.subscribe((event) => this.handleEvent(entry, event));
       entry.session.state = "open";
       entry.session.openedAt = this.now();
@@ -269,7 +273,7 @@ export class SubagentManager {
     try {
       await running.prompt(prompt);
     } catch (error) {
-      if (!this.activeIds.delete(session.id)) return;
+      if (!this.releaseActiveSlot(entry)) return;
       session.generation.state = "failed";
       session.errorMessage = error instanceof Error ? error.message : String(error);
       this.pump();
@@ -278,7 +282,7 @@ export class SubagentManager {
   }
 
   private handleEvent(entry: InternalSession, event: SessionEvent): void {
-    if (event.type !== "settled" || !this.activeIds.delete(entry.session.id)) return;
+    if (event.type !== "settled" || !this.releaseActiveSlot(entry)) return;
 
     entry.session.generation.result = structuredClone(event.result);
     entry.resultPreview = truncateUtf8(entry.session.generation.result.output, CAPTURED_TEXT_MAX_BYTES).text;
@@ -287,6 +291,19 @@ export class SubagentManager {
     entry.session.generation.finishedAt = this.now();
     this.pump();
     this.notify();
+  }
+
+  private handleClosed(entry: InternalSession): void {
+    if (entry.session.generation.state !== "cancelling" || !this.releaseActiveSlot(entry)) return;
+
+    entry.session.generation.state = "cancelled";
+    entry.session.generation.finishedAt = this.now();
+    this.pump();
+    this.notify();
+  }
+
+  private releaseActiveSlot(entry: InternalSession): boolean {
+    return this.activeIds.delete(entry.session.id);
   }
 
   private scheduleEligibleFollowUps(): void {

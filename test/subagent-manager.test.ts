@@ -304,6 +304,46 @@ test("cancel aborts running work once, retains its slot, and keeps the session o
   assert.deepEqual(fifth.prompts, ["Task 5"]);
 });
 
+test("cancelled child exit releases one active slot without settlement", async () => {
+  const runner = new ControlledSessionRunner();
+  const manager = new SubagentManager({ runner, now: () => 100 });
+
+  await manager.enqueue(requests(6), profiles, defaults);
+  const first = runner.sessions[0];
+  const fifth = runner.sessions[4];
+  const sixth = runner.sessions[5];
+  assert.ok(first && fifth && sixth);
+  assert.deepEqual(runner.sessions.slice(0, 4).map((session) => session.prompts), [
+    ["Task 1"], ["Task 2"], ["Task 3"], ["Task 4"],
+  ]);
+  assert.deepEqual(fifth.prompts, []);
+  assert.deepEqual(sixth.prompts, []);
+
+  await manager.cancel("job-1");
+  first.exit({ exitCode: 1, expected: false, stderr: "" });
+  await flush();
+
+  assert.equal(manager.get("job-1")?.generation.state, "cancelled");
+  assert.equal(manager.get("job-1")?.generation.finishedAt, 100);
+  assert.deepEqual(fifth.prompts, ["Task 5"]);
+  assert.deepEqual(sixth.prompts, []);
+
+  first.emit({
+    type: "settled",
+    result: {
+      output: "late result",
+      stderr: "",
+      usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0, turns: 1 },
+      malformedEventCount: 0,
+    },
+  });
+  first.exit({ exitCode: 1, expected: false, stderr: "" });
+  await flush();
+
+  assert.deepEqual(fifth.prompts, ["Task 5"]);
+  assert.deepEqual(sixth.prompts, []);
+});
+
 test("cancel rolls back running work when the child rejects abort", async () => {
   const runner = new ControlledSessionRunner({ deferOpens: true });
   const manager = new SubagentManager({ runner });

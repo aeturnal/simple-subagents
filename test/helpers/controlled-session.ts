@@ -16,8 +16,10 @@ export class ControlledSession implements RunningSubagentSession {
   closeCalls = 0;
   private readonly listeners = new Set<(event: SessionEvent) => void>();
   private resolveClosed!: (exit: SessionExit) => void;
-  readonly closed = new Promise<SessionExit>((resolve) => {
+  private rejectClosed!: (error: Error) => void;
+  readonly closed = new Promise<SessionExit>((resolve, reject) => {
     this.resolveClosed = resolve;
+    this.rejectClosed = reject;
   });
 
   async prompt(message: string): Promise<void> {
@@ -54,6 +56,10 @@ export class ControlledSession implements RunningSubagentSession {
 
   exit(exit: SessionExit): void {
     this.resolveClosed(structuredClone(exit));
+  }
+
+  failClosed(error: Error): void {
+    this.rejectClosed(error);
   }
 }
 
