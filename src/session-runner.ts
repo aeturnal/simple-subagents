@@ -84,6 +84,7 @@ export interface SessionSpawnOptions {
 
 export interface SessionProcessStream {
   on(event: "data", listener: (data: Buffer) => void): unknown;
+  removeListener(event: "data", listener: (data: Buffer) => void): unknown;
 }
 
 export interface SessionProcessInput {
@@ -96,6 +97,8 @@ export interface SpawnedSessionProcess {
   stderr: SessionProcessStream;
   on(event: "close", listener: (code: number | null, signal: NodeJS.Signals | null) => void): unknown;
   on(event: "error", listener: (error: Error) => void): unknown;
+  removeListener(event: "close", listener: (code: number | null, signal: NodeJS.Signals | null) => void): unknown;
+  removeListener(event: "error", listener: (error: Error) => void): unknown;
   kill(signal: NodeJS.Signals): boolean;
 }
 
@@ -197,6 +200,12 @@ export class PiRpcSessionRunner implements SessionRunner {
         if (settled) return;
         settled = true;
         this.clearTimer(timer);
+        if (error) {
+          removeReadinessListeners();
+          removePersistentListeners();
+        } else {
+          removeReadinessListeners();
+        }
         if (error && terminateChild && child) {
           try {
             child.kill("SIGTERM");
@@ -206,8 +215,18 @@ export class PiRpcSessionRunner implements SessionRunner {
         }
         cleanupPrompt();
         if (error) reject(error);
-        else if (child) resolve(this.session(child, finishStderr));
+        else if (child) resolve(this.session(child, finishStderr, removePersistentListeners));
         else reject(new Error("Child Pi RPC process was not started"));
+      };
+      const removePersistentListeners = () => {
+        if (!child) return;
+        child.stdout.removeListener("data", onStdout);
+        child.stderr.removeListener("data", onStderr);
+      };
+      const removeReadinessListeners = () => {
+        if (!child) return;
+        child.removeListener("close", onReadinessClose);
+        child.removeListener("error", onReadinessError);
       };
       const onStdout = (data: Buffer) => {
         for (const response of this.parseStdout(stdoutParser, data)) {
@@ -217,6 +236,14 @@ export class PiRpcSessionRunner implements SessionRunner {
           }
           if (child) this.handleCommandResponse(child, response);
         }
+      };
+      const onStderr = (data: Buffer) => appendStderr(stderrDecoder.write(data));
+      const onReadinessClose = (code: number | null, signal: NodeJS.Signals | null) => {
+        const exitReason = signal ? `signal ${signal}` : `code ${code ?? 1}`;
+        settle(new Error(`Child Pi RPC process exited unexpectedly (${exitReason})`), false);
+      };
+      const onReadinessError = (error: Error) => {
+        settle(new Error(`Child Pi RPC process failed: ${truncateUtf8(error.message, CAPTURED_TEXT_MAX_BYTES).text}`), false);
       };
 
       try {
@@ -230,13 +257,9 @@ export class PiRpcSessionRunner implements SessionRunner {
           stdio: ["pipe", "pipe", "pipe"],
         });
         child.stdout.on("data", onStdout);
-        child.stderr.on("data", (data) => appendStderr(stderrDecoder.write(data)));
-        child.on("close", (code, signal) => {
-          settle(new Error(`Child Pi RPC process exited unexpectedly (${signal ? `signal ${signal}` : `code ${code ?? 1}`})`), false);
-        });
-        child.on("error", (error) => {
-          settle(new Error(`Child Pi RPC process failed: ${truncateUtf8(error.message, CAPTURED_TEXT_MAX_BYTES).text}`), false);
-        });
+        child.stderr.on("data", onStderr);
+        child.on("close", onReadinessClose);
+        child.on("error", onReadinessError);
         timer = this.setTimer(() => settle(new Error("Timed out waiting for child Pi RPC readiness")), SESSION_READINESS_TIMEOUT_MS);
         child.stdin.write(`${JSON.stringify({ id: "readiness", type: "get_state" })}\n`);
       } catch (error) {
@@ -245,7 +268,11 @@ export class PiRpcSessionRunner implements SessionRunner {
     });
   }
 
-  private session(child: SpawnedSessionProcess, finishStderr: () => string): RunningSubagentSession {
+  private session(
+    child: SpawnedSessionProcess,
+    finishStderr: () => string,
+    removePersistentListeners: () => void,
+  ): RunningSubagentSession {
     this.pendingCommands.set(child, new Map());
     let exited = false;
     let closeTimer: unknown;
@@ -261,6 +288,11 @@ export class PiRpcSessionRunner implements SessionRunner {
       this.clearTimer(closeTimer);
       closeTimer = undefined;
     };
+    const removeListeners = () => {
+      removePersistentListeners();
+      child.removeListener("close", onClose);
+      child.removeListener("error", onError);
+    };
     const rejectPendingCommands = (error: Error) => {
       const pendingCommands = this.pendingCommands.get(child);
       if (!pendingCommands) return;
@@ -274,10 +306,15 @@ export class PiRpcSessionRunner implements SessionRunner {
       if (exited) return;
       exited = true;
       clearCloseTimer();
-      const exitError = error
-        ? truncateUtf8(error.message, CAPTURED_TEXT_MAX_BYTES).text
-        : `Child Pi RPC process exited unexpectedly (${signal ? `signal ${signal}` : `code ${code ?? 1}`})`;
+      let exitError: string;
+      if (error) {
+        exitError = truncateUtf8(error.message, CAPTURED_TEXT_MAX_BYTES).text;
+      } else {
+        const exitReason = signal ? `signal ${signal}` : `code ${code ?? 1}`;
+        exitError = `Child Pi RPC process exited unexpectedly (${exitReason})`;
+      }
       rejectPendingCommands(new Error(exitError));
+      removeListeners();
       resolveClosed({
         exitCode: code ?? 1,
         ...(signal ? { signal } : {}),
@@ -290,6 +327,7 @@ export class PiRpcSessionRunner implements SessionRunner {
       if (exited) return;
       exited = true;
       clearCloseTimer();
+      removeListeners();
       rejectClosed(error);
     };
     const sendSignal = (signal: NodeJS.Signals): boolean => {
@@ -314,6 +352,7 @@ export class PiRpcSessionRunner implements SessionRunner {
       if (exited) return;
       exited = true;
       clearCloseTimer();
+      removeListeners();
       resolveClosed({
         exitCode: code ?? 1,
         ...(signal ? { signal } : {}),

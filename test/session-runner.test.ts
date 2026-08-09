@@ -22,15 +22,9 @@ class FakeChildProcess extends EventEmitter {
   };
   readonly stdout = new EventEmitter();
   readonly stderr = new EventEmitter();
-  readonly stderrText: string[] = [];
   readonly signals: NodeJS.Signals[] = [];
   readonly signalResults: boolean[] = [];
   readonly exits: Array<{ code: number | null; signal?: NodeJS.Signals }> = [];
-
-  constructor() {
-    super();
-    this.stderr.on("data", (data: Buffer) => this.stderrText.push(data.toString("utf8")));
-  }
 
   kill(signal: NodeJS.Signals): boolean {
     this.signals.push(signal);
@@ -55,6 +49,13 @@ const profile = (overrides: Partial<AgentProfile> = {}): AgentProfile => ({
 const argumentValue = (args: string[], name: string): string | undefined => {
   const index = args.indexOf(name);
   return index < 0 ? undefined : args[index + 1];
+};
+
+const assertSessionListenerCounts = (child: FakeChildProcess, expected: number) => {
+  assert.equal(child.stdout.listenerCount("data"), expected);
+  assert.equal(child.stderr.listenerCount("data"), expected);
+  assert.equal(child.listenerCount("close"), expected);
+  assert.equal(child.listenerCount("error"), expected);
 };
 
 const openOptions = (overrides: Partial<SessionOpenOptions> = {}): SessionOpenOptions => {
@@ -130,6 +131,7 @@ test("opens an isolated RPC child only after get_state readiness succeeds", asyn
   await opening;
   assert.equal(opened, true);
   assert.equal(existsSync(promptPath), false);
+  assertSessionListenerCounts(child, 1);
 });
 
 test("rejects opening when get_state readiness times out", async () => {
@@ -543,6 +545,7 @@ test("unexpected exit resolves closed once with a nonzero code", async () => {
     error: "Child Pi RPC process exited unexpectedly (code 27)",
     stderr: "",
   });
+  assertSessionListenerCounts(child, 0);
 });
 
 test("unexpected exit normalizes a signal and child error", async () => {
@@ -558,20 +561,20 @@ test("unexpected exit normalizes a signal and child error", async () => {
   });
 
   const errorChild = new FakeChildProcess();
-  const errorSession = await openReadySession(errorChild);
-  errorChild.on("error", () => {});
-  let errorExit: unknown;
-  void errorSession.closed.then((exit) => {
-    errorExit = exit;
-  });
+  const { timers, dependencies } = closeTimers();
+  const errorSession = await openReadySession(errorChild, dependencies);
+  const closing = errorSession.close();
+  const fallbackTimer = activeCloseTimer(timers);
   errorChild.emit("error", new Error("transport lost"));
-  await Promise.resolve();
-  assert.deepEqual(errorExit, {
+  await closing;
+  assert.equal(fallbackTimer.cleared, true);
+  assert.deepEqual(await errorSession.closed, {
     exitCode: 1,
     expected: false,
     error: "transport lost",
     stderr: "",
   });
+  assertSessionListenerCounts(errorChild, 0);
 });
 
 test("unexpected exit retains bounded stderr", async () => {
@@ -665,6 +668,7 @@ test("graceful close requests internal shutdown and resolves after a clean exit"
     expected: true,
     stderr: "",
   });
+  assertSessionListenerCounts(child, 0);
 });
 
 test("graceful close sends TERM, KILL, and rejects on schedule when shutdown RPC never responds", async () => {
