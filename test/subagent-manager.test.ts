@@ -862,6 +862,74 @@ test("collect prepares its returned snapshot before releasing the ready result",
   assert.equal(manager.peekReadyResult("job-1").generation.result?.output, "still ready");
 });
 
+test("collect clears its private capture before an idle child exits unexpectedly", async () => {
+  const runner = new ControlledSessionRunner();
+  const manager = new SubagentManager({ runner });
+  const releasedOutput = `${"safe preview ".repeat(100)}PRIVATE_RELEASED_FULL_TAIL`;
+
+  await manager.enqueue(requests(1), profiles, defaults);
+  runner.sessions[0]?.emit({ type: "output", text: releasedOutput });
+  runner.sessions[0]?.emit({
+    type: "settled",
+    result: {
+      output: releasedOutput,
+      stderr: "PRIVATE_RELEASED_STDERR",
+      errorMessage: "PRIVATE_RELEASED_ERROR",
+      usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0, turns: 1 },
+      malformedEventCount: 0,
+    },
+  });
+  await flush();
+
+  assert.equal(manager.collect("job-1").generation.result?.output, releasedOutput);
+  type InternalEntry = { partialResult?: unknown };
+  const entry = (manager as unknown as { sessions: Map<string, InternalEntry> }).sessions.get("job-1");
+  assert.equal(entry?.partialResult, undefined);
+
+  runner.sessions[0]?.exit({ exitCode: 1, expected: false, error: "child lost after collect", stderr: "" });
+  await flush();
+
+  const failed = manager.get("job-1");
+  assert.equal(failed?.state, "failed");
+  assert.equal(failed?.generation.resultState, "collected");
+  assert.ok(failed?.generation.resultPreview?.startsWith("safe preview "));
+  assert.doesNotMatch(JSON.stringify(failed), /PRIVATE_RELEASED_(?:FULL_TAIL|STDERR|ERROR)/u);
+  assert.throws(() => manager.collect("job-1"), /ready result/i);
+});
+
+test("discard clears its private capture before an idle child exits unexpectedly", async () => {
+  const runner = new ControlledSessionRunner();
+  const manager = new SubagentManager({ runner });
+
+  await manager.enqueue(requests(1), profiles, defaults);
+  runner.sessions[0]?.emit({ type: "output", text: "PRIVATE_DISCARDED_OUTPUT" });
+  runner.sessions[0]?.emit({
+    type: "settled",
+    result: {
+      output: "PRIVATE_DISCARDED_OUTPUT",
+      stderr: "PRIVATE_DISCARDED_STDERR",
+      errorMessage: "PRIVATE_DISCARDED_ERROR",
+      usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0, turns: 1 },
+      malformedEventCount: 0,
+    },
+  });
+  await flush();
+
+  manager.discard("job-1");
+  type InternalEntry = { partialResult?: unknown };
+  const entry = (manager as unknown as { sessions: Map<string, InternalEntry> }).sessions.get("job-1");
+  assert.equal(entry?.partialResult, undefined);
+
+  runner.sessions[0]?.exit({ exitCode: 1, expected: false, error: "child lost after discard", stderr: "" });
+  await flush();
+
+  const failed = manager.get("job-1");
+  assert.equal(failed?.state, "failed");
+  assert.equal(failed?.generation.resultState, "discarded");
+  assert.doesNotMatch(JSON.stringify(failed), /PRIVATE_DISCARDED_(?:OUTPUT|STDERR|ERROR)/u);
+  assert.throws(() => manager.collect("job-1"), /ready result/i);
+});
+
 test("discard releases a ready result without exposing it or closing its session", async () => {
   const runner = new ControlledSessionRunner();
   const manager = new SubagentManager({ runner });
@@ -1845,6 +1913,33 @@ test("explicit close of an open session with a failed generation closes the sess
   assert.equal(closed.generation.state, "failed");
   assert.equal(runner.sessions[0]?.abortCalls, 0);
   assert.equal(runner.sessions[0]?.closeCalls, 1);
+});
+
+test("explicit close clears a ready generation private capture", async () => {
+  const runner = new ControlledSessionRunner();
+  const manager = new SubagentManager({ runner });
+
+  await manager.enqueue(requests(1), profiles, defaults);
+  runner.sessions[0]?.emit({ type: "output", text: "PRIVATE_CLOSED_OUTPUT" });
+  runner.sessions[0]?.emit({
+    type: "settled",
+    result: {
+      output: "PRIVATE_CLOSED_OUTPUT",
+      stderr: "PRIVATE_CLOSED_STDERR",
+      errorMessage: "PRIVATE_CLOSED_ERROR",
+      usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0, turns: 1 },
+      malformedEventCount: 0,
+    },
+  });
+  await flush();
+
+  const closed = await manager.close("job-1");
+  type InternalEntry = { partialResult?: unknown };
+  const entry = (manager as unknown as { sessions: Map<string, InternalEntry> }).sessions.get("job-1");
+
+  assert.equal(closed.state, "closed");
+  assert.equal(entry?.partialResult, undefined);
+  assert.doesNotMatch(JSON.stringify(closed), /PRIVATE_CLOSED_(?:OUTPUT|STDERR|ERROR)/u);
 });
 
 test("explicit close of an idle session releases its ready result and open slot", async () => {

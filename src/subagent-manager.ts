@@ -532,6 +532,7 @@ export class SubagentManager {
     if (preview) entry.session.generation.resultPreview = preview;
     else delete entry.session.generation.resultPreview;
     entry.session.generation.result = undefined;
+    entry.partialResult = undefined;
     this.pump();
     this.notify();
     this.requestTombstonePrune();
@@ -543,6 +544,7 @@ export class SubagentManager {
     entry.session.generation.resultState = "discarded";
     delete entry.session.generation.resultPreview;
     entry.session.generation.result = undefined;
+    entry.partialResult = undefined;
     const discarded = this.snapshot(entry);
     this.pump();
     this.notify();
@@ -1062,6 +1064,7 @@ export class SubagentManager {
       delete generation.resultPreview;
     }
     generation.result = undefined;
+    entry.partialResult = undefined;
   }
 
   private startClose(entry: InternalSession): void {
