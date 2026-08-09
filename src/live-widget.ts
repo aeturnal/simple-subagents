@@ -21,12 +21,16 @@ const LINGER_MS = 5_000;
 
 const isTerminal = (state: WorkState): boolean => state === "completed" || state === "failed" || state === "cancelled";
 
+type SessionRowKind = "opening" | "running" | "cancelling" | "closing" | "queued" | "follow_up" | "waiting" | "completed" | "failed" | "cancelled";
+type TerminalRowKind = Extract<SessionRowKind, "completed" | "failed" | "cancelled">;
+
+const isTerminalRowKind = (kind: SessionRowKind): kind is TerminalRowKind =>
+  kind === "completed" || kind === "failed" || kind === "cancelled";
+
 const isLingering = (session: Readonly<SubagentSessionSnapshot>, now: number): boolean =>
   isTerminal(session.generation.state)
   && session.generation.finishedAt !== undefined
   && now < session.generation.finishedAt + LINGER_MS;
-
-type SessionRowKind = "opening" | "running" | "cancelling" | "closing" | "queued" | "follow_up" | "waiting" | "completed" | "failed" | "cancelled";
 
 interface SessionRow {
   session: SubagentSessionSnapshot;
@@ -55,10 +59,11 @@ const rowKind = (session: Readonly<SubagentSessionSnapshot>, now: number): Sessi
 };
 
 const displaySessions = (sessions: readonly SubagentSessionSnapshot[], now: number): DisplaySessions => {
-  const groups: Record<Exclude<SessionRowKind, "queued" | "follow_up">, SessionRow[]> = {
-    opening: [], running: [], cancelling: [], closing: [], waiting: [], completed: [], failed: [], cancelled: [],
+  const groups: Record<Exclude<SessionRowKind, "queued" | "follow_up" | "completed" | "failed" | "cancelled">, SessionRow[]> = {
+    opening: [], running: [], cancelling: [], closing: [], waiting: [],
   };
   const queuedRows: SessionRow[] = [];
+  const terminalRows: SessionRow[] = [];
   let idleOpenCount = 0;
 
   for (const session of sessions) {
@@ -70,6 +75,7 @@ const displaySessions = (sessions: readonly SubagentSessionSnapshot[], now: numb
     if (kind === undefined) continue;
     const row = { session, status: projectJobStatus(session, now), kind };
     if (kind === "queued" || kind === "follow_up") queuedRows.push(row);
+    else if (isTerminalRowKind(kind)) terminalRows.push(row);
     else groups[kind].push(row);
   }
 
@@ -81,9 +87,7 @@ const displaySessions = (sessions: readonly SubagentSessionSnapshot[], now: numb
       ...groups.closing,
       ...queuedRows,
       ...groups.waiting,
-      ...groups.completed,
-      ...groups.failed,
-      ...groups.cancelled,
+      ...terminalRows,
     ],
     idleOpenCount,
   };
@@ -157,7 +161,7 @@ export function formatLiveWidgetLines(sessions: readonly SubagentSessionSnapshot
   const visible = displaySessions(sessions, now);
   if (visible.rows.length === 0 && visible.idleOpenCount === 0) return [];
 
-  const hasActionable = visible.rows.some((row) => !isTerminal(row.session.generation.state));
+  const hasActionable = visible.rows.some((row) => !isTerminalRowKind(row.kind));
   const lines = [theme.fg(hasActionable ? "accent" : "dim", `${hasActionable ? "●" : "○"} Subagents`)];
 
   visible.rows.forEach((row, index) => {
@@ -253,7 +257,7 @@ export class LiveSubagentsWidget {
     this.ensureRegistration();
     if (visible.rows.some((row) => row.kind === "running")) this.ensureAnimation();
     else this.stopAnimation();
-    this.syncExpiry(this.sessions, now);
+    this.syncExpiry(visible.rows, now);
     if (fromSessionUpdate && (!wasAnimating || this.animation === undefined)) this.requestRender?.();
   }
 
@@ -286,10 +290,10 @@ export class LiveSubagentsWidget {
     this.animation = undefined;
   }
 
-  private syncExpiry(sessions: readonly SubagentSessionSnapshot[], now: number): void {
-    const deadlines = sessions
-      .filter((session) => session.state !== "closed" && isLingering(session, now))
-      .flatMap((session) => session.generation.finishedAt === undefined ? [] : [session.generation.finishedAt + LINGER_MS]);
+  private syncExpiry(rows: readonly SessionRow[], now: number): void {
+    const deadlines = rows
+      .filter((row) => isTerminalRowKind(row.kind))
+      .flatMap((row) => row.session.generation.finishedAt === undefined ? [] : [row.session.generation.finishedAt + LINGER_MS]);
     const deadline = deadlines.length === 0 ? undefined : Math.min(...deadlines);
     if (deadline === this.expiryDeadline) return;
     this.stopExpiry();
@@ -323,7 +327,11 @@ export class LiveSubagentsWidget {
         : job.state === "failed" ? "failed"
           : job.state === "cancelled" || job.state === "discarded" ? "cancelled"
             : "completed";
-    const sessionState = job.state === "collected" || job.state === "discarded" ? "closed" : job.state === "failed" ? "failed" : "open";
+    // Legacy jobs are not persistent sessions. A non-open state lets their terminal rows
+    // expire without creating the persistent-session idle summary.
+    const sessionState = job.state === "collected" || job.state === "discarded" ? "closed"
+      : isTerminal(workState) ? "failed"
+        : "open";
     const generation: SubagentGenerationSnapshot = {
       number: 1,
       state: workState,

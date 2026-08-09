@@ -3,7 +3,7 @@ import test from "node:test";
 import { visibleWidth } from "@earendil-works/pi-tui";
 import { formatLiveWidgetLines, LiveSubagentsWidget } from "../src/live-widget.js";
 import type { SubagentGenerationSnapshot, SubagentSessionSnapshot } from "../src/subagent-manager.js";
-import type { SessionState, WorkState } from "../src/types.js";
+import type { Job, JobState, SessionState, WorkState } from "../src/types.js";
 
 const colorCodes: Record<string, number> = { accent: 35, dim: 2, error: 31, muted: 90, success: 32 };
 const theme = {
@@ -54,6 +54,21 @@ const session = (
 
 const render = (sessions: readonly SubagentSessionSnapshot[], now = 10_000, frame = 0, width = 120): string[] =>
   formatLiveWidgetLines(sessions, { now, frame, width, theme });
+
+const legacyJob = (id: string, state: JobState): Job => ({
+  id,
+  request: { task: `Private task for ${id}`, agent: "reviewer", writeAccess: false },
+  profile: { name: "reviewer", description: "Reviews", systemPrompt: "Private profile prompt.", source: "user" },
+  state,
+  createdAt: 1_000,
+  startedAt: state === "queued" ? undefined : 2_000,
+  finishedAt: ["completed", "failed", "cancelled", "collected", "discarded"].includes(state) ? 8_000 : undefined,
+  progress: [],
+  output: "",
+  stderr: "",
+  usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0, turns: 0 },
+  malformedEventCount: 0,
+});
 
 const rows = (sessions: readonly SubagentSessionSnapshot[], now = 10_000): string[] =>
   render(sessions, now).map(plain).filter((line) => line.includes("job-"));
@@ -114,6 +129,35 @@ test("renders one plural idle-open summary and hides closed sessions", () => {
   ]).map(plain);
 
   assert.deepEqual(text, ["○ Subagents", "2 idle subagent sessions remain open"]);
+});
+
+test("preserves manager order across mixed terminal row kinds", () => {
+  const sessions = [
+    session("job-completed-first", "open", "completed"),
+    session("job-failed-second", "open", "failed"),
+    session("job-cancelled-third", "open", "cancelled"),
+    session("job-failed-fourth", "open", "failed"),
+  ];
+
+  assert.deepEqual(rows(sessions).map((line) => line.match(/job-[a-z-]+/u)?.[0]), [
+    "job-completed-first",
+    "job-failed-second",
+    "job-cancelled-third",
+    "job-failed-fourth",
+  ]);
+});
+
+test("uses an actionable heading only for visible actionable row kinds", () => {
+  const actionable = [
+    session("job-queued", "open", "queued"),
+    session("job-follow-up", "open", "completed", { queuedFollowUp: true }),
+    session("job-waiting", "open", "waiting_for_parent"),
+    session("job-running", "open", "running"),
+  ];
+
+  for (const item of actionable) assert.equal(plain(render([item])[0] ?? ""), "● Subagents");
+  assert.equal(plain(render([session("job-terminal", "open", "completed")])[0] ?? ""), "○ Subagents");
+  assert.equal(plain(render([session("job-idle", "open", "completed", { generation: { finishedAt: 4_999 } })])[0] ?? ""), "○ Subagents");
 });
 
 test("uses project status telemetry in compact, width-bounded state rows", () => {
@@ -201,6 +245,40 @@ test("owns one animation interval only while a generation is running", () => {
 
   widget.setSessions([session("job-wait", "open", "waiting_for_parent")]);
   assert.equal(h.clock.intervals.size, 0);
+});
+
+test("legacy jobs linger terminal rows then disappear without an idle summary", () => {
+  for (const state of ["completed", "failed", "cancelled"] as const) {
+    const h = new WidgetHarness();
+    const widget = h.create();
+    widget.setJobs([legacyJob(`job-${state}`, state)]);
+
+    assert.match(plain(h.render().join("\n")), new RegExp(`job-${state}.*${state}`, "u"));
+    assert.equal(h.clock.timeouts.size, 1);
+
+    h.clock.now = 13_000;
+    [...h.clock.timeouts.values()][0]!.callback();
+    assert.equal(h.factory, undefined);
+    assert.deepEqual(h.render(), []);
+  }
+
+  for (const state of ["collected", "discarded"] as const) {
+    const h = new WidgetHarness();
+    const widget = h.create();
+    widget.setJobs([legacyJob(`job-${state}`, state)]);
+
+    assert.equal(h.factory, undefined);
+    assert.equal(h.clock.timeouts.size, 0);
+  }
+});
+
+test("does not schedule a linger timeout for a terminal generation with a queued follow-up row", () => {
+  const h = new WidgetHarness();
+  const widget = h.create();
+  widget.setSessions([session("job-follow-up", "open", "completed", { queuedFollowUp: true, blockedByResult: true })]);
+
+  assert.match(plain(h.render().join("\n")), /job-follow-up.*follow-up queued/u);
+  assert.equal(h.clock.timeouts.size, 0);
 });
 
 test("uses the existing nearest-deadline linger timer before retaining the idle summary", () => {
