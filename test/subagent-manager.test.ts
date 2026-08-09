@@ -582,12 +582,48 @@ test("collect returns the full ready result before releasing it and starts its q
     usage: { input: 1, output: 2, cacheRead: 3, cacheWrite: 4, cost: 5, turns: 6 },
   });
   assert.equal(manager.get("job-1")?.generation.resultState, "none");
+  assert.equal("resultPreview" in (manager.get("job-1")?.generation ?? {}), false);
   assert.deepEqual(runner.sessions[0]?.prompts, ["Task 1", "Follow up"]);
   assert.equal(runner.sessions[0]?.abortCalls, 0);
   assert.equal(runner.sessions[0]?.closeCalls, 0);
 
   assert.throws(() => manager.collect("job-1"), /ready result/i);
   assert.throws(() => manager.discard("job-1"), /ready result/i);
+});
+
+test("collected snapshots retain a bounded terminal-safe output preview without full results", async () => {
+  const runner = new ControlledSessionRunner();
+  const manager = new SubagentManager({ runner, now: () => 100 });
+  const output = `first line\n\tvisible\u0000\u0007\u001b[2J\u001b]0;hidden\u0007\u009b31m\u009dprivate\u009c${"😀".repeat(1_000)}PRIVATE_FULL_TAIL`;
+
+  await manager.enqueue(requests(1), profiles, defaults);
+  runner.sessions[0]?.emit({
+    type: "settled",
+    result: {
+      output,
+      stderr: "PRIVATE_STDERR",
+      errorMessage: "PRIVATE_ERROR",
+      usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0, turns: 1 },
+      malformedEventCount: 0,
+    },
+  });
+  await flush();
+  manager.collect("job-1");
+
+  const snapshot = manager.get("job-1")!;
+  const preview = snapshot.generation.resultPreview;
+  assert.equal(snapshot.generation.resultState, "collected");
+  assert.ok(preview?.startsWith("first line\n"));
+  assert.ok(Buffer.byteLength(preview ?? "", "utf8") <= 1_024);
+  assert.equal(Buffer.from(preview ?? "", "utf8").toString("utf8"), preview);
+  assert.doesNotMatch(preview ?? "", /[\u0000-\u0008\u000b-\u001f\u007f-\u009f]/u);
+  assert.doesNotMatch(JSON.stringify(snapshot), /PRIVATE_FULL_TAIL|PRIVATE_STDERR|PRIVATE_ERROR/u);
+
+  snapshot.generation.resultPreview = "mutated";
+  assert.notEqual(manager.get("job-1")!.generation.resultPreview, "mutated");
+
+  const closed = await manager.close("job-1");
+  assert.ok(closed.generation.resultPreview?.startsWith("first line\n"));
 });
 
 test("collect prepares its returned snapshot before releasing the ready result", async () => {

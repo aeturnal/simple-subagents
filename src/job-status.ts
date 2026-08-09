@@ -12,18 +12,27 @@ export function sanitizeTerminalText(text: string, preserveSgr = false): string 
   let safe = "";
   for (let index = 0; index < text.length;) {
     const code = text.charCodeAt(index);
-    if (code === 0x1b && text[index + 1] === "]") {
-      index += 2;
-      while (index < text.length && text.charCodeAt(index) !== 0x07 && !(text.charCodeAt(index) === 0x1b && text[index + 1] === "\\")) index += 1;
-      index += text.charCodeAt(index) === 0x1b ? 2 : 1;
+    const escapeSequence = code === 0x1b;
+    const osc = code === 0x9d || (escapeSequence && text[index + 1] === "]");
+    if (osc) {
+      index += code === 0x9d ? 1 : 2;
+      while (
+        index < text.length
+        && text.charCodeAt(index) !== 0x07
+        && text.charCodeAt(index) !== 0x9c
+        && !(text.charCodeAt(index) === 0x1b && text[index + 1] === "\\")
+      ) index += 1;
+      if (text.charCodeAt(index) === 0x1b) index += 2;
+      else if (index < text.length) index += 1;
       continue;
     }
-    if (code === 0x1b && text[index + 1] === "[") {
-      let end = index + 2;
+    const csi = code === 0x9b || (escapeSequence && text[index + 1] === "[");
+    if (csi) {
+      let end = index + (code === 0x9b ? 1 : 2);
       while (end < text.length && !(text.charCodeAt(end) >= 0x40 && text.charCodeAt(end) <= 0x7e)) end += 1;
       const sequence = text.slice(index, Math.min(text.length, end + 1));
       const final = text[end];
-      const parameters = text.slice(index + 2, end);
+      const parameters = text.slice(index + (code === 0x9b ? 1 : 2), end);
       if (preserveSgr && final === "m" && /^[0-9:;]*$/.test(parameters)) safe += sequence;
       index = Math.min(text.length, end + 1);
       continue;
@@ -85,6 +94,8 @@ export interface JobStatus {
   usage: UsageStats;
   recentActivity: StatusActivity[];
   resultReady: boolean;
+  /** Bounded terminal-safe output metadata for a collected generation. */
+  resultPreview?: string;
   hasError: boolean;
 }
 
@@ -167,6 +178,9 @@ const projectSessionStatus = (session: Readonly<SubagentSessionSnapshot>, now: n
     reportedModel: generation?.reportedModel && boundedPreview(generation.reportedModel),
     recentActivity,
     resultReady: generation?.resultState === "ready",
+    resultPreview: generation?.resultState === "collected" && generation.resultPreview
+      ? boundedPreview(generation.resultPreview)
+      : undefined,
     hasError: session.state === "failed" || workState === "failed",
   };
 };
@@ -224,6 +238,7 @@ export function formatSingleJobStatus(status: JobStatus, now: number): string {
     `Queued: ${status.queued ? "yes" : "no"} · Queued follow-up: ${status.queuedFollowUp ? "yes" : "no"} · Blocked by result: ${status.blockedByResult ? "yes" : "no"} · Unread reports: ${status.unreadReportCount}`,
     ...(status.omittedReports ? [`Reports omitted: ${status.omittedReports}`] : []),
     ...(status.pendingHelpQuestion ? [`Pending help: ${status.pendingHelpQuestion}`] : []),
+    ...(status.resultPreview ? [`Result preview: ${status.resultPreview}`] : []),
     ...(status.recentActivity.length ? ["Recent activity:", ...status.recentActivity.map((item) => `  ${activityAge(item.timestamp, now)}  ${item.summary}`)] : ["Recent activity: No activity reported yet"]),
     ...(status.hasError ? ["Error reported."] : []),
     ...(status.resultReady ? [`Result ready — collect ${status.id} to read it.`] : []),

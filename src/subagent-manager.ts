@@ -15,6 +15,7 @@ import {
   REPORT_INBOX_MAX_BYTES,
   REPORT_INBOX_MAX_ITEMS,
   REPORT_MAX_BYTES,
+  RESULT_PREVIEW_MAX_BYTES,
   STATUS_ACTIVITY_LIMIT,
   STATUS_ACTIVITY_MAX_BYTES,
   type AgentProfile,
@@ -68,6 +69,39 @@ const stripActivityControls = (text: string): string => {
 
 const safeFailureSessionId = (id: string): string =>
   truncateUtf8(stripActivityControls(id), SESSION_FAILURE_ID_MAX_BYTES).text || "unknown";
+
+const safeResultPreview = (output: string): string => {
+  let safe = "";
+  for (let index = 0; index < output.length;) {
+    const code = output.charCodeAt(index);
+    const escapeSequence = code === 0x1b;
+    const osc = code === 0x9d || (escapeSequence && output[index + 1] === "]");
+    if (osc) {
+      index += code === 0x9d ? 1 : 2;
+      while (
+        index < output.length
+        && output.charCodeAt(index) !== 0x07
+        && output.charCodeAt(index) !== 0x9c
+        && !(output.charCodeAt(index) === 0x1b && output[index + 1] === "\\")
+      ) index += 1;
+      if (output.charCodeAt(index) === 0x1b) index += 2;
+      else if (index < output.length) index += 1;
+      continue;
+    }
+    const csi = code === 0x9b || (escapeSequence && output[index + 1] === "[");
+    if (csi) {
+      index += code === 0x9b ? 1 : 2;
+      while (index < output.length && !(output.charCodeAt(index) >= 0x40 && output.charCodeAt(index) <= 0x7e)) index += 1;
+      if (index < output.length) index += 1;
+      continue;
+    }
+    if (code === 0x0a) safe += "\n";
+    else if (code === 0x09) safe += "  ";
+    else if (code > 0x1f && code !== 0x7f && !(code >= 0x80 && code <= 0x9f)) safe += output[index] ?? "";
+    index += 1;
+  }
+  return truncateUtf8(safe, RESULT_PREVIEW_MAX_BYTES).text;
+};
 
 const safeActivity = (event: Extract<SessionEvent, { type: "progress" }>): SubagentActivity => {
   const text = stripActivityControls(truncateUtf8(event.text, STATUS_ACTIVITY_MAX_BYTES).text);
@@ -441,16 +475,20 @@ export class SubagentManager {
 
   collect(id: string): SubagentSession {
     const entry = this.requireReadyResult(id, "collect");
+    const preview = safeResultPreview(entry.session.generation.result!.output);
     // Build the complete return value before crossing the irreversible result-release barrier.
     const collected = structuredClone({
       ...entry.session,
       generation: {
         ...entry.session.generation,
         resultState: "collected" as const,
+        ...(preview ? { resultPreview: preview } : {}),
         result: entry.session.generation.result!,
       },
     });
     entry.session.generation.resultState = "collected";
+    if (preview) entry.session.generation.resultPreview = preview;
+    else delete entry.session.generation.resultPreview;
     entry.session.generation.result = undefined;
     this.pump();
     this.notify();
@@ -460,6 +498,7 @@ export class SubagentManager {
   discard(id: string): SubagentSessionSnapshot {
     const entry = this.requireReadyResult(id, "discard");
     entry.session.generation.resultState = "discarded";
+    delete entry.session.generation.resultPreview;
     entry.session.generation.result = undefined;
     const discarded = this.snapshot(entry);
     this.pump();
@@ -929,7 +968,10 @@ export class SubagentManager {
     this.removeQueuedId(this.readyQueue, entry.session.id);
 
     const generation = entry.session.generation;
-    if (generation.resultState === "ready") generation.resultState = "discarded";
+    if (generation.resultState === "ready") {
+      generation.resultState = "discarded";
+      delete generation.resultPreview;
+    }
     generation.result = undefined;
   }
 
@@ -976,7 +1018,10 @@ export class SubagentManager {
       generation.state = "cancelled";
       generation.finishedAt = this.now();
     }
-    if (generation.resultState === "ready") generation.resultState = "discarded";
+    if (generation.resultState === "ready") {
+      generation.resultState = "discarded";
+      delete generation.resultPreview;
+    }
     generation.result = undefined;
     entry.session.state = "closed";
     this.releaseActiveSlot(entry);
@@ -999,7 +1044,10 @@ export class SubagentManager {
       generation.state = "cancelled";
       generation.finishedAt = this.now();
     }
-    if (generation.resultState === "ready") generation.resultState = "discarded";
+    if (generation.resultState === "ready") {
+      generation.resultState = "discarded";
+      delete generation.resultPreview;
+    }
     generation.result = undefined;
     entry.session.state = "failed";
     entry.session.failedAt = this.now();

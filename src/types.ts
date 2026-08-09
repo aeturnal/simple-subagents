@@ -19,6 +19,7 @@ export const REPORT_DEDUPE_MAX_ITEMS = 512;
 export const REPORT_DEDUPE_MAX_BYTES = 16 * 1024;
 export const STATUS_ACTIVITY_LIMIT = 3;
 export const STATUS_ACTIVITY_MAX_BYTES = 256;
+export const RESULT_PREVIEW_MAX_BYTES = 1_024;
 
 export const THINKING_LEVELS = ["off", "minimal", "low", "medium", "high", "xhigh", "max"] as const;
 export type ThinkingLevel = (typeof THINKING_LEVELS)[number];
@@ -64,6 +65,8 @@ export interface SubagentGeneration {
   activity: SubagentActivity[];
   /** Model identity reported by child telemetry, not the requested launch model. */
   reportedModel?: string;
+  /** Bounded terminal-safe output metadata retained only after collection. */
+  resultPreview?: string;
   result?: SessionResult;
   createdAt: number;
   startedAt?: number;

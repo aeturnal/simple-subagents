@@ -250,6 +250,7 @@ export class SubagentsDashboard implements Component {
       ["Session", status.sessionState ?? "unknown"],
       ["Generation", `${status.generationNumber ?? "unknown"} · Work: ${status.workState ?? "unknown"}`],
       ["Result", status.resultReady ? "ready" : "not ready"],
+      ...(status.resultPreview ? [["Result preview", status.resultPreview] as [string, string]] : []),
       ["Queue", `queued ${status.queued ? "yes" : "no"} · Follow-up: ${status.queuedFollowUp ? "queued" : "none"} · Barrier: ${status.blockedByResult ? "blocked" : "open"}`],
       ["Unread reports", `${status.unreadReportCount ?? 0} · Omitted reports: ${status.omittedReports ?? 0}`],
       ["Pending help", status.pendingHelpQuestion ?? "none"],

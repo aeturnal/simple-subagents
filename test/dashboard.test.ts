@@ -240,6 +240,22 @@ test("compact details show bounded safe session telemetry and at most three acti
   assertBounded(view, pi.ui.rows);
 });
 
+test("compact and full details show only the bounded collected result preview", (t) => {
+  const pi = new FakePi();
+  pi.ui.rows = 80;
+  const preview = `visible preview\n${"😀".repeat(400)} PRIVATE_PREVIEW_TAIL`;
+  const view = dashboard(new FakeManager([session("job-1", "open", "completed", {
+    generation: { resultState: "collected", resultPreview: preview },
+  })]), pi);
+  t.after(() => view.dispose());
+
+  view.handleInput?.("\r");
+  assert.match(render(view), /Result preview: visible preview/u);
+  assert.doesNotMatch(render(view), /PRIVATE_PREVIEW_TAIL/u);
+  view.handleInput?.("v");
+  assert.match(render(view), /Result preview: visible preview/u);
+});
+
 test("full details remain safe, bounded, scrollable, and return to the prior mode", (t) => {
   const pi = new FakePi();
   pi.ui.rows = 8;

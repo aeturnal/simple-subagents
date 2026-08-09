@@ -91,6 +91,24 @@ test("projects bounded current session and generation status without private rec
   assert.doesNotMatch(formatted, /Summarize private project instructions|private system instructions|private report (one|two|three|four)/);
 });
 
+test("projects a collected result preview only after collection and bounds it again", () => {
+  const rawPreview = `first line\nvisible\u0000\u001b[2J\u001b]0;hidden\u0007\u009b31m\u009dprivate\u009c${"😀".repeat(400)}PRIVATE_TAIL`;
+  const collected = session({
+    generation: { state: "completed", resultState: "collected", resultPreview: rawPreview },
+  });
+  const ready = session({
+    generation: { state: "completed", resultState: "ready", resultPreview: rawPreview },
+  });
+  const collectedStatus = projectJobStatus(collected, 6_000);
+  const readyStatus = projectJobStatus(ready, 6_000);
+
+  assert.match(collectedStatus.resultPreview ?? "", /first line visible/u);
+  assert.ok(Buffer.byteLength(collectedStatus.resultPreview ?? "", "utf8") <= 512);
+  assert.doesNotMatch(collectedStatus.resultPreview ?? "", /[\u0000-\u001f\u007f-\u009f]|PRIVATE_TAIL/u);
+  assert.equal(readyStatus.resultPreview, undefined);
+  assert.match(formatSingleJobStatus(collectedStatus, 6_000), /Result preview: first line visible/u);
+});
+
 test("merges safe generation activity with report summaries chronologically and caps three", () => {
   const status = projectJobStatus(session({
     reports: [

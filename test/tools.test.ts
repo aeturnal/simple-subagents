@@ -455,6 +455,22 @@ test("statusJobs returns rich bounded status for one job", async () => {
   assert.ok(Buffer.byteLength(content, "utf8") < 50 * 1024);
 });
 
+test("statusJobs exposes only a bounded collected result preview", async () => {
+  const { services, runner } = createServices();
+  await startJobs({ tasks: [{ task: "collect preview" }] }, services, {} as never);
+  settle(runner, 0, completed(`visible result\n\u001b[2J${"😀".repeat(400)} PRIVATE_RESULT_TAIL`, {
+    stderr: "PRIVATE_STDERR",
+    errorMessage: "PRIVATE_ERROR",
+  }));
+  await flush();
+  services.manager.collect("job-1");
+
+  const result = await statusJobs({ id: "job-1" }, services);
+  assert.match(text(result), /Result preview: visible result/u);
+  assert.ok(Buffer.byteLength(text(result), "utf8") < 50 * 1024);
+  assert.doesNotMatch(text(result), /\u001b|PRIVATE_RESULT_TAIL|PRIVATE_STDERR|PRIVATE_ERROR/u);
+});
+
 test("statusJobs groups a bounded list of safe session projections", async () => {
   const sessions: SubagentSessionSnapshot[] = Array.from({ length: 25 }, (_, index) => ({
     id: `job-${index + 1}`,
