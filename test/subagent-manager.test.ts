@@ -2650,7 +2650,14 @@ test("waitFor immediately returns bounded terminal work status without consuming
     until: "all",
     timeoutMs: 15_000,
     elapsedMs: 0,
-    jobs: [{ id: "job-1", state: "completed" }],
+    jobs: [{
+      id: "job-1",
+      generation: 1,
+      state: "completed",
+      resultReady: true,
+      queuedFollowUp: true,
+      blockedByResult: true,
+    }],
   });
   assert.equal(JSON.stringify(result).includes("private"), false);
   assert.equal(manager.get("job-1")?.generation.resultState, "ready");
@@ -2680,8 +2687,8 @@ test("waitFor any completes when one requested generation waits for its parent",
   const result = await waiting;
   assert.equal(result.outcome, "completed");
   assert.deepEqual(result.jobs, [
-    { id: "job-1", state: "running" },
-    { id: "job-2", state: "waiting_for_parent" },
+    { id: "job-1", generation: 1, state: "running", resultReady: false, queuedFollowUp: false, blockedByResult: false },
+    { id: "job-2", generation: 1, state: "waiting_for_parent", resultReady: false, queuedFollowUp: false, blockedByResult: false },
   ]);
   assert.equal(runner.sessions[0]?.abortCalls, 0);
   assert.equal(runner.sessions[1]?.abortCalls, 0);
@@ -2719,12 +2726,12 @@ test("waitFor all waits until every requested generation is terminal or waiting"
   });
   const result = await waiting;
   assert.deepEqual(result.jobs, [
-    { id: "job-2", state: "completed" },
-    { id: "job-1", state: "waiting_for_parent" },
+    { id: "job-2", generation: 1, state: "completed", resultReady: true, queuedFollowUp: false, blockedByResult: false },
+    { id: "job-1", generation: 1, state: "waiting_for_parent", resultReady: false, queuedFollowUp: false, blockedByResult: false },
   ]);
 });
 
-test("waitFor times out with current work status and removes its subscription once", async () => {
+test("waitFor times out with current queued follow-up facts and removes its subscription once", async () => {
   const clock = new WaitClock();
   const runner = new ControlledSessionRunner();
   const manager = new SubagentManager({
@@ -2748,6 +2755,7 @@ test("waitFor times out with current work status and removes its subscription on
     };
   };
 
+  await manager.send("job-1", "Queued after timeout");
   const waiting = manager.waitFor({ ids: ["job-1"], until: "all", timeoutMs: 15_000 });
   assert.deepEqual([...clock.timers.values()].map(({ delay }) => delay), [15_000]);
   assert.equal(activeSubscriptions, 1);
@@ -2760,7 +2768,14 @@ test("waitFor times out with current work status and removes its subscription on
     until: "all",
     timeoutMs: 15_000,
     elapsedMs: 15_000,
-    jobs: [{ id: "job-1", state: "running" }],
+    jobs: [{
+      id: "job-1",
+      generation: 1,
+      state: "running",
+      resultReady: false,
+      queuedFollowUp: true,
+      blockedByResult: false,
+    }],
   });
   assert.equal(clock.timers.size, 0);
   assert.deepEqual(clock.cleared, [1]);
@@ -2805,7 +2820,9 @@ test("waitFor aborts without controlling work and removes every resource once", 
 
   assert.equal(result.outcome, "aborted");
   assert.equal(result.elapsedMs, 25);
-  assert.deepEqual(result.jobs, [{ id: "job-1", state: "running" }]);
+  assert.deepEqual(result.jobs, [{
+    id: "job-1", generation: 1, state: "running", resultReady: false, queuedFollowUp: false, blockedByResult: false,
+  }]);
   assert.equal(signal.addCalls, 1);
   assert.equal(signal.removeCalls, 1);
   assert.deepEqual(clock.cleared, [1]);
@@ -2881,8 +2898,8 @@ test("waitFor treats failed and cancelled generations as satisfied without contr
   const result = await manager.waitFor({ ids: ["job-2", "job-1"], until: "all", timeoutMs: 100 });
 
   assert.deepEqual(result.jobs, [
-    { id: "job-2", state: "cancelled" },
-    { id: "job-1", state: "failed" },
+    { id: "job-2", generation: 1, state: "cancelled", resultReady: true, queuedFollowUp: false, blockedByResult: false },
+    { id: "job-1", generation: 1, state: "failed", resultReady: true, queuedFollowUp: false, blockedByResult: false },
   ]);
   assert.deepEqual(
     runner.sessions.map(({ abortCalls, closeCalls, prompts }) => ({ abortCalls, closeCalls, prompts })),
@@ -3001,7 +3018,14 @@ test("waitFor leaves a queued follow-up and unread report deliverable after comp
 
   const result = await manager.waitFor({ ids: ["job-1"], until: "all", timeoutMs: 100 });
 
-  assert.deepEqual(result.jobs, [{ id: "job-1", state: "completed" }]);
+  assert.deepEqual(result.jobs, [{
+    id: "job-1",
+    generation: 1,
+    state: "completed",
+    resultReady: true,
+    queuedFollowUp: true,
+    blockedByResult: true,
+  }]);
   assert.equal(manager.get("job-1")?.generation.resultState, "ready");
   assert.deepEqual(manager.get("job-1")?.reports.map((report) => report.reportId), ["progress"]);
   assert.deepEqual(runner.sessions[0]?.prompts, ["Task 1"]);
@@ -3038,7 +3062,14 @@ test("waitFor returns the completed notification snapshot after an earlier subsc
   const result = await waiting;
 
   assert.equal(collected, true);
-  assert.deepEqual(result.jobs, [{ id: "job-1", state: "completed" }]);
+  assert.deepEqual(result.jobs, [{
+    id: "job-1",
+    generation: 1,
+    state: "completed",
+    resultReady: true,
+    queuedFollowUp: true,
+    blockedByResult: true,
+  }]);
   assert.equal(manager.get("job-1")?.generation.state, "running");
   assert.deepEqual(runner.sessions[0]?.prompts, ["Task 1", "Follow-up started by subscriber"]);
   assert.equal(runner.sessions[0]?.abortCalls, 0);
@@ -3070,7 +3101,14 @@ test("waitFor returns the waiting notification snapshot after an earlier subscri
   const result = await waiting;
 
   assert.equal(answered, true);
-  assert.deepEqual(result.jobs, [{ id: "job-1", state: "waiting_for_parent" }]);
+  assert.deepEqual(result.jobs, [{
+    id: "job-1",
+    generation: 1,
+    state: "waiting_for_parent",
+    resultReady: false,
+    queuedFollowUp: false,
+    blockedByResult: false,
+  }]);
   assert.equal(manager.get("job-1")?.generation.state, "running");
   assert.deepEqual(manager.get("job-1")?.reports.map((report) => report.reportId), ["need-help"]);
   assert.deepEqual(runner.sessions[0]?.prompts, ["Task 1", "Parent answer"]);
@@ -3137,7 +3175,9 @@ test("throwing snapshot listeners leave later listeners, queue pumping, and wait
   const result = await waiting;
 
   assert.ok(laterNotifications > 1);
-  assert.deepEqual(result.jobs, [{ id: "job-1", state: "completed" }]);
+  assert.deepEqual(result.jobs, [{
+    id: "job-1", generation: 1, state: "completed", resultReady: true, queuedFollowUp: false, blockedByResult: false,
+  }]);
   assert.deepEqual(runner.sessions[4]?.prompts, ["Task 5"]);
   assert.equal(activeSubscriptions, 2);
 });

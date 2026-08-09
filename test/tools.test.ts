@@ -750,16 +750,20 @@ test("wait schema bounds IDs, condition, and timeout", () => {
   assert.equal(Check(WaitParams, { ids: ["job-1"], timeoutMs: 100.5 }), false);
 });
 
-test("waitJobs applies defaults and returns only state snapshots", async () => {
+test("waitJobs returns generation and result-barrier facts without consuming ready work", async () => {
   const { services, runner } = createServices();
   await startJobs({ tasks: [{ task: "secret task" }] }, services, {} as never);
+  await services.manager.send("job-1", "queued follow-up");
   settle(runner, 0, completed("secret output"));
   await flush();
 
   assert.equal(services.manager.get("job-1")?.generation.resultState, "ready");
   const result = await waitJobs({ ids: ["job-1"] }, services);
 
-  assert.equal(text(result), "Wait completed: job-1 (completed).");
+  assert.equal(
+    text(result),
+    "Wait completed: job-1 (gen 1 · completed · result ready · follow-up queued · blocked by result).",
+  );
   assert.ok("outcome" in result.details);
   assert.deepEqual(result.details, {
     operation: "wait",
@@ -767,7 +771,14 @@ test("waitJobs applies defaults and returns only state snapshots", async () => {
     until: "all",
     timeoutMs: 60_000,
     elapsedMs: result.details.elapsedMs,
-    jobs: [{ id: "job-1", state: "completed" }],
+    jobs: [{
+      id: "job-1",
+      generation: 1,
+      state: "completed",
+      resultReady: true,
+      queuedFollowUp: true,
+      blockedByResult: true,
+    }],
   });
   const serialized = JSON.stringify(result);
   assert.doesNotMatch(serialized, /secret task|secret output|progress|stderr|profile|usage/);
@@ -805,7 +816,14 @@ test("waitJobs formats timeout guidance and compact abort text", async () => {
       until: "any" as const,
       timeoutMs: 100,
       elapsedMs: 100,
-      jobs: [{ id: "job-1", state: "running" as const }],
+      jobs: [{
+        id: "job-1",
+        generation: 1,
+        state: "running" as const,
+        resultReady: false,
+        queuedFollowUp: true,
+        blockedByResult: false,
+      }],
     }),
   } as unknown as SubagentManager;
   const timedOut = await waitJobs(
@@ -814,7 +832,7 @@ test("waitJobs formats timeout guidance and compact abort text", async () => {
   );
   assert.equal(
     text(timedOut),
-    "Wait timed out after 100 ms: job-1 (running).\nDo not wait again immediately; continue other work or return control.",
+    "Wait timed out after 100 ms: job-1 (gen 1 · running · follow-up queued).\nDo not wait again immediately; continue other work or return control.",
   );
 
   const abortedManager = {
@@ -824,14 +842,21 @@ test("waitJobs formats timeout guidance and compact abort text", async () => {
       until: "all" as const,
       timeoutMs: 30_000,
       elapsedMs: 5,
-      jobs: [{ id: "job-1", state: "running" as const }],
+      jobs: [{
+        id: "job-1",
+        generation: 1,
+        state: "running" as const,
+        resultReady: false,
+        queuedFollowUp: false,
+        blockedByResult: false,
+      }],
     }),
   } as unknown as SubagentManager;
   const aborted = await waitJobs(
     { ids: ["job-1"], timeoutMs: 30_000 },
     { manager: abortedManager } as ToolServices,
   );
-  assert.equal(text(aborted), "Wait aborted: job-1 (running).");
+  assert.equal(text(aborted), "Wait aborted: job-1 (gen 1 · running).");
 });
 
 test("controlJobs handles multi-ID cancellation and leaves unknown IDs as diagnostics", async () => {
@@ -1488,7 +1513,7 @@ test("subagent_wait description limits use to one short near-completion wait", (
   assert.match(description, /do not.*again immediately/i);
 });
 
-test("subagent_wait renderer shows state-only compact and expanded details", () => {
+test("subagent_wait renderer shows generation and result-barrier facts", () => {
   const pi = new FakePi();
   const { services } = createServices();
   registerSubagentTools(pi as never, services);
@@ -1500,8 +1525,22 @@ test("subagent_wait renderer shows state-only compact and expanded details", () 
     timeoutMs: 15_000,
     elapsedMs: 15_003,
     jobs: [
-      { id: "job-1", state: "running" as const },
-      { id: "job-2", state: "completed" as const },
+      {
+        id: "job-1",
+        generation: 7,
+        state: "running" as const,
+        resultReady: false,
+        queuedFollowUp: true,
+        blockedByResult: false,
+      },
+      {
+        id: "job-2",
+        generation: 6,
+        state: "completed" as const,
+        resultReady: true,
+        queuedFollowUp: true,
+        blockedByResult: true,
+      },
     ],
   };
   const result = {
@@ -1513,8 +1552,8 @@ test("subagent_wait renderer shows state-only compact and expanded details", () 
   const expanded = renderer(result, { expanded: true }, theme).render(160).join("\n");
 
   assert.match(compact, /Wait timed out/);
-  assert.match(compact, /… job-1 running/);
-  assert.match(compact, /✓ job-2 completed/);
+  assert.match(compact, /… job-1 gen 7 · running · follow-up queued/);
+  assert.match(compact, /✓ job-2 gen 6 · completed · result ready · follow-up queued · blocked by result/);
   assert.doesNotMatch(compact, /Condition|Configured timeout|Elapsed/);
   assert.match(expanded, /Condition: all/);
   assert.match(expanded, /Configured timeout: 15000 ms/);

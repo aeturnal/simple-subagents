@@ -97,7 +97,11 @@ export type WaitOutcome = "completed" | "timed_out" | "aborted";
 
 export interface WaitWorkStatus {
   id: string;
+  generation: number;
   state: WorkState;
+  resultReady: boolean;
+  queuedFollowUp: boolean;
+  blockedByResult: boolean;
 }
 
 export interface WaitResult {
@@ -1068,11 +1072,19 @@ export class SubagentManager {
     ids: readonly string[],
     observed?: readonly SubagentSessionSnapshot[],
   ): WaitWorkStatus[] {
-    if (observed) {
-      const states = new Map<string, WorkState>(observed.map((session) => [session.id, session.generation.state]));
-      return ids.map((id) => ({ id, state: states.get(id)! }));
-    }
-    return ids.map((id) => ({ id, state: this.requireSession(id).session.generation.state }));
+    const sessions = observed ?? ids.map((id) => this.snapshot(this.requireSession(id)));
+    const byId = new Map(sessions.map((session) => [session.id, session]));
+    return ids.map((id) => {
+      const session = byId.get(id)!;
+      return {
+        id: session.id,
+        generation: session.generation.number,
+        state: session.generation.state,
+        resultReady: session.generation.resultState === "ready",
+        queuedFollowUp: session.queuedFollowUp,
+        blockedByResult: session.blockedByResult,
+      };
+    });
   }
 
   private waitSatisfied(jobs: readonly WaitWorkStatus[], until: WaitUntil): boolean {

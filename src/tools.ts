@@ -373,8 +373,16 @@ export async function readInbox(input: InboxInput, services: ToolServices): Prom
   };
 }
 
+const waitFacts = (job: WaitWorkStatus): string => [
+  `gen ${job.generation}`,
+  job.state,
+  ...(job.resultReady ? ["result ready"] : []),
+  ...(job.queuedFollowUp ? ["follow-up queued"] : []),
+  ...(job.blockedByResult ? ["blocked by result"] : []),
+].join(" · ");
+
 const waitSummary = (jobs: readonly WaitWorkStatus[]): string =>
-  jobs.map((job) => `${job.id} (${job.state})`).join(", ");
+  jobs.map((job) => `${boundedPreview(job.id)} (${waitFacts(job)})`).join(", ");
 
 const expectedWaitDiagnostic = (error: unknown): string | undefined => {
   if (!(error instanceof Error)) return undefined;
@@ -551,7 +559,10 @@ const renderWaitResult = (
   if (!("outcome" in result.details)) return "";
   const { outcome, jobs, until, timeoutMs, elapsedMs } = result.details;
   const label = outcome === "completed" ? "Wait completed" : outcome === "timed_out" ? "Wait timed out" : "Wait aborted";
-  const compact = [label, ...jobs.map((job) => `${iconForState(job.state)} ${job.id} ${job.state}`)].join("\n");
+  const compact = [
+    label,
+    ...jobs.map((job) => `${iconForState(job.state)} ${boundedPreview(job.id)} ${waitFacts(job)}`),
+  ].join("\n");
   const detail = expanded
     ? `Condition: ${until}\nConfigured timeout: ${timeoutMs} ms\nElapsed: ${elapsedMs} ms`
     : "";
