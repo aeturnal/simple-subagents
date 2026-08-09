@@ -577,15 +577,31 @@ test("unexpected exit normalizes a signal and child error", async () => {
   assertSessionListenerCounts(errorChild, 0);
 });
 
-test("unexpected exit retains bounded stderr", async () => {
+test("unexpected exit retains bounded error and stderr truncation metadata", async () => {
   const child = new FakeChildProcess();
   const session = await openReadySession(child);
   child.stderr.emit("data", Buffer.from("x".repeat(60 * 1024)));
-  child.close(1);
+  child.emit("error", new Error("e".repeat(60 * 1024)));
 
   const exit = await session.closed;
-  assert.equal(Buffer.byteLength(exit.stderr, "utf8"), 50 * 1024);
+  assert.equal(exit.error, "e".repeat(50 * 1024));
+  assert.deepEqual(exit.errorTruncation, { originalBytes: 60 * 1024, keptBytes: 50 * 1024 });
   assert.equal(exit.stderr, "x".repeat(50 * 1024));
+  assert.deepEqual(exit.stderrTruncation, { originalBytes: 60 * 1024, keptBytes: 50 * 1024 });
+});
+
+test("expected exit retains bounded stderr truncation metadata", async () => {
+  const child = new FakeChildProcess();
+  const session = await openReadySession(child);
+  child.stderr.emit("data", Buffer.from("x".repeat(60 * 1024)));
+
+  const closing = session.close();
+  child.close(0);
+  await closing;
+
+  const exit = await session.closed;
+  assert.equal(exit.stderr, "x".repeat(50 * 1024));
+  assert.deepEqual(exit.stderrTruncation, { originalBytes: 60 * 1024, keptBytes: 50 * 1024 });
 });
 
 test("prompt rejects when its response times out", async () => {

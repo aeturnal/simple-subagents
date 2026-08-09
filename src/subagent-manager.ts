@@ -295,6 +295,7 @@ export class SubagentManager {
     const { session, running } = entry;
     if (!running) return;
 
+    const generation = session.generation;
     const prompt = entry.generationPrompt ?? session.request.task;
     entry.generationPrompt = undefined;
     session.generation.state = "running";
@@ -304,11 +305,13 @@ export class SubagentManager {
     try {
       await running.prompt(prompt);
     } catch (error) {
-      if (session.state === "closing" || !this.releaseActiveSlot(entry)) return;
-      session.generation.state = "failed";
-      session.errorMessage = this.normalizeFailure(error).text;
-      this.pump();
-      this.notify();
+      queueMicrotask(() => {
+        if (session.state !== "open" || session.generation !== generation || generation.state !== "running" || !this.releaseActiveSlot(entry)) return;
+        generation.state = "failed";
+        session.errorMessage = this.normalizeFailure(error).text;
+        this.pump();
+        this.notify();
+      });
     }
   }
 
@@ -378,7 +381,10 @@ export class SubagentManager {
   }
 
   private exitFailure(exit: SessionExit): ReturnType<typeof truncateUtf8> {
-    if (exit.error) return truncateUtf8(exit.error, CAPTURED_TEXT_MAX_BYTES);
+    if (exit.error) {
+      if (exit.errorTruncation) return { text: exit.error, truncation: exit.errorTruncation };
+      return truncateUtf8(exit.error, CAPTURED_TEXT_MAX_BYTES);
+    }
     const reason = exit.signal ? `Child session exited with signal ${exit.signal}` : `Child session exited with code ${exit.exitCode}`;
     return truncateUtf8(reason, CAPTURED_TEXT_MAX_BYTES);
   }
@@ -403,7 +409,9 @@ export class SubagentManager {
       generation.state = "failed";
       generation.finishedAt = this.now();
       const partial = entry.partialResult ?? this.emptyPartialResult();
-      const stderr = truncateUtf8(exit?.stderr ?? "", CAPTURED_TEXT_MAX_BYTES);
+      const stderr = exit?.stderrTruncation
+        ? { text: exit.stderr, truncation: exit.stderrTruncation }
+        : truncateUtf8(exit?.stderr ?? "", CAPTURED_TEXT_MAX_BYTES);
       generation.result = {
         ...partial,
         stderr: stderr.text,
@@ -510,6 +518,7 @@ export class SubagentManager {
         resultState: "none",
         createdAt: this.now(),
       };
+      entry.partialResult = undefined;
       entry.resultPreview = undefined;
       entry.session.errorMessage = undefined;
       entry.generationPrompt = entry.queuedFollowUp;

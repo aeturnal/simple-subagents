@@ -99,7 +99,9 @@ export interface SessionExit {
   signal?: NodeJS.Signals;
   expected: boolean;
   error?: string;
+  errorTruncation?: TextTruncation;
   stderr: string;
+  stderrTruncation?: TextTruncation;
 }
 
 export interface SessionResult {
@@ -407,21 +409,21 @@ export class PiRpcSessionRunner implements SessionRunner {
       if (exited) return;
       exited = true;
       clearCloseTimer();
-      let exitError: string;
-      if (error) {
-        exitError = truncateUtf8(error.message, CAPTURED_TEXT_MAX_BYTES).text;
-      } else {
-        const exitReason = signal ? `signal ${signal}` : `code ${code ?? 1}`;
-        exitError = `Child Pi RPC process exited unexpectedly (${exitReason})`;
-      }
-      rejectPendingCommands(new Error(exitError));
+      const capturedError = error
+        ? truncateUtf8(error.message, CAPTURED_TEXT_MAX_BYTES)
+        : truncateUtf8(`Child Pi RPC process exited unexpectedly (${signal ? `signal ${signal}` : `code ${code ?? 1}`})`, CAPTURED_TEXT_MAX_BYTES);
+      finishStderr();
+      const capturedStderr = getStderrCapture();
+      rejectPendingCommands(new Error(capturedError.text));
       removeListeners();
       resolveClosed({
         exitCode: code ?? 1,
         ...(signal ? { signal } : {}),
         expected: false,
-        error: exitError,
-        stderr: finishStderr(),
+        error: capturedError.text,
+        ...(capturedError.truncation ? { errorTruncation: capturedError.truncation } : {}),
+        stderr: capturedStderr.text,
+        ...(capturedStderr.truncation ? { stderrTruncation: capturedStderr.truncation } : {}),
       });
     };
     const failClose = (error: Error) => {
@@ -453,12 +455,15 @@ export class PiRpcSessionRunner implements SessionRunner {
       if (exited) return;
       exited = true;
       clearCloseTimer();
+      finishStderr();
+      const capturedStderr = getStderrCapture();
       removeListeners();
       resolveClosed({
         exitCode: code ?? 1,
         ...(signal ? { signal } : {}),
         expected: true,
-        stderr: finishStderr(),
+        stderr: capturedStderr.text,
+        ...(capturedStderr.truncation ? { stderrTruncation: capturedStderr.truncation } : {}),
       });
     };
     const onError = (error: Error) => unexpectedExit(1, null, error);

@@ -104,6 +104,32 @@ class PromptFailOnceRunner implements SessionRunner {
   }
 }
 
+class PromptRejectedBeforeCloseSession extends ControlledSession {
+  private rejectPrompt?: (error: Error) => void;
+
+  override prompt(message: string): Promise<void> {
+    this.prompts.push(message);
+    return new Promise<void>((_resolve, reject) => {
+      this.rejectPrompt = reject;
+    });
+  }
+
+  override exit(exit: Parameters<ControlledSession["exit"]>[0]): void {
+    this.rejectPrompt?.(new Error("Child exited before prompt response"));
+    super.exit(exit);
+  }
+}
+
+class PromptRejectedBeforeCloseRunner implements SessionRunner {
+  readonly sessions: PromptRejectedBeforeCloseSession[] = [];
+
+  async open(_options: SessionOpenOptions): Promise<PromptRejectedBeforeCloseSession> {
+    const session = new PromptRejectedBeforeCloseSession();
+    this.sessions.push(session);
+    return session;
+  }
+}
+
 test("active limit starts four generation prompts in original FIFO order after out-of-order opens", async () => {
   const runner = new ControlledSessionRunner({ deferOpens: true });
   const manager = new SubagentManager({ runner, now: () => 100 });
@@ -229,6 +255,19 @@ test("discard releases a ready result without exposing it or closing its session
 
   assert.throws(() => manager.collect("job-1"), /ready result/i);
   assert.throws(() => manager.discard("job-1"), /ready result/i);
+});
+
+test("pending prompt rejection yields to an unexpected close before scheduling its queued follow-up", async () => {
+  const runner = new PromptRejectedBeforeCloseRunner();
+  const manager = new SubagentManager({ runner, now: () => 100 });
+
+  await manager.enqueue(requests(1), profiles, defaults);
+  await manager.send("job-1", "Follow up after the failed prompt");
+  runner.sessions[0]?.exit({ exitCode: 1, expected: false, error: "child lost", stderr: "" });
+  await flush();
+
+  assert.equal(manager.get("job-1")?.state, "failed");
+  assert.deepEqual(runner.sessions[0]?.prompts, ["Task 1"]);
 });
 
 test("prompt rejections keep eight opened sessions at capacity", async () => {
@@ -947,6 +986,71 @@ test("unexpected close during running work retains bounded partial output and re
   assert.deepEqual(collected?.outputTruncation, { originalBytes: 100, keptBytes: 14 });
   assert.equal(Buffer.byteLength(collected?.stderr ?? "", "utf8"), CAPTURED_TEXT_MAX_BYTES);
   assert.equal(Buffer.byteLength(collected?.errorMessage ?? "", "utf8"), CAPTURED_TEXT_MAX_BYTES);
+});
+
+test("child loss after a capacity-blocked follow-up excludes the prior generation partial result", async () => {
+  const runner = new ControlledSessionRunner({ deferOpens: true });
+  const manager = new SubagentManager({ runner, now: () => 100 });
+  const enqueued = manager.enqueue(requests(5), profiles, defaults);
+  for (let index = 0; index < 5; index += 1) runner.resolveOpen(index);
+  await enqueued;
+
+  const first = runner.sessions[0];
+  assert.ok(first);
+  first.emit({ type: "output", text: "old generation partial output" });
+  first.emit({
+    type: "telemetry",
+    usage: { input: 1, output: 2, cacheRead: 3, cacheWrite: 4, cost: 5, turns: 6 },
+    model: "openai/old-model",
+  });
+  await manager.send("job-1", "Capacity-blocked follow-up");
+  first.emit({
+    type: "settled",
+    result: {
+      output: "first result",
+      stderr: "",
+      usage: { input: 1, output: 2, cacheRead: 3, cacheWrite: 4, cost: 5, turns: 6 },
+      malformedEventCount: 0,
+    },
+  });
+  await flush();
+
+  manager.collect("job-1");
+  await flush();
+  assert.equal(manager.get("job-1")?.generation.number, 2);
+  assert.equal(manager.get("job-1")?.generation.state, "queued");
+
+  first.exit({ exitCode: 1, expected: false, error: "child lost", stderr: "" });
+  await flush();
+
+  const failed = manager.collect("job-1").generation.result;
+  assert.equal(failed?.output, "");
+  assert.deepEqual(failed?.usage, { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0, turns: 0 });
+  assert.equal(failed?.model, undefined);
+});
+
+test("unexpected close retains runner-provided bounded truncation metadata", async () => {
+  const runner = new ControlledSessionRunner();
+  const manager = new SubagentManager({ runner, now: () => 100 });
+  const boundedError = "e".repeat(CAPTURED_TEXT_MAX_BYTES);
+  const boundedStderr = "s".repeat(CAPTURED_TEXT_MAX_BYTES);
+
+  await manager.enqueue(requests(1), profiles, defaults);
+  runner.sessions[0]?.exit({
+    exitCode: 1,
+    expected: false,
+    error: boundedError,
+    errorTruncation: { originalBytes: CAPTURED_TEXT_MAX_BYTES + 10, keptBytes: CAPTURED_TEXT_MAX_BYTES },
+    stderr: boundedStderr,
+    stderrTruncation: { originalBytes: CAPTURED_TEXT_MAX_BYTES + 20, keptBytes: CAPTURED_TEXT_MAX_BYTES },
+  });
+  await flush();
+
+  const result = manager.collect("job-1").generation.result;
+  assert.equal(result?.errorMessage, boundedError);
+  assert.deepEqual(result?.errorTruncation, { originalBytes: CAPTURED_TEXT_MAX_BYTES + 10, keptBytes: CAPTURED_TEXT_MAX_BYTES });
+  assert.equal(result?.stderr, boundedStderr);
+  assert.deepEqual(result?.stderrTruncation, { originalBytes: CAPTURED_TEXT_MAX_BYTES + 20, keptBytes: CAPTURED_TEXT_MAX_BYTES });
 });
 
 test("unexpected close during cancellation fails the session instead of marking work cancelled", async () => {
