@@ -18,6 +18,7 @@ import {
   sanitizeTerminalText,
   selectStatusList,
   type JobStatus,
+  type StatusState,
 } from "./job-status.js";
 import {
   CAPTURED_TEXT_MAX_BYTES,
@@ -31,7 +32,6 @@ import {
   THINKING_LEVELS,
   type AgentProfile,
   type JobRequest,
-  type JobState,
   type LaunchThinkingSource,
   type ResultState,
   type SessionState,
@@ -114,9 +114,11 @@ export interface ToolServices {
   defaults(ctx: ExtensionContext): { cwd: string; parentModel?: string; thinkingLevel?: string };
 }
 
+export type PublicState = StatusState | "collected" | "discarded";
+
 export interface PublicJobDetail {
   id: string;
-  state: JobState;
+  state: PublicState;
   sessionState: SessionState;
   generationNumber: number;
   workState: WorkState;
@@ -146,7 +148,7 @@ export interface InboxOmission {
 
 type PublicSession = Readonly<SubagentSession | SubagentSessionSnapshot>;
 
-const publicState = (session: PublicSession): JobState => {
+const publicState = (session: PublicSession): PublicState => {
   if (session.generation.resultState === "collected") return "collected";
   if (session.generation.resultState === "discarded") return "discarded";
   if (session.state === "failed" || session.generation.state === "failed") return "failed";
@@ -533,7 +535,7 @@ const description = [
   "Concurrent writable jobs should receive non-overlapping work.",
 ].join(" ");
 
-const iconForState = (state: JobState | WorkState): string => {
+const iconForState = (state: PublicState | WorkState): string => {
   if (state === "completed") return "✓";
   if (state === "failed" || state === "cancelled") return "✗";
   if (state === "collected") return "↳";

@@ -1,4 +1,3 @@
-import { inspectJobState } from "./job-lifecycle.js";
 import type { SessionResult } from "./session-runner.js";
 
 export interface SimpleSubagentsConfig {
@@ -6,7 +5,6 @@ export interface SimpleSubagentsConfig {
   allowThinkingOverrides: boolean;
 }
 
-export type JobState = "queued" | "running" | "completed" | "failed" | "cancelled" | "collected" | "discarded";
 export type SessionState = "opening" | "open" | "closing" | "closed" | "failed";
 export type WorkState = "queued" | "running" | "cancelling" | "completed" | "waiting_for_parent" | "cancelled" | "failed";
 export type ResultState = "none" | "ready" | "collected" | "discarded";
@@ -109,38 +107,3 @@ export interface TextTruncation {
   originalBytes: number;
   keptBytes: number;
 }
-
-export interface ProgressItem {
-  type: "text" | "tool" | "diagnostic" | "model";
-  text: string;
-  timestamp: number;
-  truncation?: TextTruncation;
-}
-
-export interface Job {
-  id: string;
-  request: JobRequest;
-  profile: AgentProfile;
-  state: JobState;
-  createdAt: number;
-  startedAt?: number;
-  finishedAt?: number;
-  progress: ProgressItem[];
-  output: string;
-  stderr: string;
-  usage: UsageStats;
-  launchModel?: string;
-  launchThinkingLevel?: ThinkingLevel;
-  launchThinkingSource?: LaunchThinkingSource;
-  model?: string;
-  stopReason?: string;
-  errorMessage?: string;
-  errorTruncation?: TextTruncation;
-  malformedEventCount: number;
-  outputTruncation?: TextTruncation;
-  stderrTruncation?: TextTruncation;
-  /** @deprecated Use outputTruncation for producer capture metadata. */
-  truncation?: TextTruncation;
-}
-
-export const isSettled = (state: JobState): boolean => inspectJobState(state).settled;

@@ -7,26 +7,8 @@ import {
   formatCollectedResult,
   truncateUtf8,
 } from "../src/output.ts";
-import type { Job, SubagentSession } from "../src/types.ts";
-
-const job = (overrides: Partial<Job> = {}): Job => ({
-  id: "job-42",
-  request: { task: "Review token handling", agent: "reviewer", writeAccess: false },
-  profile: {
-    name: "reviewer",
-    description: "Reviews code",
-    systemPrompt: "Review the code.",
-    source: "user",
-  },
-  state: "completed",
-  createdAt: 0,
-  progress: [],
-  output: "Final findings",
-  stderr: "",
-  usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0, turns: 0 },
-  malformedEventCount: 0,
-  ...overrides,
-});
+import type { SessionResult } from "../src/session-runner.ts";
+import type { SubagentSession } from "../src/types.ts";
 
 const session = (overrides: Partial<SubagentSession> = {}): SubagentSession => ({
   id: "session-24",
@@ -67,6 +49,22 @@ const session = (overrides: Partial<SubagentSession> = {}): SubagentSession => (
   },
   ...overrides,
 });
+
+const generationSession = (
+  sessionOverrides: Omit<Partial<SubagentSession>, "generation"> = {},
+  generationOverrides: Omit<Partial<SubagentSession["generation"]>, "result"> = {},
+  resultOverrides: Partial<SessionResult> = {},
+): SubagentSession => {
+  const value = session(sessionOverrides);
+  return {
+    ...value,
+    generation: {
+      ...value.generation,
+      ...generationOverrides,
+      result: { ...value.generation.result!, ...resultOverrides },
+    },
+  };
+};
 
 test("formats a collected generation while leaving its open session unchanged", () => {
   const collected = session({ errorMessage: "PRIVATE_SESSION_ERROR" });
@@ -274,62 +272,53 @@ test("does not add truncation metadata when text fits", () => {
   assert.deepEqual(result, { text: "a😀b" });
 });
 
-test("formats a completed result deterministically", () => {
+test("formats a completed persistent generation deterministically", () => {
+  const formatted = formatCollectedResult(generationSession(
+    {},
+    { state: "completed" },
+    {
+      output: "Final findings",
+      stderr: "",
+      errorMessage: undefined,
+      malformedEventCount: 0,
+      outputTruncation: undefined,
+      stderrTruncation: undefined,
+      errorTruncation: undefined,
+    },
+  ));
+
   assert.equal(
-    formatCollectedResult(job()),
-    "# Subagent result: job-42\n\n- Status: completed\n- Agent: reviewer\n- Access: read-only\n- Task: Review token handling\n- Usage: input 0, output 0, cache read 0, cache write 0, cost 0, turns 0\n\n## Result\n\nFinal findings",
+    formatted,
+    "# Subagent result: session-24 · Generation: 3\n\n- Session: open\n- Work: completed\n- Result: collected\n- Agent: reviewer\n- Access: read-only\n- Task: Review token handling\n- Launch model: openai/gpt-5\n- Launch thinking: high (profile)\n- Reported model: openai/gpt-5\n- Usage: input 1, output 2, cache read 3, cache write 4, cost 0.5, turns 6\n\n## Result\n\nFinal findings",
   );
 });
 
-test("formats launch selection and matching child-reported model explicitly", () => {
-  const formatted = formatCollectedResult(job({
-    launchModel: "openai/gpt-5",
+test("formats persistent launch selections and differing reported models", () => {
+  const override = formatCollectedResult(generationSession({
     launchThinkingLevel: "high",
     launchThinkingSource: "job",
-    model: "openai/gpt-5",
   }));
-
-  assert.match(formatted, /- Launch model: openai\/gpt-5/);
-  assert.match(formatted, /- Launch thinking: high \(job override\)/);
-  assert.match(formatted, /- Reported model: openai\/gpt-5/);
-});
-
-test("formats profile thinking source in collected output", () => {
-  const formatted = formatCollectedResult(job({
-    launchThinkingLevel: "medium",
-    launchThinkingSource: "profile",
-  }));
-
-  assert.match(formatted, /- Launch thinking: medium \(profile\)/);
-});
-
-test("preserves parent and default thinking source labels in collected output", () => {
-  assert.match(formatCollectedResult(job({
+  const parent = formatCollectedResult(generationSession({
     launchThinkingLevel: "low",
     launchThinkingSource: "parent",
-  })), /- Launch thinking: low \(parent session\)/);
-  assert.match(formatCollectedResult(job({
-    launchThinkingSource: "model_or_pi_default",
-  })), /- Launch thinking: model or Pi default/);
-});
-
-test("retains differing launch and reported models", () => {
-  const formatted = formatCollectedResult(job({
-    launchModel: "anthropic/sonnet",
-    launchThinkingSource: "model_or_pi_default",
-    model: "anthropic/claude-sonnet-4-5-20250929",
   }));
+  const defaults = formatCollectedResult(generationSession({
+    launchThinkingLevel: undefined,
+    launchThinkingSource: "model_or_pi_default",
+  }, {}, { model: "anthropic/claude-sonnet" }));
 
-  assert.match(formatted, /- Launch model: anthropic\/sonnet/);
-  assert.match(formatted, /- Reported model: anthropic\/claude-sonnet-4-5-20250929/);
+  assert.match(override, /- Launch thinking: high \(job override\)/);
+  assert.match(parent, /- Launch thinking: low \(parent session\)/);
+  assert.match(defaults, /- Launch thinking: model or Pi default/);
+  assert.match(defaults, /- Reported model: anthropic\/claude-sonnet/);
 });
 
-test("keeps launch selection beside Pi unavailable-model diagnostics", () => {
-  const formatted = formatCollectedResult(job({
-    state: "failed",
+test("keeps persistent launch selection beside unavailable-model diagnostics", () => {
+  const formatted = formatCollectedResult(generationSession({
     launchModel: "missing/provider-model",
     launchThinkingLevel: "low",
     launchThinkingSource: "job",
+  }, {}, {
     stderr: "Model not found or provider authentication unavailable",
   }));
 
@@ -337,137 +326,30 @@ test("keeps launch selection beside Pi unavailable-model diagnostics", () => {
   assert.match(formatted, /Model not found or provider authentication unavailable/);
 });
 
-test("formats model, usage, and independent actionable diagnostics", () => {
-  const legacyJob = job({
-    state: "failed",
-    model: "openai/gpt-5",
-    usage: { input: 1, output: 2, cacheRead: 3, cacheWrite: 4, cost: 0.5, turns: 6 },
-    output: "Partial answer",
-    stderr: "stderr warning",
-    errorMessage: "assistant error",
-    malformedEventCount: 2,
-    outputTruncation: { originalBytes: 60_000, keptBytes: 50 * 1024 },
-    stderrTruncation: { originalBytes: 70_000, keptBytes: 50 * 1024 },
-  }) as Job & { malformedEventSamples: string[] };
-  legacyJob.malformedEventSamples = ["PRIVATE_REASONING_TEXT_MUST_NOT_SURVIVE"];
-  const formatted = formatCollectedResult(legacyJob);
-
-  for (const expected of [
-    "- Reported model: openai/gpt-5",
-    "- Usage: input 1, output 2, cache read 3, cache write 4, cost 0.5, turns 6",
-    "Output capture truncated: retained 51200 of 60000 bytes.",
-    "Stderr capture truncated: retained 51200 of 70000 bytes.",
-    "Error:\nassistant error",
-    "Malformed events: 2",
-  ]) assert.match(formatted, new RegExp(expected.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")));
-  assert.match(formatted, /Malformed events: 2/u);
-  assert.doesNotMatch(formatted, /Malformed samples|PRIVATE_REASONING_TEXT_MUST_NOT_SURVIVE/u);
-});
-
-test("keeps capture notices before oversized completed task and result bodies", () => {
-  const formatted = formatCollectedResult(job({
+test("keeps persistent capture notices visible while capping oversized content", () => {
+  const formatted = formatCollectedResult(generationSession({
     request: { task: "task ".repeat(20_000), agent: "reviewer", writeAccess: false },
+  }, { state: "completed" }, {
     output: "output ".repeat(20_000),
+    stderr: "",
+    errorMessage: undefined,
+    malformedEventCount: 0,
     outputTruncation: { originalBytes: 70_000, keptBytes: 50 * 1024 },
   }));
 
   assert.ok(Buffer.byteLength(formatted, "utf8") <= COLLECTED_OUTPUT_MAX_BYTES);
   assert.match(formatted, /Output capture truncated: retained 51200 of 70000 bytes/);
   assert.ok(formatted.indexOf("## Capture limits") < formatted.indexOf("- Task:"));
+  assert.ok(!formatted.includes("\uFFFD"));
 });
 
-test("keeps capture notices and latest partial output in failed payloads", () => {
-  const formatted = formatCollectedResult(job({
-    state: "failed",
-    request: { task: "task ".repeat(20_000), agent: "reviewer", writeAccess: false },
-    output: "output ".repeat(20_000),
-    stderr: "stderr ".repeat(20_000),
-    errorMessage: "error ".repeat(20_000),
-    progress: [{ type: "text", text: "latest partial", timestamp: 1, truncation: { originalBytes: 90_000, keptBytes: 50 * 1024 } }],
-    outputTruncation: { originalBytes: 70_000, keptBytes: 50 * 1024 },
-    stderrTruncation: { originalBytes: 75_000, keptBytes: 50 * 1024 },
-    errorTruncation: { originalBytes: 80_000, keptBytes: 50 * 1024 },
-  }));
+test("caps cancelled persistent generation diagnostics on UTF-8 boundaries", () => {
+  const formatted = formatCollectedResult(generationSession(
+    {},
+    { state: "cancelled" },
+    { output: "partial", stderr: "😀".repeat(20_000) },
+  ));
 
   assert.ok(Buffer.byteLength(formatted, "utf8") <= COLLECTED_OUTPUT_MAX_BYTES);
-  for (const expected of [
-    "Output capture truncated: retained 51200 of 70000 bytes",
-    "Stderr capture truncated: retained 51200 of 75000 bytes",
-    "Error capture truncated: retained 51200 of 80000 bytes",
-    "Partial output capture truncated: retained 51200 of 90000 bytes",
-    "Partial output:\nlatest partial",
-  ]) assert.match(formatted, new RegExp(expected.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")));
-});
-
-test("formats failed results with output, stderr, and truncation diagnostics", () => {
-  assert.equal(
-    formatCollectedResult(
-      job({
-        state: "failed",
-        output: "Partial answer",
-        stderr: "process exited 1",
-        truncation: { originalBytes: 60000, keptBytes: 51200 },
-      }),
-    ),
-    "# Subagent result: job-42\n\n## Capture limits\nOutput capture truncated: retained 51200 of 60000 bytes.\n\nPartial output:\nnone\n\n- Status: failed\n- Agent: reviewer\n- Access: read-only\n- Task: Review token handling\n- Usage: input 0, output 0, cache read 0, cache write 0, cost 0, turns 0\n\n## Diagnostics\n\nOutput:\nPartial answer\n\nStderr:\nprocess exited 1\n\nError:\nnone\n\nMalformed events: 0",
-  );
-});
-
-test("caps completed results at the complete model-visible byte limit", () => {
-  const formatted = formatCollectedResult(job({ output: "😀".repeat(20_000) }));
-
-  assert.ok(Buffer.byteLength(formatted) <= COLLECTED_OUTPUT_MAX_BYTES);
-  assert.ok(!formatted.includes("\uFFFD"));
-});
-
-test("caps failed diagnostics without duplicating output and reports formatted-payload counts", () => {
-  const output = "😀".repeat(15_000);
-  const stderr = "😀".repeat(15_000);
-  const formatted = formatCollectedResult(
-    job({
-      state: "failed",
-      output,
-      stderr,
-      truncation: { originalBytes: 100_000, keptBytes: 60_000 },
-    }),
-  );
-  const notice = /\n\nOutput truncated: retained (\d+) of (\d+) bytes\.$/.exec(formatted);
-  const completeContent = `# Subagent result: job-42\n\n## Capture limits\nOutput capture truncated: retained 60000 of 100000 bytes.\n\nPartial output:\nnone\n\n- Status: failed\n- Agent: reviewer\n- Access: read-only\n- Task: Review token handling\n- Usage: input 0, output 0, cache read 0, cache write 0, cost 0, turns 0\n\n## Diagnostics\n\nOutput:\n${output}\n\nStderr:\n${stderr}\n\nError:\nnone\n\nMalformed events: 0`;
-
-  assert.ok(Buffer.byteLength(formatted) <= COLLECTED_OUTPUT_MAX_BYTES);
-  assert.equal(formatted.split("Output:\n").length - 1, 1);
-  assert.ok(!formatted.includes("\uFFFD"));
-  assert.ok(notice);
-  assert.equal(Number(notice[2]), Buffer.byteLength(completeContent));
-  assert.equal(notice[1], String(Buffer.byteLength(formatted.slice(0, notice.index))));
-});
-
-test("reports final cap counts in the formatted-payload domain after upstream output truncation", () => {
-  const stderr = "x".repeat(COLLECTED_OUTPUT_MAX_BYTES + 1);
-  const formatted = formatCollectedResult(
-    job({
-      state: "failed",
-      output: "partial",
-      stderr,
-      truncation: { originalBytes: 1_000, keptBytes: 500 },
-    }),
-  );
-  const notice = /\n\nOutput truncated: retained (\d+) of (\d+) bytes\.$/.exec(formatted);
-  const completeContent = `# Subagent result: job-42\n\n## Capture limits\nOutput capture truncated: retained 500 of 1000 bytes.\n\nPartial output:\nnone\n\n- Status: failed\n- Agent: reviewer\n- Access: read-only\n- Task: Review token handling\n- Usage: input 0, output 0, cache read 0, cache write 0, cost 0, turns 0\n\n## Diagnostics\n\nOutput:\npartial\n\nStderr:\n${stderr}\n\nError:\nnone\n\nMalformed events: 0`;
-
-  assert.ok(notice);
-  assert.equal(Number(notice[2]), Buffer.byteLength(completeContent));
-  assert.equal(Number(notice[1]), Buffer.byteLength(formatted.slice(0, notice.index)));
-  assert.ok(Number(notice[1]) <= Number(notice[2]));
-  assert.ok(Buffer.byteLength(formatted) <= COLLECTED_OUTPUT_MAX_BYTES);
-  assert.ok(!formatted.includes("\uFFFD"));
-});
-
-test("caps cancelled results with large multibyte stderr", () => {
-  const formatted = formatCollectedResult(
-    job({ state: "cancelled", output: "partial", stderr: "😀".repeat(20_000) }),
-  );
-
-  assert.ok(Buffer.byteLength(formatted) <= COLLECTED_OUTPUT_MAX_BYTES);
   assert.ok(!formatted.includes("\uFFFD"));
 });

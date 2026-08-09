@@ -1,8 +1,8 @@
 import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { sliceByColumn, truncateToWidth, visibleWidth, type Component } from "@earendil-works/pi-tui";
 import { projectJobStatus, type JobStatus } from "./job-status.js";
-import type { SubagentGenerationSnapshot, SubagentSessionSnapshot } from "./subagent-manager.js";
-import type { Job, WorkState } from "./types.js";
+import type { SubagentSessionSnapshot } from "./subagent-manager.js";
+import type { WorkState } from "./types.js";
 
 export interface LiveWidgetTheme {
   fg(color: "accent" | "dim" | "error" | "muted" | "success", text: string): string;
@@ -227,11 +227,6 @@ export class LiveSubagentsWidget {
     this.refresh(true);
   }
 
-  /** Temporary adapter for the legacy dashboard until it migrates to SubagentManager. */
-  setJobs(jobs: readonly Job[]): void {
-    this.setSessions(jobs.map((job) => this.legacySnapshot(job)));
-  }
-
   dispose(): void {
     if (this.disposed) return;
     this.disposed = true;
@@ -321,45 +316,4 @@ export class LiveSubagentsWidget {
     this.registered = false;
   }
 
-  private legacySnapshot(job: Readonly<Job>): SubagentSessionSnapshot {
-    const workState: WorkState = job.state === "queued" ? "queued"
-      : job.state === "running" ? "running"
-        : job.state === "failed" ? "failed"
-          : job.state === "cancelled" || job.state === "discarded" ? "cancelled"
-            : "completed";
-    // Legacy jobs are not persistent sessions. A non-open state lets their terminal rows
-    // expire without creating the persistent-session idle summary.
-    const sessionState = job.state === "collected" || job.state === "discarded" ? "closed"
-      : isTerminal(workState) ? "failed"
-        : "open";
-    const generation: SubagentGenerationSnapshot = {
-      number: 1,
-      state: workState,
-      resultState: workState === "completed" || workState === "failed" || workState === "cancelled" ? "ready" : "none",
-      usage: structuredClone(job.usage),
-      activity: [],
-      reportedModel: job.model,
-      createdAt: job.createdAt,
-      startedAt: job.startedAt,
-      finishedAt: job.finishedAt,
-    };
-    return {
-      id: job.id,
-      request: structuredClone(job.request),
-      profile: structuredClone(job.profile),
-      state: sessionState,
-      createdAt: job.createdAt,
-      ...(job.state === "failed" && job.finishedAt !== undefined ? { failedAt: job.finishedAt } : {}),
-      reports: [],
-      reportBytes: 0,
-      omittedReports: 0,
-      generation,
-      launchModel: job.launchModel,
-      launchThinkingLevel: job.launchThinkingLevel,
-      launchThinkingSource: job.launchThinkingSource,
-      queuedFollowUp: false,
-      blockedByResult: false,
-      cancellable: false,
-    };
-  }
 }

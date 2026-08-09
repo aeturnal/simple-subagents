@@ -1,9 +1,9 @@
 import assert from "node:assert/strict";
-import test from "node:test";
 import { Buffer } from "node:buffer";
+import test from "node:test";
 import { boundedPreview, formatSingleJobStatus, projectJobStatus, sanitizeTerminalText, selectStatusList } from "../src/job-status.js";
 import type { SubagentSessionSnapshot } from "../src/subagent-manager.js";
-import type { Job, JobState, SessionState, SubagentGeneration, SubagentReport } from "../src/types.js";
+import type { SubagentGeneration, SubagentReport } from "../src/types.js";
 
 test("removes unsafe terminal controls while optionally retaining SGR", () => {
   const hostile = "ok\rreplace\t😀 e\u0301 漢\u001B]0;owned\u0007\u001B[2J\u001B[H\u001B[K\u001B[31mred\u001B[0m";
@@ -21,34 +21,10 @@ test("bounds previews on grapheme and UTF-8 boundaries", () => {
   assert.equal(boundedPreview("a\tb\r\nc", 100, 100), "a b c");
 });
 
-const job = (state: JobState, overrides: Partial<Job> = {}): Job => ({
-  id: "job-1",
-  request: { task: "Review the final branch", agent: "reviewer", writeAccess: false },
-  profile: { name: "reviewer", description: "Reviews changes", systemPrompt: "private prompt", source: "user" },
-  state,
-  createdAt: 1_000,
-  startedAt: state === "queued" ? undefined : 2_000,
-  finishedAt: state === "completed" || state === "failed" || state === "cancelled" || state === "collected" || state === "discarded" ? 7_000 : undefined,
-  progress: [],
-  output: "secret complete answer",
-  stderr: "secret stderr",
-  errorMessage: "secret error",
-  malformedEventCount: 1,
-  usage: { input: 1_000, output: 500, cacheRead: 20, cacheWrite: 10, cost: 0.25, turns: 3 },
-  ...overrides,
-});
-
-const session = (overrides: {
-  state?: SessionState;
-  generation?: Partial<SubagentGeneration>;
-  reports?: SubagentReport[];
-  pendingHelpQuestion?: string;
-  errorMessage?: string;
-  queuedFollowUp?: boolean;
-  blockedByResult?: boolean;
-  cancellable?: boolean;
-  omittedReports?: number;
-} = {}): SubagentSessionSnapshot => {
+const session = (
+  overrides: Omit<Partial<SubagentSessionSnapshot>, "generation"> & { generation?: Partial<SubagentGeneration> } = {},
+): SubagentSessionSnapshot => {
+  const { generation: generationOverrides, ...sessionOverrides } = overrides;
   const value: SubagentSessionSnapshot = {
     id: "session-1",
     request: { task: "Summarize private project instructions", agent: "reviewer", writeAccess: false },
@@ -77,8 +53,8 @@ const session = (overrides: {
   };
   return {
     ...value,
-    ...overrides,
-    generation: { ...value.generation, ...overrides.generation },
+    ...sessionOverrides,
+    generation: { ...value.generation, ...generationOverrides },
   };
 };
 
@@ -188,70 +164,71 @@ test("projects opening, failed, closed, queued, and result-ready session states"
   assert.doesNotMatch(JSON.stringify(failed), /private raw failure/);
 });
 
-test("projects queue, running, and final durations with one injected clock", () => {
-  const queued = projectJobStatus(job("queued"), 6_000);
-  const running = projectJobStatus(job("running"), 6_000);
-  const completed = projectJobStatus(job("completed"), 10_000);
-  assert.equal(queued.queueDurationMs, 5_000);
+test("projects queued, running, and final persistent generation durations", () => {
+  const queued = projectJobStatus(session({ generation: { state: "queued", startedAt: undefined } }), 6_000);
+  const running = projectJobStatus(session(), 6_000);
+  const completed = projectJobStatus(session({ generation: { state: "completed", resultState: "ready", finishedAt: 7_000 } }), 10_000);
+
+  assert.equal(queued.queueDurationMs, 4_400);
   assert.equal(queued.runDurationMs, undefined);
-  assert.equal(running.queueDurationMs, 1_000);
+  assert.equal(running.queueDurationMs, 400);
   assert.equal(running.runDurationMs, 4_000);
-  assert.equal(completed.queueDurationMs, 1_000);
+  assert.equal(completed.queueDurationMs, 400);
   assert.equal(completed.runDurationMs, 5_000);
-  assert.deepEqual(completed.usage, { input: 1_000, output: 500, cacheRead: 20, cacheWrite: 10, cost: 0.25, turns: 3 });
 });
 
-test("projects a terminal queued job duration from creation to finish", () => {
-  const cancelled = projectJobStatus(job("cancelled", { startedAt: undefined, finishedAt: 7_000 }), 10_000);
+test("projects a terminal generation that never started as queue duration only", () => {
+  const cancelled = projectJobStatus(session({
+    generation: { state: "cancelled", resultState: "ready", startedAt: undefined, finishedAt: 7_000 },
+  }), 10_000);
 
-  assert.equal(cancelled.queueDurationMs, 6_000);
+  assert.equal(cancelled.queueDurationMs, 5_400);
   assert.equal(cancelled.runDurationMs, undefined);
 });
 
-test("selects three chronological activity previews and caps grouped status", () => {
-  const status = projectJobStatus(job("running", { progress: [
-    { type: "tool", text: "Completed read", timestamp: 2_200 },
-    { type: "diagnostic", text: "Checking diagnostics", timestamp: 2_300 },
-    { type: "model", text: "Model reasoning", timestamp: 2_400 },
-  ] }), 2_500);
-  assert.deepEqual(status.recentActivity.map((item) => item.timestamp), [2_200, 2_300, 2_400]);
-  assert.deepEqual(status.recentActivity.map((item) => item.kind), ["tool", "diagnostic", "model"]);
-  assert.equal(status.recentActivity.at(-1)?.summary, "Model reasoning");
-  for (const item of status.recentActivity) assert.ok(Buffer.byteLength(item.summary, "utf8") <= 512);
-  const selected = selectStatusList(Array.from({ length: 25 }, (_, index) => job(index % 3 === 0 ? "running" : index % 3 === 1 ? "completed" : "collected", { id: `job-${index + 1}` })), 10_000);
+test("selects bounded grouped persistent status", () => {
+  const selected = selectStatusList(Array.from({ length: 25 }, (_, index) => session({
+    id: `session-${index + 1}`,
+    generation: index % 3 === 0
+      ? { state: "running", resultState: "none" }
+      : index % 3 === 1
+        ? { state: "completed", resultState: "ready", finishedAt: 7_000 }
+        : { state: "completed", resultState: "collected", finishedAt: 7_000 },
+  })), 10_000);
+
   assert.equal(selected.statuses.length, 20);
   assert.equal(selected.omitted, 5);
   assert.deepEqual(selected.statuses.slice(0, 2).map((item) => item.state), ["running", "running"]);
 });
 
-test("presents profile thinking in projected and single-job status", () => {
-  const status = projectJobStatus(job("running", {
-    launchThinkingLevel: "medium",
-    launchThinkingSource: "profile",
-  }), 8_000);
+test("presents every persistent launch thinking source", () => {
+  const profile = projectJobStatus(session(), 8_000);
+  const override = projectJobStatus(session({ launchThinkingLevel: "high", launchThinkingSource: "job" }), 8_000);
+  const parent = projectJobStatus(session({ launchThinkingLevel: "low", launchThinkingSource: "parent" }), 8_000);
+  const defaults = projectJobStatus(session({ launchThinkingLevel: undefined, launchThinkingSource: "model_or_pi_default" }), 8_000);
 
-  assert.equal(status.launchThinking, "medium (profile)");
-  assert.match(formatSingleJobStatus(status, 8_000), /Launch thinking: medium \(profile\)/);
+  assert.equal(profile.launchThinking, "medium (profile)");
+  assert.match(formatSingleJobStatus(profile, 8_000), /Launch thinking: medium \(profile\)/);
+  assert.equal(override.launchThinking, "high (job override)");
+  assert.equal(parent.launchThinking, "low (parent session)");
+  assert.equal(defaults.launchThinking, "model or Pi default");
 });
 
-test("preserves job, parent, and default thinking source labels in status", () => {
-  assert.equal(projectJobStatus(job("running", {
-    launchThinkingLevel: "high",
-    launchThinkingSource: "job",
-  }), 8_000).launchThinking, "high (job override)");
-  assert.equal(projectJobStatus(job("running", {
-    launchThinkingLevel: "low",
-    launchThinkingSource: "parent",
-  }), 8_000).launchThinking, "low (parent session)");
-  assert.equal(projectJobStatus(job("running", {
-    launchThinkingSource: "model_or_pi_default",
-  }), 8_000).launchThinking, "model or Pi default");
-});
+test("formatters expose persistent facts but exclude captured and private fields", () => {
+  const text = formatSingleJobStatus(projectJobStatus(session({
+    state: "failed",
+    errorMessage: "secret error",
+    generation: {
+      state: "failed",
+      resultState: "ready",
+      finishedAt: 7_000,
+      activity: [{ type: "diagnostic", text: "bounded diagnostic", timestamp: 6_000 }],
+    },
+  }), 8_000), 8_000);
 
-test("formatters expose facts but exclude all captured and private fields", () => {
-  const text = formatSingleJobStatus(projectJobStatus(job("failed"), 8_000), 8_000);
-  assert.match(text, /job-1.*failed/);
+  assert.match(text, /session-1.*failed/);
   assert.match(text, /Result ready/);
-  assert.doesNotMatch(text, /secret complete answer|secret stderr|secret error|secret malformed sample|private prompt/);
+  assert.match(text, /bounded diagnostic/);
+  assert.doesNotMatch(text, /Summarize private project instructions|private system instructions|secret error/);
   assert.ok(Buffer.byteLength(text, "utf8") < 50 * 1024);
 });
