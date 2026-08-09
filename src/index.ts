@@ -49,6 +49,7 @@ export function createSimpleSubagentsExtension(dependencies: ExtensionDependenci
     let profiles = new Map<string, AgentProfile>();
     let toolsRegistered = false;
     let shutdown: Promise<void> | undefined;
+    let replacementGuard: Promise<{ cancel: true } | undefined> | undefined;
     let activeHelpListener: object | undefined;
     let cleanupHelpListener: (() => void) | undefined;
     const cleanupUi = registerSubagentsUi(pi, manager);
@@ -99,6 +100,44 @@ export function createSimpleSubagentsExtension(dependencies: ExtensionDependenci
       };
     };
 
+    const confirmParentReplacement = (ctx: ExtensionContext): Promise<{ cancel: true } | undefined> => {
+      const hasPotentiallyLiveChild = (() => {
+        try {
+          return manager.list().some((session) =>
+            session.state === "opening" || session.state === "open" || session.state === "closing");
+        } catch {
+          return true;
+        }
+      })();
+      if (!hasPotentiallyLiveChild) return Promise.resolve(undefined);
+      if (replacementGuard) return replacementGuard;
+
+      const operation = (async (): Promise<{ cancel: true } | undefined> => {
+        if (!ctx.hasUI || typeof ctx.ui?.confirm !== "function") return { cancel: true };
+        let confirmed: unknown;
+        try {
+          confirmed = await ctx.ui.confirm(
+            "Close child sessions?",
+            "All child sessions will close before replacing this parent session.",
+          );
+        } catch {
+          return { cancel: true };
+        }
+        if (confirmed !== true) return { cancel: true };
+        try {
+          await manager.closeAll();
+        } catch {
+          return { cancel: true };
+        }
+        return undefined;
+      })();
+      replacementGuard = operation;
+      void operation.finally(() => {
+        if (replacementGuard === operation) replacementGuard = undefined;
+      });
+      return operation;
+    };
+
     const services: ToolServices = {
       manager,
       getProfiles: async () => profiles,
@@ -132,6 +171,9 @@ export function createSimpleSubagentsExtension(dependencies: ExtensionDependenci
       if (loadedConfig.warning) ctx.ui.notify(loadedConfig.warning, "warning");
       for (const diagnostic of discovered.diagnostics) ctx.ui.notify(diagnostic, "warning");
     });
+
+    pi.on("session_before_switch", async (_event, ctx) => confirmParentReplacement(ctx));
+    pi.on("session_before_fork", async (_event, ctx) => confirmParentReplacement(ctx));
 
     pi.on("session_shutdown", async () => {
       clearHelpListener();

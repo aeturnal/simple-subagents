@@ -1894,6 +1894,168 @@ const runtimeStartTool = async (allowThinkingOverrides: boolean) => {
   return start;
 };
 
+const createReplacementRuntime = async (runner = new ControlledSessionRunner()): Promise<{
+  pi: FakePi;
+  manager: SubagentManager;
+  runner: ControlledSessionRunner;
+}> => {
+  const pi = new FakePi();
+  const manager = new SubagentManager({ runner });
+  createSimpleSubagentsExtension({
+    createManager: () => manager,
+    loadConfig: async () => ({ config: { confirmWrites: false, allowThinkingOverrides: false } }),
+    discoverProfiles: async () => ({ agents: [{ ...profile, name: "generic", source: "builtin" }], diagnostics: [] }),
+  })(pi as never);
+  await pi.emit("session_start", {}, fakeContext({ hasUI: true }, pi));
+  return { pi, manager, runner };
+};
+
+const openReplacementChild = async (manager: SubagentManager): Promise<void> => {
+  await manager.enqueue(
+    [{ task: "replacement child", agent: "generic", writeAccess: false }],
+    new Map([["generic", { ...profile, name: "generic", source: "builtin" }]]),
+    { cwd: "/workspace" },
+  );
+};
+
+test("session_before_switch cancels without closing child sessions when declined", async () => {
+  const { pi, manager, runner } = await createReplacementRuntime();
+  await openReplacementChild(manager);
+
+  const result = await pi.emit("session_before_switch", {}, fakeContext({ hasUI: true, confirmResult: false }, pi));
+
+  assert.deepEqual(result, [{ cancel: true }]);
+  assert.equal(pi.confirmations.length, 1);
+  assert.equal(runner.sessions[0]?.closeCalls, 0);
+  assert.equal(manager.get("job-1")?.state, "open");
+  runner.sessions[0]?.emit({
+    type: "report",
+    reportId: "still-listening",
+    kind: "help_request",
+    message: "need help",
+    timestamp: 1,
+  });
+  assert.equal(pi.sendAttempts, 1);
+});
+
+test("session_before_switch closes child sessions before permitting an accepted replacement", async () => {
+  const { pi, manager, runner } = await createReplacementRuntime();
+  await openReplacementChild(manager);
+
+  const result = await pi.emit("session_before_switch", {}, fakeContext({ hasUI: true }, pi));
+
+  assert.deepEqual(result, [undefined]);
+  assert.equal(pi.confirmations.length, 1);
+  assert.match(pi.confirmations[0]?.[1] ?? "", /all child sessions will close/i);
+  assert.equal(runner.sessions[0]?.closeCalls, 1);
+  assert.equal(manager.get("job-1")?.state, "closed");
+});
+
+test("session_before_fork cancels without closing child sessions when declined", async () => {
+  const { pi, manager, runner } = await createReplacementRuntime();
+  await openReplacementChild(manager);
+
+  const result = await pi.emit("session_before_fork", {}, fakeContext({ hasUI: true, confirmResult: false }, pi));
+
+  assert.deepEqual(result, [{ cancel: true }]);
+  assert.equal(pi.confirmations.length, 1);
+  assert.equal(runner.sessions[0]?.closeCalls, 0);
+  assert.equal(manager.get("job-1")?.state, "open");
+});
+
+test("session_before_fork closes child sessions before permitting an accepted replacement", async () => {
+  const { pi, manager, runner } = await createReplacementRuntime();
+  await openReplacementChild(manager);
+
+  const result = await pi.emit("session_before_fork", {}, fakeContext({ hasUI: true }, pi));
+
+  assert.deepEqual(result, [undefined]);
+  assert.equal(pi.confirmations.length, 1);
+  assert.equal(runner.sessions[0]?.closeCalls, 1);
+  assert.equal(manager.get("job-1")?.state, "closed");
+});
+
+test("session_before_switch and session_before_fork permit replacement without UI when no child can be live", async () => {
+  const { pi, manager } = await createReplacementRuntime();
+  await openReplacementChild(manager);
+  await manager.closeAll();
+
+  const closed = await pi.emit("session_before_switch", {}, fakeContext({ hasUI: false }, pi));
+  assert.deepEqual(closed, [undefined]);
+  assert.equal(pi.confirmations.length, 0);
+
+  const failedRunner = new ControlledSessionRunner();
+  failedRunner.failNextOpen(new Error("child exited"));
+  const failedRuntime = await createReplacementRuntime(failedRunner);
+  await openReplacementChild(failedRuntime.manager);
+  assert.equal(failedRuntime.manager.get("job-1")?.state, "failed");
+  const failed = await failedRuntime.pi.emit("session_before_fork", {}, fakeContext({ hasUI: false }, failedRuntime.pi));
+  assert.deepEqual(failed, [undefined]);
+  assert.equal(failedRuntime.pi.confirmations.length, 0);
+});
+
+test("session_before_switch cancels in noninteractive mode and waits for accepted child cleanup", async () => {
+  const { pi, manager, runner } = await createReplacementRuntime();
+  await openReplacementChild(manager);
+
+  const noninteractive = await pi.emit("session_before_switch", {}, fakeContext({ hasUI: false }, pi));
+  assert.deepEqual(noninteractive, [{ cancel: true }]);
+  assert.equal(runner.sessions[0]?.closeCalls, 0);
+
+  let resolveClose!: () => void;
+  const pendingClose = new Promise<void>((resolve) => { resolveClose = resolve; });
+  manager.closeAll = () => pendingClose;
+  let settled = false;
+  const replacing = pi.emit("session_before_switch", {}, fakeContext({ hasUI: true }, pi)).then((result) => {
+    settled = true;
+    return result;
+  });
+  await flush();
+  assert.equal(settled, false);
+  assert.equal(runner.sessions[0]?.closeCalls, 0);
+
+  resolveClose();
+  assert.deepEqual(await replacing, [undefined]);
+});
+
+test("session_before_fork cancels safely when confirmation or closeAll fails", async () => {
+  const confirmationFailure = await createReplacementRuntime();
+  await openReplacementChild(confirmationFailure.manager);
+  const throwingContext = fakeContext({ hasUI: true }, confirmationFailure.pi);
+  throwingContext.ui.confirm = async () => { throw new Error("confirmation failed"); };
+
+  const confirmationResult = await confirmationFailure.pi.emit("session_before_fork", {}, throwingContext);
+  assert.deepEqual(confirmationResult, [{ cancel: true }]);
+  assert.equal(confirmationFailure.runner.sessions[0]?.closeCalls, 0);
+
+  const closeFailure = await createReplacementRuntime();
+  await openReplacementChild(closeFailure.manager);
+  closeFailure.manager.closeAll = async () => { throw new Error("close failed"); };
+  const closeResult = await closeFailure.pi.emit("session_before_fork", {}, fakeContext({ hasUI: true }, closeFailure.pi));
+  assert.deepEqual(closeResult, [{ cancel: true }]);
+});
+
+test("session_before_switch and session_before_fork share a pending replacement confirmation", async () => {
+  const { pi, manager } = await createReplacementRuntime();
+  await openReplacementChild(manager);
+  let confirmationCalls = 0;
+  let resolveConfirmation!: (confirmed: boolean) => void;
+  const context = fakeContext({ hasUI: true }, pi);
+  context.ui.confirm = async () => {
+    confirmationCalls += 1;
+    return new Promise<boolean>((resolve) => { resolveConfirmation = resolve; });
+  };
+
+  const switchResult = pi.emit("session_before_switch", {}, context);
+  const forkResult = pi.emit("session_before_fork", {}, context);
+  await flush();
+  assert.equal(confirmationCalls, 1);
+
+  resolveConfirmation(false);
+  assert.deepEqual(await switchResult, [{ cancel: true }]);
+  assert.deepEqual(await forkResult, [{ cancel: true }]);
+});
+
 test("runtime registers persistent UI for an empty session without throwing", async () => {
   const pi = new FakePi();
   const manager = new SubagentManager({ runner: new ControlledSessionRunner() });
@@ -2404,8 +2566,10 @@ class FakePi {
     handlers.push(handler);
     this.handlers.set(event, handlers);
   }
-  async emit(event: string, payload: unknown, ctx: unknown): Promise<void> {
-    for (const handler of this.handlers.get(event) ?? []) await handler(payload, ctx);
+  async emit(event: string, payload: unknown, ctx: unknown): Promise<unknown[]> {
+    const results: unknown[] = [];
+    for (const handler of this.handlers.get(event) ?? []) results.push(await handler(payload, ctx));
+    return results;
   }
   registerMessageRenderer(type: string, renderer: unknown): void { this.messageRenderers.set(type, renderer); }
 }
