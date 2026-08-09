@@ -27,7 +27,7 @@ pi -e ./src/index.ts
 
 Ask Pi naturally: “start three parallel subagents to review the tests, dependencies, and docs”; “show subagent status”; “wait for job-1 and job-3”; “cancel job-2”; or “collect job-1 and job-3.” `/subagents` opens a read-only inspection dashboard: arrows select jobs, Enter toggles compact details, `v` opens or closes the scrollable full view, Page Up/Page Down and Home/End scroll full details, `c` cancels queued or running work, and Escape returns from full view or closes the dashboard.
 
-While jobs are queued or running, an above-editor tree shows each active subagent, its latest bounded activity, turns, tool uses, tokens, short model name, thinking level, and elapsed time. Running usage updates after each completed assistant response. On narrow terminals, task text shrinks before the ending details. Running rows use an animated spinner. Completed, failed, and cancelled rows remain visible for five seconds; `/subagents` remains the durable inbox view until the parent collects or discards a result.
+While jobs are queued or running, an above-editor tree shows each active subagent, its latest bounded activity, turns, tool uses, tokens, short model name, thinking level, and elapsed time. Running usage updates after each completed assistant response. On narrow terminals, task text shrinks before the ending details. Running rows use an animated spinner. Completed, failed, and cancelled rows remain visible for five seconds; `/subagents` remains the durable inspection view. A completed or cancelled generation does not close its session; explicitly close an open session when no further work is needed.
 
 Model-turn and reasoning events appear as fixed activity such as `Model turn started` and `Model reasoning`. During a long reasoning stream, the extension refreshes one bounded activity timestamp at most every five seconds. It never captures or displays the model's reasoning text. Heartbeats depend on the selected provider and model emitting Pi reasoning events; the extension does not invent activity when no event arrives.
 
@@ -98,10 +98,80 @@ Set `allowThinkingOverrides` to `true` and run `/reload` when you intentionally 
 
 `confirmWrites` defaults to `false`. Even when write access is requested, give concurrent writers non-overlapping work: all subagents share the same workspace, so overlapping writes can conflict.
 
-## Limits and lifecycle
+## Persistent sessions and public tools
 
-`subagent_wait` is an event-driven pause for jobs expected to finish when no useful parent work can proceed. The parent cannot answer concurrently while the tool is waiting, so each call defaults to 60 seconds and lasts at most 5 minutes. The wait returns immediately when its requested jobs settle; the configured timeout is only an upper bound. A timeout returns current states without cancelling work; do not immediately wait again—continue other work or return control. Aborting the parent turn does not cancel subagents. When the parent is not waiting, use `subagent_status` or the dashboard to check progress.
+`subagent_start` creates an open child session and starts generation 1. It accepts a `tasks` array of one to eight task objects. Each task requires `task`; `agent` defaults to `generic`, `writeAccess` defaults to `false`, and `cwd` and `model` are optional. `thinkingLevel` is available only when `allowThinkingOverrides` is enabled above.
 
-At most four jobs run at once, and a start or control batch accepts at most eight jobs. Collected output is capped at 50 KB. Cancel queued or running work from the tools or dashboard. Collection and discard are parent-agent operations through `subagent_control`; the dashboard never injects a result into the conversation. Session shutdown cancels queued and active jobs before the extension closes.
+```js
+subagent_start({
+  tasks: [{
+    task: "Review the authentication changes and report concise findings.",
+    agent: "reviewer",
+    writeAccess: false,
+  }],
+})
+```
 
-The inbox is memory-only. Uncollected results are lost on `/reload`, session replacement, or Pi exit, so collect important output before changing sessions.
+Use `subagent_status({ id: "job-1" })` to inspect one job, or `subagent_status({})` to list jobs. A terminal generation does not normally close its child: completed and cancelled work can be followed up in the same child context. Output never enters the parent conversation automatically; use `subagent_control` with `collect` when the result is needed.
+
+### Send, redirect, and help
+
+`subagent_send` sends one message to one open session. Its input has exactly one `id`, one `message` (up to 50 KiB), and an optional `delivery`; it does not batch messages or provide conversation-history filters.
+
+```js
+subagent_send({
+  id: "job-1",
+  message: "Now check whether the failing tests cover the missing authorization case.",
+  delivery: "follow_up", // default
+})
+```
+
+A `follow_up` starts the next generation when the session is idle. If the current generation is running, one follow-up can wait in that session's queue. A second queued follow-up is rejected. If a result is still uncollected, the queued follow-up waits until that result is collected or discarded. This one-result barrier prevents the next generation from replacing an unread result.
+
+Use `redirect` only to steer a running generation without creating a new generation:
+
+```js
+subagent_send({
+  id: "job-1",
+  message: "Prioritize the authorization middleware; stop reviewing unrelated files.",
+  delivery: "redirect",
+})
+```
+
+A redirect for an idle session is rejected and should be sent as `follow_up` instead. When a child is waiting for help, either delivery value is treated as its answer and resumes the same generation rather than creating or redirecting work.
+
+Children can send structured `progress` or `help_request` reports. Read and clear unread reports with `subagent_inbox`; it accepts only an optional job ID, so it has no time, kind, or history filters:
+
+```js
+subagent_inbox({ id: "job-1" })
+subagent_inbox({}) // unread reports from all sessions, oldest first
+```
+
+Progress stays in this inbox and does not interrupt either model. A help request also enters the inbox, settles the child into `waiting_for_parent`, and adds one bounded message to the parent model's next-turn context without starting a parent turn. Reply with `subagent_send` to let the child continue.
+
+### Results, cancellation, and close
+
+Use `subagent_control` for result and lifecycle actions:
+
+```js
+subagent_control({ action: "collect", ids: ["job-1"] })
+subagent_control({ action: "discard", ids: ["job-1"] })
+subagent_control({ action: "cancel", ids: ["job-1"] })
+subagent_control({ action: "close", ids: ["job-1"] })
+```
+
+`collect` returns a ready result and `discard` drops one; either action leaves the session open and releases a follow-up blocked by that result. `cancel` stops queued or active work but also leaves the session open. `subagent_wait` only waits for work to settle or wait for help; it does not collect, discard, cancel, answer, or close a session. Only `close` ends an open session. It rejects new work, cancels active work, clears a queued follow-up, closes the child process, and releases its open-session slot. Close sessions explicitly when no more work is expected.
+
+```js
+subagent_wait({ ids: ["job-1", "job-3"], until: "all", timeoutMs: 60_000 })
+```
+
+`subagent_wait` is an event-driven pause for jobs expected to finish when no useful parent work can proceed. The parent cannot answer concurrently while it waits, so each call defaults to 60 seconds and lasts at most 5 minutes. It returns as soon as the requested condition is satisfied; the timeout is only an upper bound. A timeout returns current states without cancelling work; do not immediately wait again—continue other work or return control. Aborting the parent turn does not cancel subagents.
+
+### Limits and parent lifecycle
+
+At most four generations run at once and at most eight child sessions stay open. A start or control batch accepts at most eight IDs. Each session retains at most one queued follow-up and one uncollected result. Collected output is capped at 50 KiB; batched collection shares that 50 KiB cap. Each report is capped at 4 KiB, and each session's memory-only inbox is capped at 50 KiB. `subagent_inbox` returns at most 64 reports per call and up to 40 KiB of report text; later reads return remaining unread reports.
+
+The dashboard can cancel queued or running work, but collection, discard, sending, and close are parent-agent operations through the public tools. The dashboard never injects a result into the conversation.
+
+Before a new, resumed, forked, or cloned parent session replaces one that has open children, Pi asks for confirmation to close all children. Confirming closes them before replacement; declining keeps the current parent session. `/reload` and Pi exit cannot be cancelled, so they close all child sessions and wait for cleanup. No child session, unread inbox report, or uncollected result survives replacement, reload, or exit; collect important output and explicitly close finished sessions first.
