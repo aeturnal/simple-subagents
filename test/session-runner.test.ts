@@ -134,6 +134,140 @@ test("opens an isolated RPC child only after get_state readiness succeeds", asyn
   assertSessionListenerCounts(child, 1);
 });
 
+test("uses PATH pi without a missing current script path", async () => {
+  const child = new FakeChildProcess();
+  const missingScript = "/launcher/missing-pi.mjs";
+  const originalScript = process.argv[1];
+  const runner = new PiRpcSessionRunner({
+    fileExists(path) {
+      assert.equal(path, missingScript);
+      return false;
+    },
+    spawnProcess(command, args, spawnOptions) {
+      child.command = command;
+      child.args = [...args];
+      child.spawnOptions = spawnOptions;
+      return child;
+    },
+  });
+
+  process.argv[1] = missingScript;
+  try {
+    const opening = runner.open(openOptions({ profile: profile({ systemPrompt: "" }) }));
+
+    assert.equal(child.command, "pi");
+    assert.deepEqual(child.args.slice(0, 6), [
+      "--mode",
+      "rpc",
+      "--no-session",
+      "--no-extensions",
+      "--extension",
+      child.args[5],
+    ]);
+    assert.match(child.args[5] ?? "", /src[/\\]child-extension\.ts$/u);
+    assert.equal(child.args.includes(missingScript), false);
+    assert.deepEqual(child.spawnOptions, {
+      cwd: "/workspace",
+      shell: false,
+      stdio: ["pipe", "pipe", "pipe"],
+    });
+
+    child.stdout.emit("data", Buffer.from('{"id":"readiness","type":"response","command":"get_state","success":true}\n'));
+    const session = await opening;
+    child.close(0);
+    await session.closed;
+  } finally {
+    if (originalScript === undefined) process.argv.splice(1, 1);
+    else process.argv[1] = originalScript;
+  }
+});
+
+test("uses PATH pi without a Bun virtual current script path", async () => {
+  const child = new FakeChildProcess();
+  const virtualScript = "/$bunfs/root/pi.mjs";
+  const originalScript = process.argv[1];
+  const runner = new PiRpcSessionRunner({
+    fileExists() {
+      throw new Error("Bun virtual paths must not be used as executable scripts");
+    },
+    spawnProcess(command, args, spawnOptions) {
+      child.command = command;
+      child.args = [...args];
+      child.spawnOptions = spawnOptions;
+      return child;
+    },
+  });
+
+  process.argv[1] = virtualScript;
+  try {
+    const opening = runner.open(openOptions({ profile: profile({ systemPrompt: "" }) }));
+
+    assert.equal(child.command, "pi");
+    assert.equal(child.args.includes(virtualScript), false);
+    assert.equal(child.args[0], "--mode");
+    assert.equal(child.args[1], "rpc");
+    assert.deepEqual(child.spawnOptions, {
+      cwd: "/workspace",
+      shell: false,
+      stdio: ["pipe", "pipe", "pipe"],
+    });
+
+    child.stdout.emit("data", Buffer.from('{"id":"readiness","type":"response","command":"get_state","success":true}\n'));
+    const session = await opening;
+    child.close(0);
+    await session.closed;
+  } finally {
+    if (originalScript === undefined) process.argv.splice(1, 1);
+    else process.argv[1] = originalScript;
+  }
+});
+
+test("writes an appended system prompt with owner-only permissions before readiness cleanup", async () => {
+  const child = new FakeChildProcess();
+  const runner = new PiRpcSessionRunner({
+    spawnProcess(_command, args) {
+      child.args = [...args];
+      return child;
+    },
+  });
+  const opening = runner.open(openOptions());
+  const promptPath = argumentValue(child.args, "--append-system-prompt");
+
+  assert.ok(promptPath);
+  assert.equal(fs.statSync(promptPath).mode & 0o777, 0o600);
+  child.stdout.emit("data", Buffer.from('{"id":"readiness","type":"response","command":"get_state","success":true}\n'));
+  const session = await opening;
+  assert.equal(existsSync(promptPath), false);
+
+  child.close(0);
+  await session.closed;
+});
+
+test("readiness spawn errors remove prompt data and listeners without exit tracking", async () => {
+  const child = new FakeChildProcess();
+  const runner = new PiRpcSessionRunner({
+    spawnProcess(_command, args) {
+      child.args = [...args];
+      return child;
+    },
+  });
+  const opening = runner.open(openOptions());
+  const promptPath = argumentValue(child.args, "--append-system-prompt");
+
+  assert.ok(promptPath);
+  assert.equal(existsSync(promptPath), true);
+  assert.doesNotThrow(() => child.emit("error", new Error("spawn unavailable")));
+  await assert.rejects(opening, (error: unknown) => {
+    assert.ok(error instanceof Error);
+    assert.match(error.message, /spawn unavailable/u);
+    assert.notEqual(error.name, "TrackedSessionOpenError");
+    return true;
+  });
+  assert.equal(existsSync(promptPath), false);
+  assert.deepEqual(child.signals, []);
+  assertSessionListenerCounts(child, 0);
+});
+
 test("readiness timeout tracks a TERM/KILL-resistant child until its later close", async () => {
   const child = new FakeChildProcess();
   const timers: Array<{ callback: () => void; delay: number; cleared: boolean }> = [];

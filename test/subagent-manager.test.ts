@@ -3003,6 +3003,70 @@ test("waitFor returns the waiting notification snapshot after an earlier subscri
   assert.equal(runner.sessions[0]?.closeCalls, 0);
 });
 
+test("invalid enqueue batches preserve IDs, sessions, and unopened writable work", async () => {
+  const runner = new ControlledSessionRunner();
+  const manager = new SubagentManager({ runner });
+  const writable = { ...requests(1)[0]!, writeAccess: true };
+
+  await assert.rejects(
+    manager.enqueue([writable, { ...requests(1)[0]!, agent: "missing-profile" }], profiles, defaults),
+    /Unknown agent profile/u,
+  );
+  await assert.rejects(
+    manager.enqueue([writable, { ...requests(1)[0]!, model: " invalid-model" }], profiles, defaults),
+    /Model must be a non-empty trimmed string/u,
+  );
+
+  assert.deepEqual(manager.list(), []);
+  assert.deepEqual(runner.openCalls, []);
+  assert.deepEqual(runner.sessions, []);
+
+  const [valid] = await manager.enqueue(requests(1), profiles, defaults);
+  assert.equal(valid?.id, "job-1");
+  assert.equal(runner.openCalls.length, 1);
+  assert.equal(runner.sessions.length, 1);
+});
+
+test("throwing snapshot listeners leave later listeners, queue pumping, and wait cleanup intact", async () => {
+  const runner = new ControlledSessionRunner();
+  const manager = new SubagentManager({ runner });
+  let activeSubscriptions = 0;
+  const subscribe = manager.subscribe.bind(manager);
+  manager.subscribe = (listener) => {
+    activeSubscriptions += 1;
+    const unsubscribe = subscribe(listener);
+    return () => {
+      activeSubscriptions -= 1;
+      unsubscribe();
+    };
+  };
+  let laterNotifications = 0;
+  manager.subscribe(() => {
+    throw new Error("snapshot listener failed");
+  });
+  manager.subscribe(() => {
+    laterNotifications += 1;
+  });
+
+  await manager.enqueue(requests(5), profiles, defaults);
+  const waiting = manager.waitFor({ ids: ["job-1"], until: "all", timeoutMs: 15_000 });
+  runner.sessions[0]?.emit({
+    type: "settled",
+    result: {
+      output: "done",
+      stderr: "",
+      usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0, turns: 1 },
+      malformedEventCount: 0,
+    },
+  });
+  const result = await waiting;
+
+  assert.ok(laterNotifications > 1);
+  assert.deepEqual(result.jobs, [{ id: "job-1", state: "completed" }]);
+  assert.deepEqual(runner.sessions[4]?.prompts, ["Task 5"]);
+  assert.equal(activeSubscriptions, 2);
+});
+
 test("snapshot APIs return independent structured clones", async () => {
   const runner = new ControlledSessionRunner();
   const manager = new SubagentManager({ runner });
