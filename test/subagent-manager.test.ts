@@ -1297,6 +1297,54 @@ test("explicit close rejects when child close throws synchronously instead of le
   assert.equal(runner.sessions[0]?.closeCalls, 1);
 });
 
+for (const expected of [true, false]) {
+  test(`failed active close retains its slot until a later ${expected ? "closed event" : "unexpected exit"}`, async () => {
+    const runner = new ControlledSessionRunner({ closeRejects: new Error("child close rejected") });
+    const manager = new SubagentManager({ runner });
+
+    await manager.enqueue(requests(6), profiles, defaults);
+    await assert.rejects(manager.close("job-1"), /child close rejected/);
+
+    assert.equal(manager.get("job-1")?.state, "failed");
+    assert.deepEqual(runner.sessions[4]?.prompts, []);
+    assert.deepEqual(runner.sessions[5]?.prompts, []);
+
+    runner.sessions[0]?.exit({
+      exitCode: expected ? 0 : 1,
+      expected,
+      ...(expected ? {} : { error: "child exited after close failure" }),
+      stderr: "",
+    });
+    await flush();
+
+    assert.deepEqual(runner.sessions[4]?.prompts, ["Task 5"]);
+    assert.deepEqual(runner.sessions[5]?.prompts, []);
+  });
+}
+
+test("failed close after work is inactive does not reserve a phantom active slot", async () => {
+  const runner = new ControlledSessionRunner({ closeRejects: new Error("child close rejected") });
+  const manager = new SubagentManager({ runner });
+  const settled = {
+    output: "done",
+    stderr: "",
+    usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0, turns: 1 },
+    malformedEventCount: 0,
+  };
+
+  await manager.enqueue(requests(6), profiles, defaults);
+  runner.sessions[0]?.emit({ type: "settled", result: settled });
+  await flush();
+  assert.deepEqual(runner.sessions[4]?.prompts, ["Task 5"]);
+
+  await assert.rejects(manager.close("job-1"), /child close rejected/);
+  runner.sessions[1]?.emit({ type: "settled", result: settled });
+  await flush();
+
+  assert.equal(manager.get("job-1")?.state, "failed");
+  assert.deepEqual(runner.sessions[5]?.prompts, ["Task 6"]);
+});
+
 test("hasOpenChildren treats opening and close-rejected children as potentially live until exit", async () => {
   const runner = new ControlledSessionRunner({ deferOpens: true, closeRejects: new Error("child close rejected") });
   const manager = new SubagentManager({ runner });
@@ -1318,7 +1366,7 @@ test("hasOpenChildren treats opening and close-rejected children as potentially 
   assert.equal(manager.hasOpenChildren(), false);
 });
 
-test("tracked readiness failure keeps manager liveness until close and notifies when cleared", async () => {
+test("tracked readiness failure reserves open capacity until its resistant child closes", async () => {
   class ReadinessChild extends EventEmitter {
     readonly stdin = { write: (_data: string) => true };
     readonly stdout = new EventEmitter();
@@ -1333,7 +1381,7 @@ test("tracked readiness failure keeps manager liveness until close and notifies 
 
   const child = new ReadinessChild();
   const timers: Array<{ callback: () => void; cleared: boolean }> = [];
-  const runner = new PiRpcSessionRunner({
+  const realRunner = new PiRpcSessionRunner({
     spawnProcess: () => child,
     setTimer(callback) {
       const timer = { callback, cleared: false };
@@ -1344,6 +1392,15 @@ test("tracked readiness failure keeps manager liveness until close and notifies 
       (timer as { cleared: boolean }).cleared = true;
     },
   });
+  const controlledRunner = new ControlledSessionRunner();
+  let useRealRunner = true;
+  const runner: SessionRunner = {
+    open(options) {
+      if (!useRealRunner) return controlledRunner.open(options);
+      useRealRunner = false;
+      return realRunner.open(options);
+    },
+  };
   const manager = new SubagentManager({ runner });
   let notifications = 0;
   manager.subscribe(() => { notifications += 1; });
@@ -1357,6 +1414,16 @@ test("tracked readiness failure keeps manager liveness until close and notifies 
   assert.equal(failed?.state, "failed");
   assert.equal(manager.hasOpenChildren(), true);
   assert.deepEqual(child.signals, ["SIGTERM"]);
+  await assert.rejects(manager.enqueue(requests(8), profiles, defaults), /eight open sessions/i);
+  assert.equal(manager.list().length, 1);
+  assert.equal(controlledRunner.openCalls.length, 0);
+
+  const admitted = await manager.enqueue(requests(7), profiles, defaults);
+  assert.equal(admitted.length, 7);
+  await assert.rejects(manager.enqueue(requests(1), profiles, defaults), /eight open sessions/i);
+  assert.equal(manager.list().length, 8);
+  assert.equal(controlledRunner.openCalls.length, 7);
+
   const notificationsBeforeExit = notifications;
   const killTimer = timers.find((timer) => !timer.cleared);
   assert.ok(killTimer);
@@ -1367,8 +1434,11 @@ test("tracked readiness failure keeps manager liveness until close and notifies 
 
   child.emit("close", 0, null);
   await flush();
-  assert.equal(manager.hasOpenChildren(), false);
   assert.ok(notifications > notificationsBeforeExit);
+
+  const [replacement] = await manager.enqueue(requests(1), profiles, defaults);
+  assert.equal(replacement?.state, "open");
+  assert.equal(controlledRunner.openCalls.length, 8);
 });
 
 test("hasOpenChildren clears on open failure and successful close", async () => {

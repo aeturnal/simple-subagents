@@ -736,6 +736,12 @@ export class SubagentManager {
 
   private handleClosed(entry: InternalSession, exit: SessionExit): void {
     entry.childPotentiallyLive = false;
+    if (entry.session.state === "failed" && !exit.expected) {
+      this.releaseActiveSlot(entry);
+      this.pump();
+      this.notify();
+      return;
+    }
     if (entry.session.state === "closing") {
       this.finishClose(entry);
       return;
@@ -919,7 +925,7 @@ export class SubagentManager {
     entry.session.state = "failed";
     entry.session.failedAt = this.now();
     entry.session.errorMessage = this.normalizeFailure(error).text;
-    this.releaseActiveSlot(entry);
+    if (!entry.childPotentiallyLive) this.releaseActiveSlot(entry);
     entry.rejectClose?.(error);
     this.pump();
     this.notify();
@@ -987,8 +993,8 @@ export class SubagentManager {
 
   private openCapacity(): number {
     let count = 0;
-    for (const { session } of this.sessions.values()) {
-      if (session.state === "opening" || session.state === "open" || session.state === "closing") count += 1;
+    for (const entry of this.sessions.values()) {
+      if (entry.session.state === "opening" || entry.session.state === "closing" || entry.childPotentiallyLive) count += 1;
     }
     return count;
   }
