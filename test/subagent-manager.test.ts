@@ -2200,6 +2200,103 @@ test("a rejected help reply retry does not add the pre-help usage twice", async 
   });
 });
 
+test("a rejected help reply preserves the pre-help partial result if the child exits", async () => {
+  const runner = new HelpReplyRejectOnceRunner();
+  const manager = new SubagentManager({ runner, now: () => 100 });
+  const beforeHelp = {
+    output: "partial before help",
+    stderr: "pre-help stderr",
+    usage: { input: 2, output: 3, cacheRead: 5, cacheWrite: 7, cost: 1, turns: 1 },
+    model: "openai/pre-help",
+    stopReason: "error",
+    errorMessage: "pre-help error",
+    errorTruncation: { originalBytes: 20, keptBytes: 10 },
+    malformedEventCount: 4,
+    outputTruncation: { originalBytes: 30, keptBytes: 15 },
+    stderrTruncation: { originalBytes: 40, keptBytes: 20 },
+  };
+
+  await manager.enqueue(requests(1), profiles, defaults);
+  const child = runner.sessions[0];
+  assert.ok(child);
+  child.emit({ type: "report", reportId: "need-guidance", kind: "help_request", message: "Which API?", timestamp: 101 });
+  child.emit({ type: "settled", result: beforeHelp });
+  await flush();
+
+  await manager.send("job-1", "Parent answer");
+  await flush();
+  child.exit({ exitCode: 1, expected: false, stderr: "" });
+  await flush();
+
+  assert.deepEqual(manager.collect("job-1").generation.result, beforeHelp);
+});
+
+test("an accepted help reply preserves the pre-help partial result if the child exits before output", async () => {
+  const runner = new ControlledSessionRunner();
+  const manager = new SubagentManager({ runner, now: () => 100 });
+  const beforeHelp = {
+    output: "partial before help",
+    stderr: "pre-help stderr",
+    usage: { input: 2, output: 3, cacheRead: 5, cacheWrite: 7, cost: 1, turns: 1 },
+    malformedEventCount: 4,
+    outputTruncation: { originalBytes: 30, keptBytes: 15 },
+    stderrTruncation: { originalBytes: 40, keptBytes: 20 },
+  };
+
+  await manager.enqueue(requests(1), profiles, defaults);
+  const child = runner.sessions[0];
+  assert.ok(child);
+  child.emit({ type: "report", reportId: "need-guidance", kind: "help_request", message: "Which API?", timestamp: 101 });
+  child.emit({ type: "settled", result: beforeHelp });
+  await flush();
+
+  await manager.send("job-1", "Parent answer");
+  await flush();
+  child.exit({ exitCode: 1, expected: false, stderr: "" });
+  await flush();
+
+  const result = manager.collect("job-1").generation.result;
+  assert.equal(result?.output, beforeHelp.output);
+  assert.equal(result?.stderr, beforeHelp.stderr);
+  assert.deepEqual(result?.outputTruncation, beforeHelp.outputTruncation);
+  assert.deepEqual(result?.stderrTruncation, beforeHelp.stderrTruncation);
+  assert.equal(result?.malformedEventCount, beforeHelp.malformedEventCount);
+});
+
+test("resumed output and stderr replace rather than concatenate the pre-help partial result", async () => {
+  const runner = new ControlledSessionRunner();
+  const manager = new SubagentManager({ runner, now: () => 100 });
+
+  await manager.enqueue(requests(1), profiles, defaults);
+  const child = runner.sessions[0];
+  assert.ok(child);
+  child.emit({ type: "report", reportId: "need-guidance", kind: "help_request", message: "Which API?", timestamp: 101 });
+  child.emit({
+    type: "settled",
+    result: {
+      output: "partial before help",
+      stderr: "pre-help stderr",
+      usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0, turns: 1 },
+      malformedEventCount: 0,
+      outputTruncation: { originalBytes: 30, keptBytes: 15 },
+      stderrTruncation: { originalBytes: 40, keptBytes: 20 },
+    },
+  });
+  await flush();
+
+  await manager.send("job-1", "Parent answer");
+  await flush();
+  child.emit({ type: "output", text: "resumed answer" });
+  child.exit({ exitCode: 1, expected: false, stderr: "resumed stderr" });
+  await flush();
+
+  const result = manager.collect("job-1").generation.result;
+  assert.equal(result?.output, "resumed answer");
+  assert.equal(result?.stderr, "resumed stderr");
+  assert.equal(result?.outputTruncation, undefined);
+  assert.equal(result?.stderrTruncation, undefined);
+});
+
 test("a second help cycle carries forward each prior prompt exactly once", async () => {
   const runner = new ControlledSessionRunner();
   const manager = new SubagentManager({ runner, now: () => 100 });

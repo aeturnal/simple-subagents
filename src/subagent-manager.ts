@@ -657,7 +657,10 @@ export class SubagentManager {
     }
     generation.state = "running";
     generation.startedAt ??= this.now();
-    entry.partialResult = this.emptyPartialResult();
+    // The runner resets prompt-local captures, but a help reply resumes this manager generation.
+    // Keep the paused result as the fallback until the resumed prompt supplies authoritative data.
+    entry.partialResult ??= this.emptyPartialResult();
+    if (!resumingHelp) entry.partialResult = this.emptyPartialResult();
     if (resumingHelp && entry.helpResumeUsage) {
       entry.partialResult.usage = structuredClone(entry.helpResumeUsage);
     }
@@ -849,14 +852,22 @@ export class SubagentManager {
       generation.state = "failed";
       generation.finishedAt = this.now();
       const partial = entry.partialResult ?? this.emptyPartialResult();
-      const stderr = exit?.stderrTruncation
-        ? { text: exit.stderr, truncation: exit.stderrTruncation }
-        : truncateUtf8(exit?.stderr ?? "", CAPTURED_TEXT_MAX_BYTES);
+      const { stderr: _stderr, errorMessage: _errorMessage, errorTruncation: _errorTruncation, stderrTruncation: _stderrTruncation, ...fallback } = partial;
+      const stderr = exit && (exit.stderr.length > 0 || exit.stderrTruncation)
+        ? exit.stderrTruncation
+          ? { text: exit.stderr, truncation: exit.stderrTruncation }
+          : truncateUtf8(exit.stderr, CAPTURED_TEXT_MAX_BYTES)
+        : { text: partial.stderr, truncation: partial.stderrTruncation };
+      const error = exit?.error !== undefined
+        ? this.exitFailure(exit)
+        : partial.errorMessage === undefined
+          ? failure
+          : { text: partial.errorMessage, truncation: partial.errorTruncation };
       generation.result = {
-        ...partial,
+        ...fallback,
         stderr: stderr.text,
-        errorMessage: failure.text,
-        ...(failure.truncation ? { errorTruncation: failure.truncation } : {}),
+        errorMessage: error.text,
+        ...(error.truncation ? { errorTruncation: error.truncation } : {}),
         ...(stderr.truncation ? { stderrTruncation: stderr.truncation } : {}),
       };
       generation.resultState = "ready";
