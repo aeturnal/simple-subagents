@@ -2179,6 +2179,135 @@ test("a later authoritative assistant message clears a prior error state", async
   assert.equal(settled.result.errorTruncation, undefined);
 });
 
+const RPC_WIRE_RECORD_MAX_BYTES = 128 * 1024;
+
+const messageEndWireRecord = (bytes: number): string => {
+  const event = (text: string) => JSON.stringify({
+    type: "message_end",
+    message: { role: "assistant", content: [{ type: "text", text }] },
+  });
+  const empty = event("");
+  return event("x".repeat(bytes - Buffer.byteLength(empty, "utf8")));
+};
+
+test("oversized UTF-8 message_end records are discarded identically whole or split and later records recover", async () => {
+  const secret = `PRIVATE_OVERSIZED_${"😀".repeat(35_000)}`;
+  const oversized = Buffer.from(`${JSON.stringify({
+    type: "message_end",
+    message: { role: "assistant", content: [{ type: "text", text: secret }] },
+  })}\n`);
+  assert.ok(oversized.byteLength > RPC_WIRE_RECORD_MAX_BYTES);
+
+  const run = async (chunks: Buffer[]) => {
+    const child = new FakeChildProcess();
+    const session = await openReadySession(child);
+    const events: unknown[] = [];
+    session.subscribe((event) => events.push(event));
+    const prompting = session.prompt("Review this change");
+    const prompt = JSON.parse(child.stdin.writes[1] ?? "") as { id: string };
+    child.stdout.emit("data", Buffer.from(`${JSON.stringify({ id: prompt.id, type: "response", command: "prompt", success: true })}\n`));
+    await prompting;
+    child.stdout.emit("data", Buffer.from(`${JSON.stringify({
+      type: "message_update",
+      assistantMessageEvent: { type: "text_delta", contentIndex: 0, delta: "delta preview" },
+    })}\n`));
+    for (const chunk of chunks) child.stdout.emit("data", chunk);
+    child.stdout.emit("data", Buffer.from(`${JSON.stringify({
+      type: "message_end",
+      message: { role: "assistant", content: [{ type: "text", text: "recovered" }] },
+    })}\n${JSON.stringify({ type: "agent_settled" })}\n`));
+    return events;
+  };
+
+  const whole = await run([oversized]);
+  assert.deepEqual(whole.filter((event) => (event as { type?: unknown }).type === "output"), [
+    { type: "output", text: "delta preview" },
+    { type: "output", text: "recovered" },
+  ]);
+  const settled = whole.find((event): event is { type: "settled"; result: Record<string, unknown> } =>
+    event !== null && typeof event === "object" && (event as { type?: unknown }).type === "settled",
+  );
+  assert.ok(settled);
+  assert.equal(settled.result.output, "recovered");
+  assert.equal(settled.result.malformedEventCount, 1);
+  assert.doesNotMatch(JSON.stringify(whole), /PRIVATE_OVERSIZED/u);
+
+  const emojiStart = oversized.indexOf(Buffer.from("😀", "utf8"));
+  for (const splitAt of [1, 2, 3, 17, 127, emojiStart + 1, 50 * 1024 + 1, oversized.byteLength - 1]) {
+    assert.deepEqual(await run([oversized.subarray(0, splitAt), oversized.subarray(splitAt)]), whole, `split at byte ${splitAt}`);
+  }
+});
+
+test("accepts an exact wire-record boundary and rejects boundary plus one", async () => {
+  const acceptedChild = new FakeChildProcess();
+  const acceptedSession = await openReadySession(acceptedChild);
+  const acceptedEvents: unknown[] = [];
+  acceptedSession.subscribe((event) => acceptedEvents.push(event));
+  const acceptedPrompting = acceptedSession.prompt("Review this change");
+  const acceptedPrompt = JSON.parse(acceptedChild.stdin.writes[1] ?? "") as { id: string };
+  acceptedChild.stdout.emit("data", Buffer.from(`${JSON.stringify({ id: acceptedPrompt.id, type: "response", command: "prompt", success: true })}\n`));
+  await acceptedPrompting;
+  const exact = messageEndWireRecord(RPC_WIRE_RECORD_MAX_BYTES);
+  assert.equal(Buffer.byteLength(exact, "utf8"), RPC_WIRE_RECORD_MAX_BYTES);
+  acceptedChild.stdout.emit("data", Buffer.from(`${exact}\n${JSON.stringify({ type: "agent_settled" })}\n`));
+  const accepted = acceptedEvents.find((event): event is { type: "settled"; result: Record<string, unknown> } =>
+    event !== null && typeof event === "object" && (event as { type?: unknown }).type === "settled",
+  );
+  assert.ok(accepted);
+  assert.equal(accepted.result.malformedEventCount, 0);
+
+  const rejectedChild = new FakeChildProcess();
+  const rejectedSession = await openReadySession(rejectedChild);
+  const rejectedEvents: unknown[] = [];
+  rejectedSession.subscribe((event) => rejectedEvents.push(event));
+  const rejectedPrompting = rejectedSession.prompt("Review this change");
+  const rejectedPrompt = JSON.parse(rejectedChild.stdin.writes[1] ?? "") as { id: string };
+  rejectedChild.stdout.emit("data", Buffer.from(`${JSON.stringify({ id: rejectedPrompt.id, type: "response", command: "prompt", success: true })}\n`));
+  await rejectedPrompting;
+  const oneOver = messageEndWireRecord(RPC_WIRE_RECORD_MAX_BYTES + 1);
+  assert.equal(Buffer.byteLength(oneOver, "utf8"), RPC_WIRE_RECORD_MAX_BYTES + 1);
+  rejectedChild.stdout.emit("data", Buffer.from(`${oneOver}\n${JSON.stringify({
+    type: "message_end",
+    message: { role: "assistant", content: [{ type: "text", text: "recovered" }] },
+  })}\n${JSON.stringify({ type: "agent_settled" })}\n`));
+  const rejected = rejectedEvents.find((event): event is { type: "settled"; result: Record<string, unknown> } =>
+    event !== null && typeof event === "object" && (event as { type?: unknown }).type === "settled",
+  );
+  assert.ok(rejected);
+  assert.equal(rejected.result.output, "recovered");
+  assert.equal(rejected.result.malformedEventCount, 1);
+});
+
+test("does not parse a huge one-chunk wire record before discarding it", async (t) => {
+  const child = new FakeChildProcess();
+  const session = await openReadySession(child);
+  const events: unknown[] = [];
+  session.subscribe((event) => events.push(event));
+  const prompting = session.prompt("Review this change");
+  const prompt = JSON.parse(child.stdin.writes[1] ?? "") as { id: string };
+  child.stdout.emit("data", Buffer.from(`${JSON.stringify({ id: prompt.id, type: "response", command: "prompt", success: true })}\n`));
+  await prompting;
+
+  const originalParse = JSON.parse;
+  let oversizedParseCalls = 0;
+  t.mock.method(JSON, "parse", ((text: string) => {
+    if (Buffer.byteLength(text, "utf8") > RPC_WIRE_RECORD_MAX_BYTES) oversizedParseCalls += 1;
+    return originalParse(text);
+  }) as typeof JSON.parse);
+  child.stdout.emit("data", Buffer.from(`${"PRIVATE_HUGE_RECORD".repeat(250_000)}\n${JSON.stringify({
+    type: "message_end",
+    message: { role: "assistant", content: [{ type: "text", text: "recovered" }] },
+  })}\n${JSON.stringify({ type: "agent_settled" })}\n`));
+
+  assert.equal(oversizedParseCalls, 0);
+  const settled = events.find((event): event is { type: "settled"; result: Record<string, unknown> } =>
+    event !== null && typeof event === "object" && (event as { type?: unknown }).type === "settled",
+  );
+  assert.ok(settled);
+  assert.equal(settled.result.output, "recovered");
+  assert.equal(settled.result.malformedEventCount, 1);
+});
+
 test("an oversized partial stdout record discards its valid-looking suffix until a newline", async () => {
   const child = new FakeChildProcess();
   const session = await openReadySession(child);
@@ -2188,7 +2317,7 @@ test("an oversized partial stdout record discards its valid-looking suffix until
   const prompting = session.prompt("Review this change");
   const prompt = JSON.parse(child.stdin.writes[1] ?? "") as { id: string };
   child.stdout.emit("data", Buffer.from(`${JSON.stringify({ id: prompt.id, type: "response", command: "prompt", success: true })}\n`));
-  child.stdout.emit("data", Buffer.from("x".repeat(50 * 1024 + 1)));
+  child.stdout.emit("data", Buffer.from("x".repeat(RPC_WIRE_RECORD_MAX_BYTES + 1)));
   child.stdout.emit("data", Buffer.from(`${JSON.stringify({ type: "agent_settled" })}\n${JSON.stringify({
     type: "message_end",
     message: { role: "assistant", content: [{ type: "text", text: "after discard" }] },

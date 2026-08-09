@@ -27,6 +27,8 @@ const SESSION_READINESS_TIMEOUT_MS = 10_000;
 const SESSION_CLOSE_GRACE_MS = 5_000;
 const CHILD_SHUTDOWN_COMMAND = "simple-subagent-shutdown";
 const SESSION_STDIN_FAILURE_MESSAGE = "Child Pi RPC stdin failed";
+/** Includes room for a 50 KiB assistant message, bounded diagnostic metadata, and its JSONL envelope. */
+const RPC_WIRE_RECORD_MAX_BYTES = 128 * 1024;
 const SAFE_TOOL_NAMES = new Set(["read", "grep", "find", "ls", "bash", "edit", "write", "subagent_report"]);
 let nextCommandId = 0;
 
@@ -86,6 +88,7 @@ interface PendingCommand {
 interface StdoutParserState {
   decoder: StringDecoder;
   buffer: string;
+  wireBytes: number;
   discardUntilLineFeed: boolean;
 }
 
@@ -356,7 +359,7 @@ export class PiRpcSessionRunner implements SessionRunner {
       let settled = false;
       let handleStdinFailure = () => {};
       const onStdinError = () => handleStdinFailure();
-      const stdoutParser: StdoutParserState = { decoder: new StringDecoder("utf8"), buffer: "", discardUntilLineFeed: false };
+      const stdoutParser: StdoutParserState = { decoder: new StringDecoder("utf8"), buffer: "", wireBytes: 0, discardUntilLineFeed: false };
       let stderrDecoder = new StringDecoder("utf8");
       let stderrCapture: StderrCapture = { text: "", originalBytes: 0 };
       let stderrFinished = false;
@@ -385,6 +388,7 @@ export class PiRpcSessionRunner implements SessionRunner {
       const discardPersistentData = () => {
         stdoutParser.decoder = new StringDecoder("utf8");
         stdoutParser.buffer = "";
+        stdoutParser.wireBytes = 0;
         stdoutParser.discardUntilLineFeed = false;
         stderrDecoder = new StringDecoder("utf8");
         stderrCapture = { text: "", originalBytes: 0 };
@@ -1002,33 +1006,53 @@ export class PiRpcSessionRunner implements SessionRunner {
   }
 
   private parseStdout(parser: StdoutParserState, data: Buffer): ParsedStdoutRecord[] {
-    const decoded = parser.decoder.write(data);
-    if (parser.discardUntilLineFeed) {
-      const lineFeed = decoded.indexOf("\n");
-      if (lineFeed < 0) return [];
-      parser.discardUntilLineFeed = false;
-      parser.buffer = decoded.slice(lineFeed + 1);
-    } else {
-      parser.buffer += decoded;
-    }
-    const lines = parser.buffer.split("\n");
-    parser.buffer = lines.pop() ?? "";
     const records: ParsedStdoutRecord[] = [];
-    for (const rawLine of lines) {
-      const line = rawLine.endsWith("\r") ? rawLine.slice(0, -1) : rawLine;
-      if (!line.trim()) continue;
-      try {
-        records.push({ value: JSON.parse(line) as unknown });
-      } catch {
-        // Malformed output is discarded and never retained.
-        records.push({ malformed: true });
+    let offset = 0;
+    while (offset < data.length) {
+      if (parser.discardUntilLineFeed) {
+        const lineFeed = data.indexOf(0x0a, offset);
+        if (lineFeed < 0) return records;
+        parser.discardUntilLineFeed = false;
+        parser.decoder = new StringDecoder("utf8");
+        offset = lineFeed + 1;
+        continue;
       }
-    }
-    if (Buffer.byteLength(parser.buffer, "utf8") > CAPTURED_TEXT_MAX_BYTES) {
+
+      const lineFeed = data.indexOf(0x0a, offset);
+      const end = lineFeed < 0 ? data.length : lineFeed;
+      const chunk = data.subarray(offset, end);
+      if (parser.wireBytes + chunk.byteLength > RPC_WIRE_RECORD_MAX_BYTES) {
+        // Never decode or parse oversized raw records, including complete records in one chunk.
+        parser.buffer = "";
+        parser.wireBytes = 0;
+        parser.decoder = new StringDecoder("utf8");
+        records.push({ malformed: true });
+        if (lineFeed < 0) {
+          parser.discardUntilLineFeed = true;
+          return records;
+        }
+        offset = lineFeed + 1;
+        continue;
+      }
+
+      parser.buffer += parser.decoder.write(chunk);
+      parser.wireBytes += chunk.byteLength;
+      if (lineFeed < 0) return records;
+
+      const rawLine = parser.buffer + parser.decoder.end();
       parser.buffer = "";
-      parser.discardUntilLineFeed = true;
+      parser.wireBytes = 0;
       parser.decoder = new StringDecoder("utf8");
-      records.push({ malformed: true });
+      const line = rawLine.endsWith("\r") ? rawLine.slice(0, -1) : rawLine;
+      if (line.trim()) {
+        try {
+          records.push({ value: JSON.parse(line) as unknown });
+        } catch {
+          // Malformed output is discarded and never retained.
+          records.push({ malformed: true });
+        }
+      }
+      offset = lineFeed + 1;
     }
     return records;
   }
