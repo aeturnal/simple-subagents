@@ -1329,6 +1329,44 @@ test("cancel removes a generation queued in the scheduler without prompting it",
   assert.equal(runner.sessions[4]?.closeCalls, 0);
 });
 
+test("cancel cancels a capacity-blocked current generation before its queued follow-up", async () => {
+  const runner = new ControlledSessionRunner();
+  const manager = new SubagentManager({ runner });
+
+  await manager.enqueue(requests(5), profiles, defaults);
+  await manager.send("job-5", "Follow up after the blocked generation");
+
+  const cancelled = await manager.cancel("job-5");
+  assert.equal(cancelled.generation.number, 1);
+  assert.equal(cancelled.generation.state, "cancelled");
+  assert.equal(cancelled.queuedFollowUp, true);
+  assert.equal(cancelled.cancellable, true);
+  assert.deepEqual(runner.sessions[4]?.prompts, []);
+  assert.deepEqual(runner.sessions.slice(0, 4).map((session) => session.prompts), [
+    ["Task 1"], ["Task 2"], ["Task 3"], ["Task 4"],
+  ]);
+
+  const queuedFollowUp = manager.get("job-5");
+  assert.equal(queuedFollowUp?.generation.number, 2);
+  assert.equal(queuedFollowUp?.generation.state, "queued");
+  assert.equal(queuedFollowUp?.cancellable, true);
+  assert.deepEqual(runner.sessions[4]?.prompts, []);
+
+  runner.sessions[0]?.emit({
+    type: "settled",
+    result: {
+      output: "first result",
+      stderr: "",
+      usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0, turns: 1 },
+      malformedEventCount: 0,
+    },
+  });
+  await flush();
+
+  assert.deepEqual(runner.sessions[4]?.prompts, ["Follow up after the blocked generation"]);
+  assert.equal(manager.get("job-5")?.generation.state, "running");
+});
+
 test("cancel rejects an open session with no active or queued work", async () => {
   const runner = new ControlledSessionRunner();
   const manager = new SubagentManager({ runner });

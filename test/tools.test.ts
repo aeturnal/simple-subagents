@@ -1929,6 +1929,33 @@ test("subagent_send reports a capacity-blocked follow-up as queued rather than s
   assert.doesNotMatch(JSON.stringify(queued), /PRIVATE_CAPACITY_BLOCKED/u);
 });
 
+test("subagent_control cancel reports the blocked current generation before preserving its follow-up", async () => {
+  const { services, runner } = createServices();
+
+  await startJobs({
+    tasks: Array.from({ length: 5 }, (_, index) => ({ task: `task ${index + 1}` })),
+  }, services, {} as never);
+  await sendJob({ id: "job-5", message: "follow up after cancellation" }, services);
+
+  const cancelled = await controlJobs({ action: "cancel", ids: ["job-5"] }, services);
+
+  assert.deepEqual(cancelled.details.jobs.map((job) => [
+    job.id,
+    job.generationNumber,
+    job.workState,
+    job.resultState,
+  ]), [["job-5", 1, "cancelled", "none"]]);
+  assert.equal(services.manager.get("job-5")?.queuedFollowUp, false);
+  assert.equal(services.manager.get("job-5")?.generation.number, 2);
+  assert.equal(services.manager.get("job-5")?.generation.state, "queued");
+  assert.deepEqual(runner.sessions[4]?.prompts, []);
+  assert.ok(runner.openCalls.every((call) => call.accessMode === "read-only"));
+
+  settle(runner, 0);
+  await flush();
+  assert.deepEqual(runner.sessions[4]?.prompts, ["follow up after cancellation"]);
+});
+
 test("subagent_send reports a synchronously settled help reply as sent rather than queued", async () => {
   const pi = new FakePi();
   const { services, runner } = createSynchronousHelpReplyServices(false);

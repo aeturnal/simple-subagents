@@ -484,19 +484,21 @@ export class SubagentManager {
       return this.snapshot(entry);
     }
 
-    if (entry.queuedFollowUp !== undefined) {
-      entry.queuedFollowUp = undefined;
-      this.removeQueuedId(this.followUpQueue, id);
-      this.notify();
-      return this.snapshot(entry);
-    }
-
     if (generation.state === "queued") {
       entry.generationPrompt = undefined;
       generation.state = "cancelled";
       generation.finishedAt = this.now();
       this.removeQueuedId(this.readyQueue, id);
+      // Pumping may advance the preserved follow-up to a new current generation, so return the cancelled one.
+      const cancelled = this.snapshot(entry);
       this.pump();
+      this.notify();
+      return cancelled;
+    }
+
+    if (entry.queuedFollowUp !== undefined) {
+      entry.queuedFollowUp = undefined;
+      this.removeQueuedId(this.followUpQueue, id);
       this.notify();
       return this.snapshot(entry);
     }
