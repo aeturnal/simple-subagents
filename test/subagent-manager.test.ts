@@ -266,7 +266,7 @@ test("synchronous prompt settlement records a started generation before completi
   assert.equal(generation?.finishedAt, 100);
 });
 
-test("cancelling active generation retains its slot until it settles", async () => {
+test("cancel aborts running work once, retains its slot, and keeps the session open after settlement", async () => {
   const runner = new ControlledSessionRunner({ deferOpens: true });
   const manager = new SubagentManager({ runner });
 
@@ -274,19 +274,22 @@ test("cancelling active generation retains its slot until it settles", async () 
   for (let index = 0; index < 4; index += 1) runner.resolveOpen(index);
   await flush();
 
-  const internals = manager as unknown as { sessions: Map<string, { session: SubagentSession }> };
-  const first = internals.sessions.get("job-1");
+  await manager.cancel("job-1");
+  await manager.cancel("job-1");
+  const first = runner.sessions.find((session) => session.prompts[0] === "Task 1");
   assert.ok(first);
-  first.session.generation.state = "cancelling";
+  assert.equal(first.abortCalls, 1);
+  assert.equal(first.closeCalls, 0);
+  assert.equal(manager.get("job-1")?.generation.state, "cancelling");
 
   const fifth = runner.resolveOpen(4);
   await flush();
   assert.deepEqual(fifth.prompts, []);
 
-  runner.sessions.find((session) => session.prompts[0] === "Task 1")?.emit({
+  first.emit({
     type: "settled",
     result: {
-      output: "",
+      output: "partial result",
       stderr: "",
       usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0, turns: 1 },
       malformedEventCount: 0,
@@ -294,7 +297,106 @@ test("cancelling active generation retains its slot until it settles", async () 
   });
   await enqueued;
 
+  assert.equal(manager.get("job-1")?.state, "open");
+  assert.equal(manager.get("job-1")?.generation.state, "cancelled");
+  assert.equal(manager.get("job-1")?.generation.resultState, "ready");
+  assert.equal(manager.collect("job-1").generation.result?.output, "partial result");
   assert.deepEqual(fifth.prompts, ["Task 5"]);
+});
+
+test("cancel rolls back running work when the child rejects abort", async () => {
+  const runner = new ControlledSessionRunner({ deferOpens: true });
+  const manager = new SubagentManager({ runner });
+
+  const enqueued = manager.enqueue(requests(5), profiles, defaults);
+  for (let index = 0; index < 4; index += 1) runner.resolveOpen(index);
+  await flush();
+
+  const first = runner.sessions.find((session) => session.prompts[0] === "Task 1");
+  assert.ok(first);
+  let abortCalls = 0;
+  first.abort = async () => {
+    abortCalls += 1;
+    throw new Error("child rejected abort");
+  };
+
+  await assert.rejects(manager.cancel("job-1"), /child rejected abort/);
+  assert.equal(abortCalls, 1);
+  assert.equal(manager.get("job-1")?.generation.state, "running");
+  assert.equal(manager.get("job-1")?.errorMessage, "child rejected abort");
+
+  const fifth = runner.resolveOpen(4);
+  await flush();
+  assert.deepEqual(fifth.prompts, []);
+  await enqueued;
+});
+
+test("cancel removes a queued follow-up while preserving the ready current result", async () => {
+  const runner = new ControlledSessionRunner();
+  const manager = new SubagentManager({ runner });
+
+  await manager.enqueue(requests(1), profiles, defaults);
+  await manager.send("job-1", "Do another review");
+  runner.sessions[0]?.emit({
+    type: "settled",
+    result: {
+      output: "first result",
+      stderr: "",
+      usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0, turns: 1 },
+      malformedEventCount: 0,
+    },
+  });
+  await flush();
+
+  await manager.cancel("job-1");
+
+  assert.equal(manager.get("job-1")?.state, "open");
+  assert.equal(manager.get("job-1")?.generation.state, "completed");
+  assert.equal(manager.get("job-1")?.generation.resultState, "ready");
+  assert.equal(manager.collect("job-1").generation.result?.output, "first result");
+  assert.deepEqual(runner.sessions[0]?.prompts, ["Task 1"]);
+  assert.equal(runner.sessions[0]?.abortCalls, 0);
+  assert.equal(runner.sessions[0]?.closeCalls, 0);
+});
+
+test("cancel removes a generation queued in the scheduler without prompting it", async () => {
+  const runner = new ControlledSessionRunner({ deferOpens: true });
+  const manager = new SubagentManager({ runner });
+
+  const enqueued = manager.enqueue(requests(5), profiles, defaults);
+  for (let index = 0; index < 5; index += 1) runner.resolveOpen(index);
+  await enqueued;
+
+  await manager.cancel("job-5");
+
+  assert.equal(manager.get("job-5")?.state, "open");
+  assert.equal(manager.get("job-5")?.generation.state, "cancelled");
+  assert.equal(manager.get("job-5")?.generation.resultState, "none");
+  assert.deepEqual(runner.sessions[4]?.prompts, []);
+  assert.equal(runner.sessions[4]?.abortCalls, 0);
+  assert.equal(runner.sessions[4]?.closeCalls, 0);
+});
+
+test("cancel rejects an open session with no active or queued work", async () => {
+  const runner = new ControlledSessionRunner();
+  const manager = new SubagentManager({ runner });
+
+  await manager.enqueue(requests(1), profiles, defaults);
+  runner.sessions[0]?.emit({
+    type: "settled",
+    result: {
+      output: "done",
+      stderr: "",
+      usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0, turns: 1 },
+      malformedEventCount: 0,
+    },
+  });
+  await flush();
+
+  await assert.rejects(manager.cancel("job-1"), /no cancellable work/i);
+  assert.equal(manager.get("job-1")?.generation.resultState, "ready");
+  assert.equal(runner.sessions[0]?.abortCalls, 0);
+  assert.equal(runner.sessions[0]?.closeCalls, 0);
 });
 
 test("open session opening state reserves capacity until its deferred open settles", async () => {

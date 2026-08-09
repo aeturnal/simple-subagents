@@ -12,6 +12,7 @@ interface InternalSession {
   queuedFollowUp?: string;
   generationPrompt?: string;
   resultPreview?: string;
+  cancellation?: Promise<void>;
 }
 
 export interface SubagentGenerationSnapshot extends Omit<SubagentGeneration, "result"> {
@@ -94,6 +95,60 @@ export class SubagentManager {
   get(id: string): SubagentSessionSnapshot | undefined {
     const entry = this.sessions.get(id);
     return entry ? this.snapshot(entry) : undefined;
+  }
+
+  async cancel(id: string): Promise<SubagentSessionSnapshot> {
+    const entry = this.sessions.get(id);
+    if (!entry) throw new Error(`Unknown subagent session: ${id}`);
+
+    const generation = entry.session.generation;
+    if (generation.state === "cancelling") {
+      await entry.cancellation;
+      return this.snapshot(entry);
+    }
+
+    if (this.activeIds.has(id)) {
+      if (generation.state !== "running" || !entry.running) {
+        throw new Error(`Session ${id} has no cancellable running child`);
+      }
+
+      generation.state = "cancelling";
+      this.notify();
+      const cancellation = entry.running.abort().catch((error: unknown) => {
+        if (entry.session.generation.state === "cancelling") {
+          entry.session.generation.state = "running";
+          entry.session.errorMessage = error instanceof Error ? error.message : String(error);
+          this.notify();
+        }
+        throw error;
+      });
+      entry.cancellation = cancellation;
+      try {
+        await cancellation;
+      } finally {
+        if (entry.cancellation === cancellation) entry.cancellation = undefined;
+      }
+      return this.snapshot(entry);
+    }
+
+    if (entry.queuedFollowUp !== undefined) {
+      entry.queuedFollowUp = undefined;
+      this.removeQueuedId(this.followUpQueue, id);
+      this.notify();
+      return this.snapshot(entry);
+    }
+
+    if (generation.state === "queued") {
+      entry.generationPrompt = undefined;
+      generation.state = "cancelled";
+      generation.finishedAt = this.now();
+      this.removeQueuedId(this.readyQueue, id);
+      this.pump();
+      this.notify();
+      return this.snapshot(entry);
+    }
+
+    throw new Error(`Session ${id} has no cancellable work`);
   }
 
   collect(id: string): SubagentSession {
@@ -227,7 +282,7 @@ export class SubagentManager {
 
     entry.session.generation.result = structuredClone(event.result);
     entry.resultPreview = truncateUtf8(entry.session.generation.result.output, CAPTURED_TEXT_MAX_BYTES).text;
-    entry.session.generation.state = "completed";
+    entry.session.generation.state = entry.session.generation.state === "cancelling" ? "cancelled" : "completed";
     entry.session.generation.resultState = "ready";
     entry.session.generation.finishedAt = this.now();
     this.pump();
@@ -268,7 +323,13 @@ export class SubagentManager {
       const entry = this.sessions.get(`job-${this.nextReadyId}`);
       if (!entry || entry.session.state === "opening") return;
       this.nextReadyId += 1;
-      if (entry.session.state === "open") this.readyQueue.push(entry.session.id);
+      if (entry.session.state === "open" && entry.session.generation.state === "queued") this.readyQueue.push(entry.session.id);
+    }
+  }
+
+  private removeQueuedId(queue: string[], id: string): void {
+    for (let index = queue.length - 1; index >= 0; index -= 1) {
+      if (queue[index] === id) queue.splice(index, 1);
     }
   }
 
