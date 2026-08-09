@@ -1114,7 +1114,6 @@ export class PiRpcSessionRunner implements SessionRunner {
       }
       offset = lineFeed + 1;
     }
-    return records;
   }
 
   private handleCommandResponse(child: SpawnedSessionProcess, value: unknown, resetStderrCapture?: () => void): void {
