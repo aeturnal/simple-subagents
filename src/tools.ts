@@ -10,6 +10,7 @@ import {
   type WaitUntil,
   type WaitWorkStatus,
 } from "./subagent-manager.js";
+import { isReservedChildShutdownMessage, RESERVED_CHILD_SHUTDOWN_MESSAGE } from "./session-runner.js";
 import {
   boundedPreview,
   formatJobStatusList,
@@ -293,6 +294,9 @@ export async function startJobs(
     const diagnostic = `Task exceeds ${TASK_MAX_BYTES} UTF-8 bytes.`;
     return response(diagnostic, [], [diagnostic], "start");
   }
+  if (input.tasks.some((task) => isReservedChildShutdownMessage(task.task))) {
+    return response(RESERVED_CHILD_SHUTDOWN_MESSAGE, [], [RESERVED_CHILD_SHUTDOWN_MESSAGE], "start");
+  }
 
   const requests = input.tasks.map((task) => toRequest(task, allowThinkingOverrides));
   const profiles = await services.getProfiles();
@@ -483,6 +487,9 @@ export async function sendJob(input: SendInput, services: ToolServices): Promise
   if (Buffer.byteLength(input.message, "utf8") > CAPTURED_TEXT_MAX_BYTES) {
     const diagnostic = `Message exceeds ${CAPTURED_TEXT_MAX_BYTES} UTF-8 bytes.`;
     return response(diagnostic, [], [diagnostic], "send");
+  }
+  if (isReservedChildShutdownMessage(input.message)) {
+    return response(RESERVED_CHILD_SHUTDOWN_MESSAGE, [], [RESERVED_CHILD_SHUTDOWN_MESSAGE], "send");
   }
 
   const delivery = input.delivery ?? "follow_up";

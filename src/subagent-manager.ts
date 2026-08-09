@@ -3,7 +3,9 @@ import { resolveLaunchOptions, type LaunchDefaults, type LaunchOptions } from ".
 import { CAPTURED_TEXT_MAX_BYTES, truncateUtf8 } from "./output.js";
 import {
   BoundedReportIds,
+  isReservedChildShutdownMessage,
   normalizeReportId,
+  RESERVED_CHILD_SHUTDOWN_MESSAGE,
   reportRecordBytes,
   SessionChannelFailureError,
   TrackedSessionOpenError,
@@ -248,6 +250,9 @@ export class SubagentManager {
     if (requests.length === 0) throw new Error("Enqueue requires at least one session");
     if (requests.some((request) => Buffer.byteLength(request.task, "utf8") > TASK_MAX_BYTES)) {
       throw new Error(`Task exceeds ${TASK_MAX_BYTES} UTF-8 bytes.`);
+    }
+    if (requests.some((request) => isReservedChildShutdownMessage(request.task))) {
+      throw new Error(RESERVED_CHILD_SHUTDOWN_MESSAGE);
     }
 
     const selected = requests.map((request) => {
@@ -653,6 +658,7 @@ export class SubagentManager {
   }
 
   async send(id: string, message: string, delivery: "follow_up" | "redirect" = "follow_up"): Promise<void> {
+    if (isReservedChildShutdownMessage(message)) throw new Error(RESERVED_CHILD_SHUTDOWN_MESSAGE);
     const entry = this.sessions.get(id);
     if (!entry) throw new Error(`Unknown subagent session: ${id}`);
     if (entry.session.state !== "open") {

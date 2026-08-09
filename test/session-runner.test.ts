@@ -621,6 +621,57 @@ test("prompt sends the message and resolves after its successful response", asyn
   await acceptance;
 });
 
+test("public prompt and steer reject internal shutdown command forms without writing to the child", async () => {
+  const child = new FakeChildProcess();
+  const session = await openReadySession(child);
+
+  for (const [method, message] of [
+    ["prompt", " \t/simple-subagent-shutdown"],
+    ["steer", "\n/simple-subagent-shutdown --now"],
+  ] as const) {
+    const operation = session[method](message);
+    const command = child.stdin.writes[1];
+    if (command) {
+      const parsed = JSON.parse(command) as { id: string; type: "prompt" | "steer" };
+      child.stdout.emit("data", Buffer.from(`${JSON.stringify({
+        id: parsed.id,
+        type: "response",
+        command: parsed.type,
+        success: true,
+      })}\n`));
+    }
+    await assert.rejects(operation, (error: unknown) => {
+      assert.ok(error instanceof Error);
+      assert.equal(error.message, "This message is reserved for internal use.");
+      return true;
+    });
+  }
+
+  assert.equal(child.stdin.writes.length, 1);
+  assert.deepEqual(child.signals, []);
+  assert.deepEqual(child.exits, []);
+});
+
+test("public prompt permits ordinary prose that mentions the shutdown command later", async () => {
+  const child = new FakeChildProcess();
+  const session = await openReadySession(child);
+
+  const acceptance = session.prompt("Please do not run /simple-subagent-shutdown while reviewing.");
+  const command = JSON.parse(child.stdin.writes[1] ?? "") as { id: string; type: string; message: string };
+  assert.deepEqual(command, {
+    id: command.id,
+    type: "prompt",
+    message: "Please do not run /simple-subagent-shutdown while reviewing.",
+  });
+  child.stdout.emit("data", Buffer.from(`${JSON.stringify({
+    id: command.id,
+    type: "response",
+    command: "prompt",
+    success: true,
+  })}\n`));
+  await acceptance;
+});
+
 test("steer sends its message and resolves only after its successful response without settling the session", async () => {
   const child = new FakeChildProcess();
   const session = await openReadySession(child);

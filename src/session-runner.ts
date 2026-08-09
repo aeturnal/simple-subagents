@@ -26,6 +26,17 @@ import {
 const SESSION_READINESS_TIMEOUT_MS = 10_000;
 const SESSION_CLOSE_GRACE_MS = 5_000;
 const CHILD_SHUTDOWN_COMMAND = "simple-subagent-shutdown";
+export const RESERVED_CHILD_SHUTDOWN_MESSAGE = "This message is reserved for internal use.";
+
+/** Matches the command only where Pi would parse a leading slash command, with optional arguments. */
+export const isReservedChildShutdownMessage = (message: string): boolean => {
+  const trimmed = message.trimStart();
+  const prefix = `/${CHILD_SHUTDOWN_COMMAND}`;
+  if (!trimmed.startsWith(prefix)) return false;
+  const next = trimmed[prefix.length];
+  return next === undefined || /\s/u.test(next);
+};
+
 const SESSION_STDIN_FAILURE_MESSAGE = "Child Pi RPC stdin failed";
 const SESSION_CHANNEL_FAILURE_MESSAGE = "Child Pi RPC channel failed";
 /** Includes room for a 50 KiB assistant message, bounded diagnostic metadata, and its JSONL envelope. */
@@ -781,11 +792,7 @@ export class PiRpcSessionRunner implements SessionRunner {
         rejectCloseAttempt = reject;
       });
       if (channelFailure) return closePromise;
-      this.writeSessionInput(child, `${JSON.stringify({
-        id: `prompt-${++nextCommandId}`,
-        type: "prompt",
-        message: `/${CHILD_SHUTDOWN_COMMAND}`,
-      })}\n`, onStdinFailure);
+      this.sendInternalShutdown(child, onStdinFailure);
       schedule(sendTerm);
       return closePromise;
     };
@@ -797,9 +804,12 @@ export class PiRpcSessionRunner implements SessionRunner {
       channelFailure
         ? Promise.reject(channelFailure)
         : this.sendCommand(child, command, onStdinFailure, failChannel, message, startsNewGeneration);
+    const rejectReservedMessage = (): Promise<void> => Promise.reject(new Error(RESERVED_CHILD_SHUTDOWN_MESSAGE));
     return {
-      prompt: (message, startsNewGeneration = true) => send("prompt", message, startsNewGeneration),
-      steer: (message) => send("steer", message),
+      prompt: (message, startsNewGeneration = true) =>
+        isReservedChildShutdownMessage(message) ? rejectReservedMessage() : send("prompt", message, startsNewGeneration),
+      steer: (message) =>
+        isReservedChildShutdownMessage(message) ? rejectReservedMessage() : send("steer", message),
       abort: () => send("abort"),
       close,
       subscribe: (listener) => {
@@ -1005,6 +1015,15 @@ export class PiRpcSessionRunner implements SessionRunner {
         // Subscriber failures must not disrupt RPC parsing or other subscribers.
       }
     }
+  }
+
+  /** Bypasses public prompt validation because this command is owned by the session lifecycle. */
+  private sendInternalShutdown(child: SpawnedSessionProcess, onStdinFailure: () => void): void {
+    this.writeSessionInput(child, `${JSON.stringify({
+      id: `prompt-${++nextCommandId}`,
+      type: "prompt",
+      message: `/${CHILD_SHUTDOWN_COMMAND}`,
+    })}\n`, onStdinFailure);
   }
 
   private sendCommand(

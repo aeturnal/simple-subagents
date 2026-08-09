@@ -193,6 +193,75 @@ test("enqueue rejects a mixed oversized task batch atomically and retains only b
   assert.ok(manager.list().every((session) => Buffer.byteLength(session.request.task, "utf8") <= TASK_MAX_BYTES));
 });
 
+test("enqueue rejects reserved initial tasks atomically before assigning IDs or opening children", async () => {
+  const runner = new ControlledSessionRunner();
+  const manager = new SubagentManager({ runner });
+
+  await assert.rejects(
+    manager.enqueue([
+      { task: "ordinary task", agent: profile.name, writeAccess: false },
+      { task: " \t/simple-subagent-shutdown --now", agent: profile.name, writeAccess: false },
+    ], profiles, defaults),
+    (error: unknown) => {
+      assert.ok(error instanceof Error);
+      assert.equal(error.message, "This message is reserved for internal use.");
+      return true;
+    },
+  );
+  assert.deepEqual(manager.list(), []);
+  assert.equal(runner.openCalls.length, 0);
+
+  const [accepted] = await manager.enqueue(
+    [{ task: "Please do not run /simple-subagent-shutdown here.", agent: profile.name, writeAccess: false }],
+    profiles,
+    defaults,
+  );
+  assert.equal(accepted?.id, "job-1");
+  assert.deepEqual(runner.sessions[0]?.prompts, ["Please do not run /simple-subagent-shutdown here."]);
+});
+
+test("send rejects reserved immediate and queued follow-ups without mutating work", async () => {
+  const runner = new ControlledSessionRunner();
+  const manager = new SubagentManager({ runner, now: () => 100 });
+  await manager.enqueue(requests(1), profiles, defaults);
+  const child = runner.sessions[0];
+  assert.ok(child);
+
+  const queuedBefore = manager.get("job-1");
+  await assert.rejects(manager.send("job-1", "/simple-subagent-shutdown"), /reserved for internal use/u);
+  assert.deepEqual(manager.get("job-1"), queuedBefore);
+  assert.deepEqual(child.prompts, ["Task 1"]);
+
+  child.emit({ type: "settled", result: { output: "done", stderr: "", usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0, turns: 1 }, malformedEventCount: 0 } });
+  await flush();
+  manager.discard("job-1");
+  const immediateBefore = manager.get("job-1");
+  await assert.rejects(manager.send("job-1", "\t/simple-subagent-shutdown ignored"), /reserved for internal use/u);
+  assert.deepEqual(manager.get("job-1"), immediateBefore);
+  assert.deepEqual(child.prompts, ["Task 1"]);
+});
+
+test("send rejects reserved redirects and waiting help replies without transport or state mutation", async () => {
+  const runner = new ControlledSessionRunner();
+  const manager = new SubagentManager({ runner, now: () => 100 });
+  await manager.enqueue(requests(1), profiles, defaults);
+  const child = runner.sessions[0];
+  assert.ok(child);
+
+  const runningBefore = manager.get("job-1");
+  await assert.rejects(manager.send("job-1", "/simple-subagent-shutdown redirect", "redirect"), /reserved for internal use/u);
+  assert.deepEqual(manager.get("job-1"), runningBefore);
+  assert.deepEqual(child.steers, []);
+
+  child.emit({ type: "report", reportId: "need-help", kind: "help_request", message: "Need guidance", timestamp: 101 });
+  child.emit({ type: "settled", result: { output: "paused", stderr: "", usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0, turns: 1 }, malformedEventCount: 0 } });
+  await flush();
+  const waitingBefore = manager.get("job-1");
+  await assert.rejects(manager.send("job-1", "\n/simple-subagent-shutdown help"), /reserved for internal use/u);
+  assert.deepEqual(manager.get("job-1"), waitingBefore);
+  assert.deepEqual(child.prompts, ["Task 1"]);
+});
+
 test("open session assigns job-compatible increasing IDs and resolves launch options without prompting", async () => {
   const runner = new ControlledSessionRunner();
   const manager = new SubagentManager({ runner, now: () => 100 });

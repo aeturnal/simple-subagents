@@ -239,6 +239,26 @@ test("startJobs rejects oversized UTF-8 task text before writable confirmation o
   assert.equal(runner.openCalls.length, 0);
 });
 
+test("subagent tools return a fixed safe diagnostic for reserved task and message input", async () => {
+  const { services, runner } = createServices();
+
+  const started = await startJobs({ tasks: [{ task: " \t/simple-subagent-shutdown --now" }] }, services, {} as never);
+  assert.equal(text(started), "This message is reserved for internal use.");
+  assert.deepEqual(started.details.diagnostics, ["This message is reserved for internal use."]);
+  assert.doesNotMatch(JSON.stringify(started), /simple-subagent-shutdown/u);
+  assert.deepEqual(services.manager.list(), []);
+  assert.equal(runner.openCalls.length, 0);
+
+  await startJobs({ tasks: [{ task: "ordinary task" }] }, services, {} as never);
+  const sent = await sendJob({ id: "job-1", message: "/simple-subagent-shutdown" }, services);
+  assert.equal(text(sent), "This message is reserved for internal use.");
+  assert.deepEqual(sent.details.diagnostics, ["This message is reserved for internal use."]);
+  assert.doesNotMatch(JSON.stringify(sent), /simple-subagent-shutdown/u);
+  assert.equal(services.manager.get("job-1")?.queuedFollowUp, false);
+  assert.deepEqual(runner.sessions[0]?.prompts, ["ordinary task"]);
+  assert.deepEqual(runner.sessions[0]?.steers, []);
+});
+
 test("startJobs applies generic read-only defaults and reports every created ID", async () => {
   const { services, runner } = createServices();
 
