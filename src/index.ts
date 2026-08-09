@@ -162,11 +162,8 @@ export function createSimpleSubagentsExtension(dependencies: ExtensionDependenci
         } catch {
           return { cancel: true };
         }
-        if (manager.hasOpenChildren()) {
-          return { cancel: true };
-        } else {
-          return undefined;
-        }
+        if (manager.hasOpenChildren()) return { cancel: true };
+        return undefined;
       })();
       replacementGuard = operation;
       void operation.finally(() => {
