@@ -7,7 +7,7 @@ export interface SimpleSubagentsConfig {
 
 export type JobState = "queued" | "running" | "completed" | "failed" | "cancelled" | "collected" | "discarded";
 export type SessionState = "opening" | "open" | "closing" | "closed" | "failed";
-export type WorkState = "queued" | "running" | "completed" | "waiting_for_parent" | "cancelled" | "failed";
+export type WorkState = "queued" | "running" | "cancelling" | "completed" | "waiting_for_parent" | "cancelled" | "failed";
 export type ResultState = "none" | "ready" | "collected" | "discarded";
 export type AccessMode = "read-only" | "write";
 export type ReportKind = "progress" | "help_request";

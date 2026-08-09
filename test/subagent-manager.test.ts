@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { SubagentManager } from "../src/subagent-manager.js";
 import { ControlledSessionRunner } from "./helpers/controlled-session.ts";
-import type { AgentProfile, JobRequest } from "../src/types.ts";
+import type { AgentProfile, JobRequest, SubagentGeneration } from "../src/types.ts";
 
 const profile: AgentProfile = {
   name: "reviewer",
@@ -44,6 +44,49 @@ test("open session assigns job-compatible increasing IDs and resolves launch opt
     diagnostics: [],
   });
   assert.deepEqual(runner.sessions.map((session) => session.prompts), [[], []]);
+});
+
+const cancellingGeneration: SubagentGeneration = {
+  number: 1,
+  state: "cancelling",
+  resultState: "none",
+  createdAt: 0,
+};
+
+test("work state permits cancelling before an active session is stopped", () => {
+  assert.equal(cancellingGeneration.state, "cancelling");
+});
+
+test("open session opening state reserves capacity until its deferred open settles", async () => {
+  const runner = new ControlledSessionRunner({ deferOpens: true });
+  const manager = new SubagentManager({ runner });
+
+  const initial = manager.enqueue(requests(8), profiles, defaults);
+
+  assert.deepEqual(manager.list().map((session) => session.state), Array(8).fill("opening"));
+  await assert.rejects(manager.enqueue(requests(1), profiles, defaults), /eight open sessions/i);
+  assert.equal(runner.openCalls.length, 8);
+
+  runner.resolveOpen(0);
+  runner.rejectOpen(1, new Error("child could not open"));
+  await new Promise<void>((resolve) => setImmediate(resolve));
+
+  const partiallySettled = manager.list();
+  assert.equal(partiallySettled[0]?.state, "open");
+  assert.equal(partiallySettled[1]?.state, "failed");
+  assert.equal(partiallySettled[1]?.generation.state, "failed");
+  assert.equal(partiallySettled.filter((session) => session.state === "opening").length, 6);
+
+  const replacement = manager.enqueue(requests(1), profiles, defaults);
+  assert.equal(runner.openCalls.length, 9);
+
+  for (let index = 2; index < 9; index += 1) runner.resolveOpen(index);
+
+  const opened = await initial;
+  const [replacementSession] = await replacement;
+  assert.equal(opened[0]?.state, "open");
+  assert.equal(opened[1]?.state, "failed");
+  assert.equal(replacementSession?.state, "open");
 });
 
 test("open limit accepts eight sessions and rejects a ninth batch before any runner open", async () => {

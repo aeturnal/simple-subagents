@@ -48,22 +48,58 @@ export class ControlledSession implements RunningSubagentSession {
   }
 }
 
+interface DeferredOpen {
+  resolve: (session: ControlledSession) => void;
+  reject: (error: Error) => void;
+}
+
 export class ControlledSessionRunner implements SessionRunner {
   readonly openCalls: SessionOpenOptions[] = [];
   readonly sessions: ControlledSession[] = [];
   private readonly openFailures: Error[] = [];
+  private readonly deferredOpens: Array<DeferredOpen | undefined> = [];
+  private readonly deferOpens: boolean;
+
+  constructor(options: { deferOpens?: boolean } = {}) {
+    this.deferOpens = options.deferOpens ?? false;
+  }
 
   failNextOpen(error: Error): void {
     this.openFailures.push(error);
   }
 
-  async open(options: SessionOpenOptions): Promise<RunningSubagentSession> {
-    this.openCalls.push(structuredClone(options));
-    const error = this.openFailures.shift();
-    if (error) throw error;
-
+  resolveOpen(index: number): ControlledSession {
+    const deferred = this.takeDeferredOpen(index);
     const session = new ControlledSession();
     this.sessions.push(session);
+    deferred.resolve(session);
     return session;
+  }
+
+  rejectOpen(index: number, error: Error): void {
+    this.takeDeferredOpen(index).reject(error);
+  }
+
+  open(options: SessionOpenOptions): Promise<RunningSubagentSession> {
+    const index = this.openCalls.push(structuredClone(options)) - 1;
+    const error = this.openFailures.shift();
+    if (error) return Promise.reject(error);
+
+    if (!this.deferOpens) {
+      const session = new ControlledSession();
+      this.sessions.push(session);
+      return Promise.resolve(session);
+    }
+
+    return new Promise<RunningSubagentSession>((resolve, reject) => {
+      this.deferredOpens[index] = { resolve, reject };
+    });
+  }
+
+  private takeDeferredOpen(index: number): DeferredOpen {
+    const deferred = this.deferredOpens[index];
+    if (!deferred) throw new Error(`No deferred open at index ${index}`);
+    this.deferredOpens[index] = undefined;
+    return deferred;
   }
 }
