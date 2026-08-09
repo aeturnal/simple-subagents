@@ -448,7 +448,9 @@ export async function sendJob(input: SendInput, services: ToolServices): Promise
   const session = services.manager.get(input.id);
   if (!session) throw new Error(`Unknown subagent session: ${input.id}`);
   const content = before?.generation.state === "waiting_for_parent"
-    ? `Sent help reply to job: ${boundedPreview(input.id)}.`
+    ? session.generation.state === "running"
+      ? `Sent help reply to job: ${boundedPreview(input.id)}.`
+      : `Queued help reply to job: ${boundedPreview(input.id)}.`
     : delivery === "redirect"
       ? `Redirected running job: ${boundedPreview(input.id)}.`
       : session.queuedFollowUp || session.generation.state === "queued"
@@ -623,7 +625,9 @@ const renderToolResult = (result: ToolResponse, expanded: boolean, theme: { fg(c
         : operation === "cancel" ? `Cancelled ${jobs.length} job${jobs.length === 1 ? "" : "s"}`
           : operation === "close" ? `Closed ${jobs.length} job${jobs.length === 1 ? "" : "s"}`
             : `Jobs: ${jobs.length}`;
-  const compact = [heading, ...jobs.map((job) => `${iconForState(job.state)} ${job.id} ${job.state}`), ...diagnostics].filter(Boolean).join("\n") || content;
+  const compact = operation === "send"
+    ? content
+    : [heading, ...jobs.map((job) => `${iconForState(job.state)} ${job.id} ${job.state}`), ...diagnostics].filter(Boolean).join("\n") || content;
   if (!expanded) return theme.fg("muted", compact);
 
   const detail = operation === "collect" || diagnostics.length > 0 ? content

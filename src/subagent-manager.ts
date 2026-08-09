@@ -299,6 +299,10 @@ export class SubagentManager {
     const entry = this.sessions.get(id);
     if (!entry) throw new Error(`Unknown subagent session: ${id}`);
 
+    if (entry.session.state === "closing" || entry.session.state === "closed" || entry.session.state === "failed") {
+      throw new Error(`Session ${id} is ${entry.session.state} and cannot be cancelled`);
+    }
+
     const generation = entry.session.generation;
     if (generation.state === "cancelling") {
       await entry.cancellation;

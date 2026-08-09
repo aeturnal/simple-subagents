@@ -1587,6 +1587,43 @@ test("subagent_send reports a capacity-blocked follow-up as queued rather than s
   assert.doesNotMatch(JSON.stringify(queued), /PRIVATE_CAPACITY_BLOCKED/u);
 });
 
+test("subagent_send queues a capacity-blocked help reply without exposing it and delivers it after a slot opens", async () => {
+  const pi = new FakePi();
+  const { services, runner } = createServices();
+  registerSubagentTools(pi as never, services);
+  const send = pi.tools.get("subagent_send");
+  assert.ok(send);
+
+  await startJobs({ tasks: Array.from({ length: 5 }, (_, index) => ({ task: `task ${index + 1}` })) }, services, {} as never);
+  const target = runner.sessions[0];
+  assert.ok(target);
+  target.emit({ type: "report", reportId: "need-help", kind: "help_request", message: "PRIVATE_HELP_QUESTION", timestamp: 1 });
+  target.emit({ type: "settled", result: completed("paused for help") });
+  await flush();
+
+  assert.equal(services.manager.get("job-1")?.generation.state, "waiting_for_parent");
+  assert.deepEqual(runner.sessions.slice(1).map((session) => session.prompts), [
+    ["task 2"],
+    ["task 3"],
+    ["task 4"],
+    ["task 5"],
+  ]);
+
+  const queued = await send.execute("call", { id: "job-1", message: "PRIVATE_HELP_REPLY" }, undefined, undefined, {} as never);
+  assert.equal(text(queued), "Queued help reply to job: job-1.");
+  assert.deepEqual(queued.details.jobs.map((job: PublicJobDetail) => [job.state, job.sessionState, job.workState]), [
+    ["running", "open", "waiting_for_parent"],
+  ]);
+  assert.deepEqual(target.prompts, ["task 1"]);
+  assert.doesNotMatch(JSON.stringify(queued), /PRIVATE_HELP_REPLY|PRIVATE_HELP_QUESTION/u);
+  assert.match(send.renderResult(queued, { expanded: false }, { fg: (_color: string, value: string) => value }).render(160).join("\n"), /Queued help reply to job: job-1\./u);
+
+  settle(runner, 1);
+  await flush();
+  assert.equal(services.manager.get("job-1")?.generation.state, "running");
+  assert.deepEqual(target.prompts, ["task 1", "PRIVATE_HELP_REPLY"]);
+});
+
 test("subagent_send returns a safe diagnostic for unexpected redirect transport failures", async () => {
   const pi = new FakePi();
   const { services, runner } = createServices();

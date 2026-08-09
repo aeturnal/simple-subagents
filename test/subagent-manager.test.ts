@@ -716,6 +716,37 @@ test("cancel aborts running work once, retains its slot, and keeps the session o
   assert.deepEqual(fifth.prompts, ["Task 5"]);
 });
 
+test("cancel rejects a closing session with cancelling work without a second abort or state change", async () => {
+  const runner = new ControlledSessionRunner();
+  const manager = new SubagentManager({ runner });
+
+  await manager.enqueue(requests(1), profiles, defaults);
+  const child = runner.sessions[0];
+  assert.ok(child);
+  let releaseClose!: () => void;
+  child.close = () => {
+    child.closeCalls += 1;
+    return new Promise<void>((resolve) => {
+      releaseClose = () => {
+        child.exit({ exitCode: 0, expected: true, stderr: "" });
+        resolve();
+      };
+    });
+  };
+
+  const closing = manager.close("job-1");
+  assert.equal(manager.get("job-1")?.state, "closing");
+  assert.equal(manager.get("job-1")?.generation.state, "cancelling");
+  assert.equal(manager.get("job-1")?.cancellable, false);
+  await assert.rejects(manager.cancel("job-1"), /closing/i);
+  assert.equal(child.abortCalls, 1);
+  assert.equal(manager.get("job-1")?.state, "closing");
+  assert.equal(manager.get("job-1")?.generation.state, "cancelling");
+
+  releaseClose();
+  await closing;
+});
+
 test("unexpected child exit during cancellation fails work and releases one active slot", async () => {
   const runner = new ControlledSessionRunner();
   const manager = new SubagentManager({ runner, now: () => 100 });
