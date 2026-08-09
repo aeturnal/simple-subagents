@@ -136,6 +136,7 @@ interface InternalSession {
   helpReply?: string;
   helpReportId?: string;
   helpQuestion?: string;
+  helpReport?: SubagentReport;
   helpResumeUsage?: UsageStats;
   generationPrompt?: string;
   partialResult?: SessionResult;
@@ -160,6 +161,7 @@ export interface SubagentSessionSnapshot extends Omit<SubagentSession, "generati
 
 export type SubagentManagerEvent =
   | { type: "report_added"; report: SubagentReport }
+  | { type: "help_waiting"; report: SubagentReport }
   | {
     type: "session_failed";
     sessionId: string;
@@ -779,6 +781,7 @@ export class SubagentManager {
     if (entry.helpReportId === answeredHelpReportId) {
       entry.helpReportId = undefined;
       entry.helpQuestion = undefined;
+      entry.helpReport = undefined;
     }
     generation.state = "running";
     generation.startedAt ??= this.now();
@@ -876,6 +879,7 @@ export class SubagentManager {
       entry.session.generation.state = "waiting_for_parent";
       entry.session.generation.result = undefined;
       entry.session.generation.resultState = "none";
+      this.emitEvent({ type: "help_waiting", report: entry.helpReport! });
       this.pump();
       this.notify();
       return;
@@ -883,6 +887,7 @@ export class SubagentManager {
 
     entry.helpReportId = undefined;
     entry.helpQuestion = undefined;
+    entry.helpReport = undefined;
     entry.session.generation.result = settledResult;
     entry.helpResumeUsage = undefined;
     entry.session.generation.usage = structuredClone(entry.session.generation.result.usage);
@@ -1143,6 +1148,7 @@ export class SubagentManager {
     entry.helpReportId = undefined;
     entry.helpResumeUsage = undefined;
     entry.helpQuestion = undefined;
+    entry.helpReport = undefined;
     entry.session.pendingHelpReportId = undefined;
     entry.session.pendingHelpQuestion = undefined;
   }
@@ -1355,6 +1361,7 @@ export class SubagentManager {
     if (event.kind === "help_request" && entry.helpReportId === undefined) {
       entry.helpReportId = report.reportId;
       entry.helpQuestion = report.message;
+      entry.helpReport = report;
     }
     const protectedHelpIds = new Set([entry.helpReportId, entry.session.pendingHelpReportId]);
     while (

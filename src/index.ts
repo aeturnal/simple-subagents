@@ -105,8 +105,7 @@ export function createSimpleSubagentsExtension(dependencies: ExtensionDependenci
           } catch {}
         };
 
-        if (event.type === "report_added") {
-          if (event.report.kind !== "help_request") return;
+        if (event.type === "help_waiting") {
           const help = formatHelpMessage(event.report);
           try {
             pi.sendMessage({

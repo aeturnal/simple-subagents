@@ -2180,6 +2180,7 @@ test("session_before_switch cancels without closing child sessions when declined
     message: "need help",
     timestamp: 1,
   });
+  settle(runner, 0, completed("paused for help"));
   assert.equal(pi.sendAttempts, 1);
 });
 
@@ -2425,7 +2426,7 @@ test("runtime registers the enabled start schema after opt-in", async () => {
   }), true);
 });
 
-test("runtime trusts manager-deduplicated help events as bounded next-turn context", async () => {
+test("runtime delivers help context only after settlement and resumes an immediate reply in the same generation", async () => {
   const pi = new FakePi();
   const runner = new ControlledSessionRunner();
   const manager = new SubagentManager({ runner });
@@ -2452,18 +2453,17 @@ test("runtime trusts manager-deduplicated help events as bounded next-turn conte
     { cwd: "/workspace" },
   );
 
-  runner.sessions[0]?.emit({
+  const child = runner.sessions[0];
+  assert.ok(child);
+  child.emit({
     type: "report",
     reportId: "progress-1",
     kind: "progress",
     message: "PRIVATE_PROGRESS",
     timestamp: 1,
   });
-  assert.equal(pi.sendAttempts, 0);
-  assert.deepEqual(pi.notifications, []);
-
   const unsafeHelp = `Need\u0000 help\u001b[2J now\n${"😀".repeat(REPORT_MAX_BYTES)}`;
-  runner.sessions[0]?.emit({
+  child.emit({
     type: "report",
     reportId: "help-1",
     kind: "help_request",
@@ -2471,7 +2471,19 @@ test("runtime trusts manager-deduplicated help events as bounded next-turn conte
     timestamp: 2,
   });
 
+  await manager.send("job-1", "Independent follow-up before settlement");
   assert.equal(subscribedListeners.length, 1);
+  assert.equal(pi.sendAttempts, 0);
+  assert.deepEqual(pi.notifications, []);
+  assert.equal(manager.get("job-1")?.generation.state, "running");
+  assert.equal(manager.get("job-1")?.queuedFollowUp, true);
+  assert.deepEqual(child.prompts, ["request help"]);
+
+  const paused = completed("stopped for help");
+  child.emit({ type: "settled", result: paused });
+  child.emit({ type: "settled", result: paused });
+  await flush();
+
   assert.equal(pi.sendAttempts, 1);
   assert.equal(pi.sentMessages.length, 1);
   assert.deepEqual(pi.notifications, [["Subagent job-1 requested help.", "warning"]]);
@@ -2484,19 +2496,24 @@ test("runtime trusts manager-deduplicated help events as bounded next-turn conte
   assert.match(delivered?.message.content ?? "", /Subagent help request\nSession: job-1\nGeneration: 1\n\nNeed help now/u);
   assert.ok(Buffer.byteLength(delivered?.message.content ?? "", "utf8") <= REPORT_MAX_BYTES);
   assert.doesNotMatch(delivered?.message.content ?? "", /[\u0000-\u0008\u000b-\u001f\u007f-\u009f]|PRIVATE_PROGRESS/u);
+  assert.equal(manager.get("job-1")?.generation.state, "waiting_for_parent");
 
-  runner.sessions[0]?.emit({
+  await manager.send("job-1", "Use the stable API");
+  await flush();
+  assert.equal(manager.get("job-1")?.generation.number, 1);
+  assert.equal(manager.get("job-1")?.generation.state, "running");
+  assert.deepEqual(child.prompts, ["request help", "Use the stable API"]);
+
+  child.emit({
     type: "report",
     reportId: "help-1",
     kind: "help_request",
     message: "duplicate through the manager",
     timestamp: 3,
   });
-
   assert.equal(pi.sendAttempts, 1);
   assert.equal(pi.notifications.length, 1);
   assert.equal(manager.get("job-1")?.reports.length, 2);
-  assert.equal(manager.get("job-1")?.generation.state, "running");
   await pi.emit("session_shutdown", {}, ctx);
 });
 
@@ -2593,7 +2610,7 @@ test("runtime replaces and cleans up the parent help listener", async () => {
   const firstContext = fakeContext({ hasUI: true }, pi);
   const secondContext = fakeContext({ hasUI: false }, pi);
   const event = (reportId: string, sessionId = "job-1") => ({
-    type: "report_added" as const,
+    type: "help_waiting" as const,
     report: {
       sessionId,
       generation: 7,
@@ -2661,6 +2678,7 @@ test("runtime reports one bounded failure warning when synchronous help delivery
     message: "PRIVATE_HELP_TEXT",
     timestamp: 1,
   });
+  settle(runner, 0, completed("paused for help"));
 
   assert.equal(pi.sendAttempts, 1);
   assert.equal(pi.sentMessages.length, 1);
@@ -2699,6 +2717,7 @@ test("runtime contains a normal help notification throw without a duplicate warn
     message: "PRIVATE_HELP_TEXT",
     timestamp: 1,
   });
+  settle(runner, 0, completed("paused for help"));
 
   assert.equal(pi.sendAttempts, 1);
   assert.deepEqual(pi.notifications, [["Subagent job-1 requested help.", "warning"]]);
