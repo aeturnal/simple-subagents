@@ -1,7 +1,7 @@
 import { resolveLaunchOptions, type LaunchDefaults, type LaunchOptions } from "./launch-options.js";
 import { CAPTURED_TEXT_MAX_BYTES, truncateUtf8 } from "./output.js";
 import type { RunningSubagentSession, SessionEvent, SessionExit, SessionResult, SessionRunner } from "./session-runner.js";
-import type { AgentProfile, JobRequest, SubagentGeneration, SubagentSession } from "./types.js";
+import { REPORT_INBOX_MAX_BYTES, REPORT_MAX_BYTES, type AgentProfile, type JobRequest, type SubagentGeneration, type SubagentReport, type SubagentSession } from "./types.js";
 
 const MAX_OPEN_SESSIONS = 8;
 
@@ -18,6 +18,7 @@ interface InternalSession {
   resolveClose?: (session: SubagentSessionSnapshot) => void;
   rejectClose?: (error: unknown) => void;
   closeStarted?: boolean;
+  reportIds: Set<string>;
 }
 
 export interface SubagentGenerationSnapshot extends Omit<SubagentGeneration, "result"> {
@@ -28,11 +29,14 @@ export interface SubagentSessionSnapshot extends Omit<SubagentSession, "generati
   generation: SubagentGenerationSnapshot;
 }
 
+export type SubagentManagerEvent = { type: "report_added"; report: SubagentReport };
+
 export class SubagentManager {
   private readonly runner: SessionRunner;
   private readonly now: () => number;
   private readonly sessions = new Map<string, InternalSession>();
   private readonly subscribers = new Set<(sessions: readonly SubagentSessionSnapshot[]) => void>();
+  private readonly eventSubscribers = new Set<(event: SubagentManagerEvent) => void>();
   private readonly readyQueue: string[] = [];
   private readonly followUpQueue: string[] = [];
   private readonly activeIds = new Set<string>();
@@ -73,6 +77,9 @@ export class SubagentManager {
         profile: structuredClone(profile),
         state: "opening",
         createdAt,
+        reports: [],
+        reportBytes: 0,
+        omittedReports: 0,
         generation: {
           number: 1,
           state: "queued",
@@ -83,7 +90,7 @@ export class SubagentManager {
         launchThinkingLevel: launchOptions.launchThinkingLevel,
         launchThinkingSource: launchOptions.launchThinkingSource,
       };
-      const entry: InternalSession = { session, launchOptions: structuredClone(launchOptions) };
+      const entry: InternalSession = { session, launchOptions: structuredClone(launchOptions), reportIds: new Set() };
       this.sessions.set(session.id, entry);
       return entry;
     });
@@ -100,6 +107,24 @@ export class SubagentManager {
   get(id: string): SubagentSessionSnapshot | undefined {
     const entry = this.sessions.get(id);
     return entry ? this.snapshot(entry) : undefined;
+  }
+
+  readInbox(id?: string): SubagentReport[] {
+    const entries = id === undefined ? [...this.sessions.values()] : [this.requireSession(id)];
+    const reports = entries.flatMap((entry, sessionIndex) =>
+      entry.session.reports.map((report, reportIndex) => ({ report, sessionIndex, reportIndex })),
+    ).sort((left, right) =>
+      left.report.timestamp - right.report.timestamp
+      || left.sessionIndex - right.sessionIndex
+      || left.reportIndex - right.reportIndex,
+    ).map(({ report }) => structuredClone(report));
+
+    for (const entry of entries) {
+      entry.session.reports = [];
+      entry.session.reportBytes = 0;
+    }
+    if (reports.length > 0) this.notify();
+    return reports;
   }
 
   close(id: string): Promise<SubagentSessionSnapshot> {
@@ -210,6 +235,11 @@ export class SubagentManager {
     return () => this.subscribers.delete(listener);
   }
 
+  subscribeEvents(listener: (event: SubagentManagerEvent) => void): () => void {
+    this.eventSubscribers.add(listener);
+    return () => this.eventSubscribers.delete(listener);
+  }
+
   async send(id: string, message: string, delivery: "follow_up" | "redirect" = "follow_up"): Promise<void> {
     const entry = this.sessions.get(id);
     if (!entry) throw new Error(`Unknown subagent session: ${id}`);
@@ -318,6 +348,10 @@ export class SubagentManager {
   private handleEvent(entry: InternalSession, event: SessionEvent): void {
     if (entry.session.state !== "open" || (entry.session.generation.state !== "running" && entry.session.generation.state !== "cancelling")) return;
 
+    if (event.type === "report") {
+      if (event.kind === "progress") this.addProgressReport(entry, event);
+      return;
+    }
     if (event.type === "output") {
       const output = truncateUtf8(event.text, CAPTURED_TEXT_MAX_BYTES);
       const partial = entry.partialResult ?? this.emptyPartialResult();
@@ -558,6 +592,48 @@ export class SubagentManager {
       throw new Error(`Session ${id} generation ${generation.number} has no ready result to ${action}`);
     }
     return entry;
+  }
+
+  private requireSession(id: string): InternalSession {
+    const entry = this.sessions.get(id);
+    if (!entry) throw new Error(`Unknown subagent session: ${id}`);
+    return entry;
+  }
+
+  private addProgressReport(entry: InternalSession, event: Extract<SessionEvent, { type: "report" }>): void {
+    if (entry.reportIds.has(event.reportId)) return;
+
+    const message = truncateUtf8(event.message, REPORT_MAX_BYTES).text;
+    const messageBytes = Buffer.byteLength(message, "utf8");
+    const report: SubagentReport = {
+      sessionId: entry.session.id,
+      generation: entry.session.generation.number,
+      reportId: event.reportId,
+      kind: "progress",
+      message,
+      timestamp: event.timestamp,
+    };
+    entry.reportIds.add(event.reportId);
+    while (entry.session.reportBytes + messageBytes > REPORT_INBOX_MAX_BYTES) {
+      const evicted = entry.session.reports.shift();
+      if (!evicted) break;
+      entry.session.reportBytes -= Buffer.byteLength(evicted.message, "utf8");
+      entry.session.omittedReports += 1;
+    }
+    entry.session.reports.push(report);
+    entry.session.reportBytes += messageBytes;
+    this.emitEvent({ type: "report_added", report });
+    this.notify();
+  }
+
+  private emitEvent(event: SubagentManagerEvent): void {
+    for (const listener of this.eventSubscribers) {
+      try {
+        listener(structuredClone(event));
+      } catch {
+        // An event listener cannot disrupt the manager or later listeners.
+      }
+    }
   }
 
   private notify(): void {

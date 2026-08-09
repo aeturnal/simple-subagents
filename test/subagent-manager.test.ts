@@ -4,7 +4,7 @@ import { SubagentManager } from "../src/subagent-manager.js";
 import { CAPTURED_TEXT_MAX_BYTES, truncateUtf8 } from "../src/output.js";
 import { ControlledSession, ControlledSessionRunner } from "./helpers/controlled-session.ts";
 import type { SessionOpenOptions, SessionRunner } from "../src/session-runner.ts";
-import type { AgentProfile, JobRequest, SubagentSession } from "../src/types.ts";
+import { REPORT_MAX_BYTES, type AgentProfile, type JobRequest, type SubagentSession } from "../src/types.ts";
 
 const profile: AgentProfile = {
   name: "reviewer",
@@ -1110,6 +1110,91 @@ test("child failure from a rejected closed promise releases capacity without an 
   assert.equal(manager.get("job-1")?.errorMessage, "closed promise rejected");
   assert.equal(manager.collect("job-1").generation.result?.errorMessage, "closed promise rejected");
   assert.deepEqual(runner.sessions[4]?.prompts, ["Task 5"]);
+});
+
+test("progress inbox returns unread reports once without changing work state", async () => {
+  const runner = new ControlledSessionRunner();
+  const manager = new SubagentManager({ runner, now: () => 100 });
+  const events: unknown[] = [];
+  manager.subscribeEvents(() => {
+    throw new Error("ignored listener failure");
+  });
+  manager.subscribeEvents((event) => events.push(event));
+
+  await manager.enqueue(requests(2), profiles, defaults);
+  runner.sessions[1]?.emit({ type: "report", reportId: "second", kind: "progress", message: "second session", timestamp: 20 });
+  runner.sessions[0]?.emit({ type: "report", reportId: "first", kind: "progress", message: "first session", timestamp: 10 });
+  runner.sessions[0]?.emit({ type: "report", reportId: "later", kind: "progress", message: "later first session", timestamp: 20 });
+
+  const beforeRead = manager.get("job-1");
+  assert.deepEqual(beforeRead?.reports, [
+    { sessionId: "job-1", generation: 1, reportId: "first", kind: "progress", message: "first session", timestamp: 10 },
+    { sessionId: "job-1", generation: 1, reportId: "later", kind: "progress", message: "later first session", timestamp: 20 },
+  ]);
+  assert.equal(beforeRead?.reportBytes, Buffer.byteLength("first sessionlater first session", "utf8"));
+  assert.equal(beforeRead?.omittedReports, 0);
+  assert.equal(beforeRead?.generation.state, "running");
+  assert.deepEqual(runner.sessions[0]?.prompts, ["Task 1"]);
+  assert.deepEqual(events, [
+    { type: "report_added", report: { sessionId: "job-2", generation: 1, reportId: "second", kind: "progress", message: "second session", timestamp: 20 } },
+    { type: "report_added", report: { sessionId: "job-1", generation: 1, reportId: "first", kind: "progress", message: "first session", timestamp: 10 } },
+    { type: "report_added", report: { sessionId: "job-1", generation: 1, reportId: "later", kind: "progress", message: "later first session", timestamp: 20 } },
+  ]);
+
+  const allReports = manager.readInbox();
+  assert.deepEqual(allReports, [
+    { sessionId: "job-1", generation: 1, reportId: "first", kind: "progress", message: "first session", timestamp: 10 },
+    { sessionId: "job-1", generation: 1, reportId: "later", kind: "progress", message: "later first session", timestamp: 20 },
+    { sessionId: "job-2", generation: 1, reportId: "second", kind: "progress", message: "second session", timestamp: 20 },
+  ]);
+  allReports[0]!.message = "mutated clone";
+  assert.deepEqual(manager.get("job-1")?.reports, []);
+  assert.equal(manager.get("job-1")?.reportBytes, 0);
+
+  runner.sessions[1]?.emit({ type: "report", reportId: "second-again", kind: "progress", message: "second again", timestamp: 50 });
+  runner.sessions[0]?.emit({ type: "report", reportId: "first-again", kind: "progress", message: "first again", timestamp: 40 });
+  assert.deepEqual(manager.readInbox("job-1"), [
+    { sessionId: "job-1", generation: 1, reportId: "first-again", kind: "progress", message: "first again", timestamp: 40 },
+  ]);
+  assert.deepEqual(manager.readInbox(), [
+    { sessionId: "job-2", generation: 1, reportId: "second-again", kind: "progress", message: "second again", timestamp: 50 },
+  ]);
+  assert.deepEqual(manager.readInbox(), []);
+  assert.equal(manager.get("job-2")?.generation.state, "running");
+});
+
+test("progress inbox report bounds truncate messages, deduplicate IDs, and evict oldest reports", async () => {
+  const runner = new ControlledSessionRunner();
+  const manager = new SubagentManager({ runner });
+  const events: unknown[] = [];
+  manager.subscribeEvents((event) => events.push(event));
+
+  await manager.enqueue(requests(1), profiles, defaults);
+  const child = runner.sessions[0];
+  assert.ok(child);
+  child.emit({ type: "report", reportId: "oversized", kind: "progress", message: `${"a".repeat(REPORT_MAX_BYTES)}😀tail`, timestamp: 1 });
+  child.emit({ type: "report", reportId: "oversized", kind: "progress", message: "duplicate", timestamp: 2 });
+  child.emit({ type: "report", reportId: "help", kind: "help_request", message: "not handled yet", timestamp: 3 });
+  for (let index = 1; index <= 13; index += 1) {
+    child.emit({ type: "report", reportId: `report-${index}`, kind: "progress", message: "x".repeat(REPORT_MAX_BYTES), timestamp: index + 3 });
+  }
+
+  const oversizedEvent = events[0] as { type: string; report: { message: string } };
+  assert.equal(Buffer.byteLength(oversizedEvent.report.message, "utf8"), REPORT_MAX_BYTES);
+
+  const session = manager.get("job-1");
+  assert.equal(session?.reports.length, 12);
+  assert.deepEqual(session?.reports.map((report) => report.reportId), Array.from({ length: 12 }, (_, index) => `report-${index + 2}`));
+  assert.equal(session?.reports.some((report) => report.message === "duplicate"), false);
+  assert.equal(session?.reports.some((report) => report.reportId === "help"), false);
+  assert.equal(Buffer.byteLength(session?.reports[0]?.message ?? "", "utf8"), REPORT_MAX_BYTES);
+  assert.ok(session?.reports.every((report) => Buffer.byteLength(report.message, "utf8") <= REPORT_MAX_BYTES));
+  assert.equal(session?.reportBytes, 12 * REPORT_MAX_BYTES);
+  assert.ok((session?.reportBytes ?? Infinity) <= 50 * 1024);
+  assert.equal(session?.omittedReports, 2);
+  assert.equal(events.length, 14);
+  assert.equal(session?.generation.state, "running");
+  assert.equal(runner.sessions[0]?.abortCalls, 0);
 });
 
 test("snapshot APIs return independent structured clones", async () => {

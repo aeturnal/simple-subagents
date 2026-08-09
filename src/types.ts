@@ -13,6 +13,7 @@ export type ResultState = "none" | "ready" | "collected" | "discarded";
 export type AccessMode = "read-only" | "write";
 export type ReportKind = "progress" | "help_request";
 export const REPORT_MAX_BYTES = 4 * 1024;
+export const REPORT_INBOX_MAX_BYTES = 50 * 1024;
 
 export const THINKING_LEVELS = ["off", "minimal", "low", "medium", "high", "xhigh", "max"] as const;
 export type ThinkingLevel = (typeof THINKING_LEVELS)[number];
@@ -52,6 +53,15 @@ export interface SubagentGeneration {
   finishedAt?: number;
 }
 
+export interface SubagentReport {
+  sessionId: string;
+  generation: number;
+  reportId: string;
+  kind: ReportKind;
+  message: string;
+  timestamp: number;
+}
+
 export interface SubagentSession {
   id: string;
   request: JobRequest;
@@ -61,6 +71,9 @@ export interface SubagentSession {
   openedAt?: number;
   failedAt?: number;
   errorMessage?: string;
+  reports: SubagentReport[];
+  reportBytes: number;
+  omittedReports: number;
   generation: SubagentGeneration;
   launchModel?: string;
   launchThinkingLevel?: ThinkingLevel;
