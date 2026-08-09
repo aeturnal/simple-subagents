@@ -31,6 +31,18 @@ const truncationNotice = (originalBytes: number, keptBytes: number): string =>
 const captureNotice = (label: string, truncation?: { originalBytes: number; keptBytes: number }): string | undefined =>
   truncation && `${label} capture truncated: retained ${truncation.keptBytes} of ${truncation.originalBytes} bytes.`;
 
+const terminalSequence = /(?:\x1b\]|\x9d)[\s\S]*?(?:\x07|\x1b\\|\x9c|$)|(?:\x1b\[|\x9b)[\x20-\x3f]*[\x40-\x7e]/gu;
+const remainingTerminalControls = /[\u0000-\u0008\u000b-\u001f\u007f-\u009f]/gu;
+
+const stripTerminalControls = (text: string): string =>
+  text.replace(terminalSequence, "").replace(remainingTerminalControls, "");
+
+const boundedMetadataLine = (text: string): string =>
+  truncateUtf8(stripTerminalControls(text).replace(/[\r\n]+/gu, " "), CAPTURED_TEXT_MAX_BYTES).text;
+
+const sanitizeDiagnostics = (text: string): string =>
+  stripTerminalControls(text).replace(/\r\n?/gu, "\n");
+
 const usageLine = ({ usage }: { usage: UsageStats }): string =>
   `- Usage: input ${usage.input}, output ${usage.output}, cache read ${usage.cacheRead}, cache write ${usage.cacheWrite}, cost ${usage.cost}, turns ${usage.turns}`;
 
@@ -119,6 +131,9 @@ const formatGenerationResult = (session: CollectedGenerationSession): string => 
     captureNotice("Error", result.errorTruncation),
   ].filter((notice): notice is string => notice !== undefined);
   const reportedModel = result.model ?? generation.reportedModel;
+  const safeReportedModel = reportedModel === undefined ? undefined : boundedMetadataLine(reportedModel);
+  const stderr = sanitizeDiagnostics(result.stderr);
+  const errorMessage = result.errorMessage === undefined ? undefined : sanitizeDiagnostics(result.errorMessage);
   const metadata = [
     `- Session: ${session.state}`,
     `- Work: ${generation.state}`,
@@ -128,7 +143,7 @@ const formatGenerationResult = (session: CollectedGenerationSession): string => 
     `- Task: ${session.request.task}`,
     ...(session.launchModel ? [`- Launch model: ${session.launchModel}`] : []),
     ...(thinkingSelection(session) ? [`- Launch thinking: ${thinkingSelection(session)}`] : []),
-    ...(reportedModel ? [`- Reported model: ${reportedModel}`] : []),
+    ...(safeReportedModel ? [`- Reported model: ${safeReportedModel}`] : []),
     usageLine(generation),
   ];
   const includesError = generation.state === "failed"
@@ -143,8 +158,8 @@ const formatGenerationResult = (session: CollectedGenerationSession): string => 
     `## Result\n\n${result.output}`,
     ...(includesError ? [[
       "## Error",
-      `Error:\n${result.errorMessage ?? "none"}`,
-      `Stderr:\n${result.stderr || "none"}`,
+      `Error:\n${errorMessage ?? "none"}`,
+      `Stderr:\n${stderr || "none"}`,
       `Malformed events: ${result.malformedEventCount}`,
     ].join("\n\n")] : []),
   ];

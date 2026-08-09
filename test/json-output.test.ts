@@ -93,6 +93,57 @@ test("formats a collected generation while leaving its open session unchanged", 
   assert.doesNotMatch(formatted, /PRIVATE_SESSION_ERROR/u);
 });
 
+test("sanitizes collected generation model metadata and diagnostics without changing the output body", () => {
+  const collected = session({
+    generation: {
+      number: 3,
+      state: "failed",
+      resultState: "collected",
+      usage: { input: 1, output: 2, cacheRead: 3, cacheWrite: 4, cost: 0.5, turns: 6 },
+      reportedModel: "openai/gpt-5\n## forged\u0000\u009f\u001b[31mred\u001b[0m\u001b]8;;https://invalid.example\u0007link\u001b]8;;\u0007",
+      createdAt: 0,
+      result: {
+        output: "Visible output\n## Output heading\u001b[31m",
+        stderr: "\u009b31mwarning\u009b0m\n\u009d0;hidden\u0007next",
+        usage: { input: 1, output: 2, cacheRead: 3, cacheWrite: 4, cost: 0.5, turns: 6 },
+        errorMessage: "first\n\u0000\u009f\u001b[31mred\u001b[0m\n\u001b]0;hidden\u0007second",
+        malformedEventCount: 0,
+      },
+    },
+  });
+  const original = structuredClone(collected);
+
+  const formatted = formatCollectedResult(collected);
+
+  assert.deepEqual(collected, original);
+  assert.equal(JSON.parse(JSON.stringify(formatted)), formatted);
+  assert.match(formatted, /- Reported model: openai\/gpt-5 ## forgedredlink$/mu);
+  assert.match(formatted, /## Result\n\nVisible output\n## Output heading\u001b\[31m/u);
+  assert.match(formatted, /## Error\n\nError:\nfirst\nred\nsecond\n\nStderr:\nwarning\nnext\n\nMalformed events: 0/u);
+});
+
+test("caps the combined generation payload after stripping terminal controls", () => {
+  const formatted = formatCollectedResult(session({
+    generation: {
+      number: 3,
+      state: "failed",
+      resultState: "collected",
+      usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0, turns: 0 },
+      createdAt: 0,
+      result: {
+        output: "result",
+        stderr: `\u001b]0;${"x".repeat(COLLECTED_OUTPUT_MAX_BYTES + 1)}\u0007${"s".repeat(COLLECTED_OUTPUT_MAX_BYTES + 1)}`,
+        usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0, turns: 0 },
+        malformedEventCount: 0,
+      },
+    },
+  }));
+
+  assert.ok(Buffer.byteLength(formatted, "utf8") <= COLLECTED_OUTPUT_MAX_BYTES);
+  assert.match(formatted, /Stderr:\ns+/u);
+  assert.doesNotMatch(formatted, /x/u);
+});
+
 test("caps a collected generation's combined UTF-8 result and error payload", () => {
   const formatted = formatCollectedResult(session({
     generation: {
