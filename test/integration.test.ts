@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -8,7 +9,6 @@ import { getChildLaunchToolAllowlist } from "../src/profile-capabilities.ts";
 import { PiRpcSessionRunner } from "../src/session-runner.ts";
 import { SubagentManager } from "../src/subagent-manager.ts";
 
-const TOKEN = "TASK36_PERSISTENT_CONTEXT_TOKEN_7A3F";
 const GENERATION_TIMEOUT_MS = 75_000;
 const integrationEnabled = process.env.SIMPLE_SUBAGENTS_INTEGRATION === "1";
 
@@ -49,9 +49,10 @@ test("Task36 read-only child allowlist permits only read tools and controlled re
 
 test(
   "Task36 preserves a real child session context across a collected follow-up",
-  { skip: integrationEnabled ? false : "Set SIMPLE_SUBAGENTS_INTEGRATION=1 to run this real Pi integration test", timeout: 180_000 },
+  { skip: integrationEnabled ? false : "Set SIMPLE_SUBAGENTS_INTEGRATION=1 to run this real Pi integration test", timeout: 240_000 },
   async () => {
     const cwd = mkdtempSync(join(tmpdir(), "simple-subagents-task36-"));
+    const token = randomUUID();
     const manager = new SubagentManager({
       // Tests run under tsx, not the Pi executable. Use Pi from PATH while leaving its model selection unset.
       runner: new PiRpcSessionRunner({ fileExists: () => false }),
@@ -59,11 +60,11 @@ test(
     let sessionId: string | undefined;
 
     try {
-      writeFileSync(join(cwd, "answer.txt"), TOKEN, "utf8");
+      writeFileSync(join(cwd, "answer.txt"), token, "utf8");
       const profile = await genericBuiltinProfile(cwd);
       const [session] = await manager.enqueue(
         [{
-          task: `Use the read tool to read answer.txt. Reply with the exact token ${TOKEN}, then remember it for a follow-up.`,
+          task: "Use the read tool to read the exact contents of answer.txt. Remember those contents and reply with them exactly.",
           agent: profile.name,
           writeAccess: false,
           cwd,
@@ -77,23 +78,23 @@ test(
       await assertCompletedGeneration(manager, sessionId, 1);
       const firstPeek = manager.peekReadyResult(sessionId);
       assert.equal(firstPeek.generation.number, 1, "First result must belong to generation 1");
-      assert.match(firstPeek.generation.result?.output ?? "", new RegExp(TOKEN), "Generation 1 did not return the token read from answer.txt");
+      assert.ok(firstPeek.generation.result?.output?.includes(token), "Generation 1 did not return the contents read from answer.txt");
       const firstCollected = manager.collect(sessionId);
       assert.equal(firstCollected.id, sessionId, "Collection must retain the original child session ID");
-      assert.match(firstCollected.generation.result?.output ?? "", new RegExp(TOKEN), "Collected generation 1 result did not contain the token");
+      assert.ok(firstCollected.generation.result?.output?.includes(token), "Collected generation 1 result did not contain the contents read from answer.txt");
 
       rmSync(join(cwd, "answer.txt"));
-      await manager.send(sessionId, "Without using tools or files, reply with the exact token you were told to remember.");
+      await manager.send(sessionId, "Without using tools or reading files, repeat the exact file contents you remembered.");
 
       await assertCompletedGeneration(manager, sessionId, 2);
       const secondPeek = manager.peekReadyResult(sessionId);
       assert.equal(secondPeek.id, sessionId, "Follow-up must use the original persistent child session");
       assert.equal(secondPeek.generation.number, 2, "Follow-up must create generation 2 on the same child");
-      assert.match(secondPeek.generation.result?.output ?? "", new RegExp(TOKEN), "Generation 2 did not remember the token after answer.txt was removed");
+      assert.ok(secondPeek.generation.result?.output?.includes(token), "Generation 2 did not remember the contents after answer.txt was removed");
       const secondCollected = manager.collect(sessionId);
       assert.equal(secondCollected.id, sessionId, "Collected generation 2 must retain the original child session ID");
       assert.equal(secondCollected.generation.number, 2, "Collected follow-up must be generation 2");
-      assert.match(secondCollected.generation.result?.output ?? "", new RegExp(TOKEN), "Collected generation 2 result did not contain the remembered token");
+      assert.ok(secondCollected.generation.result?.output?.includes(token), "Collected generation 2 result did not contain the remembered contents");
       assert.equal(manager.get(sessionId)?.state, "open", "Collecting a result must leave the persistent child session open");
       assert.equal(manager.hasOpenChildren(), true, "The persistent child must remain open until explicitly closed");
     } finally {
