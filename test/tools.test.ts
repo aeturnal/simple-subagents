@@ -2279,6 +2279,77 @@ test("runtime delivers only new help reports as bounded next-turn context", asyn
   await pi.emit("session_shutdown", {}, ctx);
 });
 
+test("runtime delivers one bounded private-free session failure notice without triggering a turn", async () => {
+  const pi = new FakePi();
+  const runner = new ControlledSessionRunner();
+  const manager = new SubagentManager({ runner });
+  createSimpleSubagentsExtension({
+    createManager: () => manager,
+    loadConfig: async () => ({ config: { confirmWrites: false, allowThinkingOverrides: false } }),
+    discoverProfiles: async () => ({
+      agents: [{ ...profile, name: "generic", source: "builtin" }],
+      diagnostics: [],
+    }),
+  })(pi as never);
+  const ctx = fakeContext({ hasUI: true }, pi);
+  await pi.emit("session_start", {}, ctx);
+  await manager.enqueue(
+    [{ task: "PRIVATE_TASK", agent: "generic", writeAccess: false }],
+    new Map([["generic", { ...profile, name: "generic", source: "builtin" }]]),
+    { cwd: "/workspace" },
+  );
+
+  const child = runner.sessions[0];
+  assert.ok(child);
+  child.emit({ type: "output", text: "PRIVATE_OUTPUT" });
+  child.exit({ exitCode: 1, expected: false, error: "PRIVATE_ERROR", stderr: "PRIVATE_STDERR" });
+  child.exit({ exitCode: 1, expected: false, error: "PRIVATE_LATE_ERROR", stderr: "PRIVATE_LATE_STDERR" });
+  await flush();
+
+  assert.equal(pi.sendAttempts, 1);
+  assert.deepEqual(pi.notifications, [["Subagent job-1 exited unexpectedly.", "warning"]]);
+  const delivered = pi.sentMessages[0];
+  assert.deepEqual(delivered?.options, { deliverAs: "nextTurn" });
+  assert.equal(Object.hasOwn(delivered?.options ?? {}, "triggerTurn"), false);
+  assert.equal(delivered?.message.customType, "simple-subagents-session-failed");
+  assert.equal(delivered?.message.display, true);
+  assert.equal(delivered?.message.content, "Subagent session exited unexpectedly.\nSession: job-1\nGeneration: 1\nPartial result ready: yes.");
+  assert.ok(Buffer.byteLength(delivered?.message.content ?? "", "utf8") <= 1024);
+  assert.doesNotMatch(JSON.stringify({ messages: pi.sentMessages, notifications: pi.notifications }), /PRIVATE_TASK|PRIVATE_OUTPUT|PRIVATE_ERROR|PRIVATE_STDERR|PRIVATE_LATE_ERROR|PRIVATE_LATE_STDERR/u);
+  await pi.emit("session_shutdown", {}, ctx);
+});
+
+test("runtime contains synchronous session failure delivery and uses one fixed warning", async () => {
+  const pi = new FakePi();
+  const runner = new ControlledSessionRunner();
+  const manager = new SubagentManager({ runner });
+  createSimpleSubagentsExtension({
+    createManager: () => manager,
+    loadConfig: async () => ({ config: { confirmWrites: false, allowThinkingOverrides: false } }),
+    discoverProfiles: async () => ({
+      agents: [{ ...profile, name: "generic", source: "builtin" }],
+      diagnostics: [],
+    }),
+  })(pi as never);
+  const ctx = fakeContext({ hasUI: true }, pi);
+  await pi.emit("session_start", {}, ctx);
+  await manager.enqueue(
+    [{ task: "request work", agent: "generic", writeAccess: false }],
+    new Map([["generic", { ...profile, name: "generic", source: "builtin" }]]),
+    { cwd: "/workspace" },
+  );
+  pi.sendBehavior = () => { throw new Error("PRIVATE_SYNC_SEND_FAILURE"); };
+
+  runner.sessions[0]?.exit({ exitCode: 1, expected: false, error: "PRIVATE_EXIT", stderr: "PRIVATE_STDERR" });
+  await flush();
+
+  assert.equal(pi.sendAttempts, 1);
+  assert.equal(pi.sentMessages.length, 1);
+  assert.deepEqual(pi.notifications, [["Unable to deliver subagent failure context.", "warning"]]);
+  assert.doesNotMatch(JSON.stringify(pi.notifications), /PRIVATE_SYNC_SEND_FAILURE|PRIVATE_EXIT|PRIVATE_STDERR|exited unexpectedly/u);
+  await pi.emit("session_shutdown", {}, ctx);
+});
+
 test("runtime replaces and cleans up the parent help listener", async () => {
   const pi = new FakePi();
   const manager = new SubagentManager({ runner: new ControlledSessionRunner() });
@@ -2311,6 +2382,13 @@ test("runtime replaces and cleans up the parent help listener", async () => {
       timestamp: 1,
     },
   });
+  const failedEvent = {
+    type: "session_failed" as const,
+    sessionId: "job-1",
+    generation: 7,
+    reason: "unexpected_child_exit" as const,
+    partialResultReady: true,
+  };
 
   await pi.emit("session_start", {}, firstContext);
   subscribedListeners[0]?.(event("first"));
@@ -2328,6 +2406,7 @@ test("runtime replaces and cleans up the parent help listener", async () => {
 
   await pi.emit("session_shutdown", {}, secondContext);
   subscribedListeners[1]?.(event("captured-shutdown"));
+  subscribedListeners[1]?.(failedEvent);
 
   assert.equal(cleanups, 2);
   assert.equal(pi.sendAttempts, 2);

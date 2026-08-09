@@ -168,7 +168,7 @@ subagent_wait({ ids: ["job-1", "job-3"], until: "all", timeoutMs: 60_000 })
 
 `subagent_wait` accepts one to eight job IDs. `until` is `any` or `all` (default `all`); `timeoutMs` is 100–300000 (default 60000). It is an event-driven pause for jobs expected to finish when no useful parent work can proceed. The parent cannot answer concurrently while it waits, so each call lasts at most 5 minutes. It returns as soon as the requested condition is satisfied; the timeout is only an upper bound. A timeout returns current states without cancelling work; do not immediately wait again—continue other work or return control. Aborting the parent turn does not cancel subagents.
 
-Do not confuse a failed generation with a failed session. An `open` session with a failed generation can receive a later `follow_up` and retains child context. A session becomes `failed` after child loss, an open failure, or failed cleanup; it rejects `subagent_send`, never restarts automatically, and may retain a ready partial result for collection. Once its child is confirmed dead, `close` may be unnecessary or rejected.
+Do not confuse a failed generation with a failed session. An `open` session with a failed generation can receive a later `follow_up` and retains child context. A session becomes `failed` after child loss, an open failure, or failed cleanup; it rejects `subagent_send`, never restarts automatically, and may retain a ready partial result for collection. An unexpected child exit adds one fixed, bounded notice to the parent model's next-turn context without starting a turn. Once its child is confirmed dead, `close` may be unnecessary or rejected.
 
 ### Limits and parent lifecycle
 

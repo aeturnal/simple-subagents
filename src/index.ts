@@ -7,28 +7,40 @@ import { registerSubagentsUi } from "./dashboard.js";
 import { sanitizeTerminalText } from "./job-status.js";
 import { truncateUtf8 } from "./output.js";
 import { PiRpcSessionRunner, type SessionRunner } from "./session-runner.js";
-import { SubagentManager } from "./subagent-manager.js";
+import { SubagentManager, type SubagentManagerEvent } from "./subagent-manager.js";
 import { registerSubagentTools, type ToolServices } from "./tools.js";
 import { REPORT_MAX_BYTES, type AgentProfile, type JobRequest, type SubagentReport } from "./types.js";
 
 const HELP_MESSAGE_TYPE = "simple-subagents-help";
+const SESSION_FAILURE_MESSAGE_TYPE = "simple-subagents-session-failed";
 const HELP_SESSION_ID_MAX_BYTES = 512;
+const SESSION_FAILURE_MESSAGE_MAX_BYTES = 1024;
 const HELP_DELIVERY_FAILURE = "Unable to deliver subagent help context.";
+const SESSION_FAILURE_DELIVERY_FAILURE = "Unable to deliver subagent failure context.";
 
 const safeSessionId = (sessionId: string): string => {
   const sanitized = sanitizeTerminalText(sessionId).replace(/\s+/gu, " ").trim();
   return truncateUtf8(sanitized, HELP_SESSION_ID_MAX_BYTES).text || "unknown";
 };
 
+const safeGeneration = (generation: number): string =>
+  Number.isSafeInteger(generation) && generation >= 0 ? String(generation) : "unknown";
+
 const formatHelpMessage = (report: SubagentReport): { sessionId: string; content: string } => {
   const sessionId = safeSessionId(report.sessionId);
-  const generation = Number.isSafeInteger(report.generation) && report.generation >= 0
-    ? String(report.generation)
-    : "unknown";
+  const generation = safeGeneration(report.generation);
   const prefix = `Subagent help request\nSession: ${sessionId}\nGeneration: ${generation}\n\n`;
   const helpBudget = Math.max(0, REPORT_MAX_BYTES - Buffer.byteLength(prefix, "utf8"));
   const help = truncateUtf8(sanitizeTerminalText(report.message), helpBudget).text;
   return { sessionId, content: `${prefix}${help}` };
+};
+
+const formatSessionFailureMessage = (
+  event: Extract<SubagentManagerEvent, { type: "session_failed" }>,
+): { sessionId: string; content: string } => {
+  const sessionId = safeSessionId(event.sessionId);
+  const content = `Subagent session exited unexpectedly.\nSession: ${sessionId}\nGeneration: ${safeGeneration(event.generation)}\nPartial result ready: ${event.partialResultReady === true ? "yes" : "no"}.`;
+  return { sessionId, content: truncateUtf8(content, SESSION_FAILURE_MESSAGE_MAX_BYTES).text };
 };
 
 export interface ExtensionDependencies {
@@ -72,15 +84,10 @@ export function createSimpleSubagentsExtension(dependencies: ExtensionDependenci
       if (typeof manager.subscribeEvents !== "function") return;
       const listenerToken = {};
       const seenReports = new Map<string, Set<string>>();
+      const seenFailedSessions = new Set<string>();
       activeHelpListener = listenerToken;
       const unsubscribe = manager.subscribeEvents((event) => {
-        if (activeHelpListener !== listenerToken || event.type !== "report_added" || event.report.kind !== "help_request") return;
-        const reportIds = seenReports.get(event.report.sessionId) ?? new Set<string>();
-        if (reportIds.has(event.report.reportId)) return;
-        reportIds.add(event.report.reportId);
-        seenReports.set(event.report.sessionId, reportIds);
-
-        const help = formatHelpMessage(event.report);
+        if (activeHelpListener !== listenerToken) return;
         const notify = (message: string): void => {
           if (!ctx.hasUI) return;
           try {
@@ -88,17 +95,44 @@ export function createSimpleSubagentsExtension(dependencies: ExtensionDependenci
           } catch {}
         };
 
+        if (event.type === "report_added") {
+          if (event.report.kind !== "help_request") return;
+          const reportIds = seenReports.get(event.report.sessionId) ?? new Set<string>();
+          if (reportIds.has(event.report.reportId)) return;
+          reportIds.add(event.report.reportId);
+          seenReports.set(event.report.sessionId, reportIds);
+
+          const help = formatHelpMessage(event.report);
+          try {
+            pi.sendMessage({
+              customType: HELP_MESSAGE_TYPE,
+              content: help.content,
+              display: true,
+            }, { deliverAs: "nextTurn" });
+          } catch {
+            notify(HELP_DELIVERY_FAILURE);
+            return;
+          }
+          notify(`Subagent ${help.sessionId} requested help.`);
+          return;
+        }
+
+        if (event.type !== "session_failed") return;
+        const failure = formatSessionFailureMessage(event);
+        const failureKey = `${failure.sessionId}:${safeGeneration(event.generation)}`;
+        if (seenFailedSessions.has(failureKey)) return;
+        seenFailedSessions.add(failureKey);
         try {
           pi.sendMessage({
-            customType: HELP_MESSAGE_TYPE,
-            content: help.content,
+            customType: SESSION_FAILURE_MESSAGE_TYPE,
+            content: failure.content,
             display: true,
           }, { deliverAs: "nextTurn" });
         } catch {
-          notify(HELP_DELIVERY_FAILURE);
+          notify(SESSION_FAILURE_DELIVERY_FAILURE);
           return;
         }
-        notify(`Subagent ${help.sessionId} requested help.`);
+        notify(`Subagent ${failure.sessionId} exited unexpectedly.`);
       });
       cleanupHelpListener = () => {
         if (activeHelpListener === listenerToken) activeHelpListener = undefined;

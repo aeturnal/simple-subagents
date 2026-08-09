@@ -1929,6 +1929,72 @@ test("child failure from a rejected closed promise releases capacity without an 
   assert.deepEqual(runner.sessions[4]?.prompts, ["Task 5"]);
 });
 
+test("unexpected child loss emits one bounded session_failed event without private child data", async () => {
+  const runner = new ControlledSessionRunner();
+  const manager = new SubagentManager({ runner, now: () => 100 });
+  const events: unknown[] = [];
+  manager.subscribeEvents((event) => events.push(event));
+
+  await manager.enqueue(requests(1), profiles, defaults);
+  const child = runner.sessions[0];
+  assert.ok(child);
+  child.emit({ type: "output", text: "PRIVATE_OUTPUT" });
+  child.exit({ exitCode: 1, expected: false, error: "PRIVATE_EXIT_ERROR", stderr: "PRIVATE_STDERR" });
+  child.exit({ exitCode: 1, expected: false, error: "PRIVATE_LATE_EXIT", stderr: "PRIVATE_LATE_STDERR" });
+  await flush();
+
+  assert.deepEqual(events, [{
+    type: "session_failed",
+    sessionId: "job-1",
+    generation: 1,
+    reason: "unexpected_child_exit",
+    partialResultReady: true,
+  }]);
+  assert.doesNotMatch(JSON.stringify(events), /PRIVATE_OUTPUT|PRIVATE_EXIT_ERROR|PRIVATE_STDERR|PRIVATE_LATE_EXIT|PRIVATE_LATE_STDERR/u);
+});
+
+test("session_failed events exclude prompt failures, cancellation settlement, explicit close, and open failure", async () => {
+  const promptRunner = new PromptFailingRunner([0]);
+  const promptManager = new SubagentManager({ runner: promptRunner });
+  const promptEvents: unknown[] = [];
+  promptManager.subscribeEvents((event) => promptEvents.push(event));
+  await promptManager.enqueue(requests(1), profiles, defaults);
+  await flush();
+  await promptManager.close("job-1");
+  assert.deepEqual(promptEvents, []);
+
+  const rejectedCloseRunner = new ControlledSessionRunner({ closeRejects: new Error("PRIVATE_CLOSE_FAILURE") });
+  const rejectedCloseManager = new SubagentManager({ runner: rejectedCloseRunner });
+  const rejectedCloseEvents: unknown[] = [];
+  rejectedCloseManager.subscribeEvents((event) => rejectedCloseEvents.push(event));
+  await rejectedCloseManager.enqueue(requests(1), profiles, defaults);
+  await assert.rejects(rejectedCloseManager.close("job-1"), /PRIVATE_CLOSE_FAILURE/);
+  rejectedCloseRunner.sessions[0]?.exit({ exitCode: 1, expected: false, error: "PRIVATE_LATE_CLOSE", stderr: "PRIVATE_STDERR" });
+  await flush();
+  assert.deepEqual(rejectedCloseEvents, []);
+
+  const cancelRunner = new ControlledSessionRunner();
+  const cancelManager = new SubagentManager({ runner: cancelRunner });
+  const cancelEvents: unknown[] = [];
+  cancelManager.subscribeEvents((event) => cancelEvents.push(event));
+  await cancelManager.enqueue(requests(1), profiles, defaults);
+  await cancelManager.cancel("job-1");
+  cancelRunner.sessions[0]?.emit({
+    type: "settled",
+    result: { output: "cancelled", stderr: "", usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0, turns: 1 }, malformedEventCount: 0 },
+  });
+  await flush();
+  assert.deepEqual(cancelEvents, []);
+
+  const openRunner = new ControlledSessionRunner();
+  openRunner.failNextOpen(new Error("PRIVATE_OPEN_FAILURE"));
+  const openManager = new SubagentManager({ runner: openRunner });
+  const openEvents: unknown[] = [];
+  openManager.subscribeEvents((event) => openEvents.push(event));
+  await openManager.enqueue(requests(1), profiles, defaults);
+  assert.deepEqual(openEvents, []);
+});
+
 test("progress inbox returns unread reports once without changing work state", async () => {
   const runner = new ControlledSessionRunner();
   const manager = new SubagentManager({ runner, now: () => 100 });

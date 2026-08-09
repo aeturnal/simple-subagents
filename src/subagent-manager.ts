@@ -18,6 +18,7 @@ import {
 
 const MAX_OPEN_SESSIONS = 8;
 const SAFE_TOOL_ACTIVITY = /^(Started|Updated|Completed) (read|grep|find|ls|bash|edit|write|subagent_report|tool)$/u;
+const SESSION_FAILURE_ID_MAX_BYTES = 512;
 
 const stripActivityControls = (text: string): string => {
   let safe = "";
@@ -54,6 +55,9 @@ const stripActivityControls = (text: string): string => {
   return safe.replace(/\s+/gu, " ").trim();
 };
 
+const safeFailureSessionId = (id: string): string =>
+  truncateUtf8(stripActivityControls(id), SESSION_FAILURE_ID_MAX_BYTES).text || "unknown";
+
 const safeActivity = (event: Extract<SessionEvent, { type: "progress" }>): SubagentActivity => {
   const text = stripActivityControls(truncateUtf8(event.text, STATUS_ACTIVITY_MAX_BYTES).text);
   if (text === "Model reasoning") return { type: "model", text, timestamp: event.timestamp };
@@ -79,6 +83,7 @@ interface InternalSession {
   rejectClose?: (error: unknown) => void;
   closeStarted?: boolean;
   reportIds: Set<string>;
+  sessionFailureEmitted: boolean;
 }
 
 export interface SubagentGenerationSnapshot extends Omit<SubagentGeneration, "result"> {}
@@ -90,7 +95,15 @@ export interface SubagentSessionSnapshot extends Omit<SubagentSession, "generati
   cancellable: boolean;
 }
 
-export type SubagentManagerEvent = { type: "report_added"; report: SubagentReport };
+export type SubagentManagerEvent =
+  | { type: "report_added"; report: SubagentReport }
+  | {
+    type: "session_failed";
+    sessionId: string;
+    generation: number;
+    reason: "unexpected_child_exit";
+    partialResultReady: boolean;
+  };
 
 export type WaitUntil = "any" | "all";
 export type WaitOutcome = "completed" | "timed_out" | "aborted";
@@ -204,6 +217,7 @@ export class SubagentManager {
         launchOptions: structuredClone(launchOptions),
         childPotentiallyLive: true,
         reportIds: new Set(),
+        sessionFailureEmitted: false,
       };
       this.sessions.set(session.id, entry);
       return entry;
@@ -877,9 +891,23 @@ export class SubagentManager {
         : truncateUtf8(generation.result.model, CAPTURED_TEXT_MAX_BYTES).text;
     }
 
+    this.emitSessionFailed(entry);
     this.releaseActiveSlot(entry);
     this.pump();
     this.notify();
+  }
+
+  private emitSessionFailed(entry: InternalSession): void {
+    if (entry.sessionFailureEmitted) return;
+    entry.sessionFailureEmitted = true;
+    const generation = entry.session.generation.number;
+    this.emitEvent({
+      type: "session_failed",
+      sessionId: safeFailureSessionId(entry.session.id),
+      generation: Number.isSafeInteger(generation) && generation >= 0 ? generation : 0,
+      reason: "unexpected_child_exit",
+      partialResultReady: entry.session.generation.resultState === "ready",
+    });
   }
 
   private clearQueuedWorkForClose(entry: InternalSession): void {
