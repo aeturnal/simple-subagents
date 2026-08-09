@@ -27,6 +27,7 @@ const SESSION_READINESS_TIMEOUT_MS = 10_000;
 const SESSION_CLOSE_GRACE_MS = 5_000;
 const CHILD_SHUTDOWN_COMMAND = "simple-subagent-shutdown";
 const SESSION_STDIN_FAILURE_MESSAGE = "Child Pi RPC stdin failed";
+const SESSION_CHANNEL_FAILURE_MESSAGE = "Child Pi RPC channel failed";
 /** Includes room for a 50 KiB assistant message, bounded diagnostic metadata, and its JSONL envelope. */
 const RPC_WIRE_RECORD_MAX_BYTES = 128 * 1024;
 const SAFE_TOOL_NAMES = new Set(["read", "grep", "find", "ls", "bash", "edit", "write", "subagent_report"]);
@@ -205,6 +206,15 @@ export class TrackedSessionOpenError extends Error {
 
   constructor(message: string, readonly processExit: Promise<void>) {
     super(message);
+  }
+}
+
+/** Internal signal to lifecycle owners that command acceptance is unknown and the child is terminating. */
+export class SessionChannelFailureError extends Error {
+  override readonly name = "SessionChannelFailureError";
+
+  constructor(kind: "command_timeout" | "stdin_failure") {
+    super(kind === "stdin_failure" ? SESSION_STDIN_FAILURE_MESSAGE : SESSION_CHANNEL_FAILURE_MESSAGE);
   }
 }
 
@@ -605,6 +615,7 @@ export class PiRpcSessionRunner implements SessionRunner {
     let closeAttemptSettled = false;
     let resourcesReleased = false;
     let stdinFailed = false;
+    let channelFailure: SessionChannelFailureError | undefined;
     let processError: ReturnType<typeof truncateUtf8> | undefined;
     let resolveClosed: (exit: SessionExit) => void = () => {};
     let resolveCloseAttempt: () => void = () => {};
@@ -621,9 +632,11 @@ export class PiRpcSessionRunner implements SessionRunner {
       const pendingCommands = this.pendingCommands.get(child);
       if (!pendingCommands) return;
       this.pendingCommands.delete(child);
-      for (const pending of pendingCommands.values()) {
-        this.clearTimer(pending.timer);
-        pending.reject(error);
+      const pending = [...pendingCommands.values()];
+      pendingCommands.clear();
+      for (const command of pending) {
+        this.clearTimer(command.timer);
+        command.reject(error);
       }
     };
     const releaseSessionResources = (error: Error, discardData: boolean) => {
@@ -703,6 +716,7 @@ export class PiRpcSessionRunner implements SessionRunner {
       if (exited) return;
       exited = true;
       clearCloseTimer();
+      child.stdin.removeListener("error", onLateStdinError);
       finishStderr();
       const capturedStderr = getStderrCapture();
       const expected = closePromise !== undefined && !stdinFailed;
@@ -730,13 +744,19 @@ export class PiRpcSessionRunner implements SessionRunner {
       // Retain a bounded diagnostic, but only close confirms process exit.
       processError ??= truncateUtf8(error.message, CAPTURED_TEXT_MAX_BYTES);
     };
-    const onStdinFailure = () => {
-      if (exited || stdinFailed || closePromise) return;
+    const failChannel = (error: SessionChannelFailureError) => {
+      if (exited || channelFailure) return;
+      channelFailure = error;
       stdinFailed = true;
-      const error = new Error(SESSION_STDIN_FAILURE_MESSAGE);
-      processError = truncateUtf8(SESSION_STDIN_FAILURE_MESSAGE, CAPTURED_TEXT_MAX_BYTES);
-      rejectPendingCommands(error);
+      processError = truncateUtf8(error.message, CAPTURED_TEXT_MAX_BYTES);
+      clearCloseTimer();
+      releaseSessionResources(error, true);
+      child.stdin.on("error", onLateStdinError);
       void this.terminateTrackedProcess(child);
+    };
+    const onStdinFailure = () => {
+      if (closePromise) return;
+      failChannel(new SessionChannelFailureError("stdin_failure"));
     };
     const sendKill = () => {
       if (exited) return;
@@ -758,6 +778,7 @@ export class PiRpcSessionRunner implements SessionRunner {
         resolveCloseAttempt = resolve;
         rejectCloseAttempt = reject;
       });
+      if (channelFailure) return closePromise;
       this.writeSessionInput(child, `${JSON.stringify({
         id: `prompt-${++nextCommandId}`,
         type: "prompt",
@@ -770,10 +791,14 @@ export class PiRpcSessionRunner implements SessionRunner {
     setStdinFailureHandler(onStdinFailure);
     child.on("close", onClose);
     child.on("error", onError);
+    const send = (command: ChildCommand, message?: string, startsNewGeneration?: boolean): Promise<void> =>
+      channelFailure
+        ? Promise.reject(channelFailure)
+        : this.sendCommand(child, command, onStdinFailure, failChannel, message, startsNewGeneration);
     return {
-      prompt: (message, startsNewGeneration = true) => this.sendCommand(child, "prompt", onStdinFailure, message, startsNewGeneration),
-      steer: (message) => this.sendCommand(child, "steer", onStdinFailure, message),
-      abort: () => this.sendCommand(child, "abort", onStdinFailure),
+      prompt: (message, startsNewGeneration = true) => send("prompt", message, startsNewGeneration),
+      steer: (message) => send("steer", message),
+      abort: () => send("abort"),
       close,
       subscribe: (listener) => {
         const subscribers = this.subscribers.get(child);
@@ -984,6 +1009,7 @@ export class PiRpcSessionRunner implements SessionRunner {
     child: SpawnedSessionProcess,
     command: ChildCommand,
     onStdinFailure: () => void,
+    onChannelFailure: (error: SessionChannelFailureError) => void,
     message?: string,
     startsNewGeneration?: boolean,
   ): Promise<void> {
@@ -993,8 +1019,8 @@ export class PiRpcSessionRunner implements SessionRunner {
     const commands = pendingCommands;
     return new Promise<void>((resolve, reject) => {
       const timer = this.setTimer(() => {
-        if (!commands.delete(id)) return;
-        reject(new Error(`Timed out waiting for child Pi RPC ${command} response`));
+        if (!commands.has(id)) return;
+        onChannelFailure(new SessionChannelFailureError("command_timeout"));
       }, SESSION_READINESS_TIMEOUT_MS);
       commands.set(id, { command, startsNewGeneration, timer, resolve, reject });
       this.writeSessionInput(

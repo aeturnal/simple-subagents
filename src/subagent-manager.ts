@@ -5,6 +5,7 @@ import {
   BoundedReportIds,
   normalizeReportId,
   reportRecordBytes,
+  SessionChannelFailureError,
   TrackedSessionOpenError,
   type RunningSubagentSession,
   type SessionEvent,
@@ -145,6 +146,7 @@ interface InternalSession {
   closeStarted?: boolean;
   reportIds: BoundedReportIds;
   sessionFailureEmitted: boolean;
+  channelFailed?: boolean;
 }
 
 export interface SubagentGenerationSnapshot extends Omit<SubagentGeneration, "result"> {}
@@ -450,7 +452,11 @@ export class SubagentManager {
       generation.state = "cancelling";
       this.notify();
       const cancellation = entry.running.abort().catch((error: unknown) => {
-        // SessionRunner rejects pending commands before resolving closed on child exit.
+        // A fatal channel failure leaves command acceptance unknown until child exit confirms it.
+        if (error instanceof SessionChannelFailureError) {
+          this.retainFatalChannelFailure(entry, error);
+          throw error;
+        }
         queueMicrotask(() => {
           if (entry.session.state !== "open" || entry.session.generation.state !== "cancelling") return;
           entry.session.generation.state = "running";
@@ -673,7 +679,12 @@ export class SubagentManager {
       throw new Error(`Session ${id} is not running; use follow_up instead`);
     }
     if (!entry.running) throw new Error(`Session ${id} has no running child`);
-    await entry.running.steer(message);
+    try {
+      await entry.running.steer(message);
+    } catch (error) {
+      if (error instanceof SessionChannelFailureError) this.retainFatalChannelFailure(entry, error);
+      throw error;
+    }
   }
 
   private async open(entry: InternalSession, defaults: LaunchDefaults & { cwd: string }): Promise<void> {
@@ -791,6 +802,10 @@ export class SubagentManager {
         this.notify();
       }
     } catch (error) {
+      if (error instanceof SessionChannelFailureError) {
+        this.retainFatalChannelFailure(entry, error);
+        return;
+      }
       queueMicrotask(() => {
         if (session.state !== "open" || session.generation !== generation || generation.state !== "running" || !this.releaseActiveSlot(entry)) return;
         if (resumingHelp) {
@@ -812,6 +827,7 @@ export class SubagentManager {
   }
 
   private handleEvent(entry: InternalSession, event: SessionEvent): void {
+    if (entry.channelFailed) return;
     if (entry.session.state !== "open" || (entry.session.generation.state !== "running" && entry.session.generation.state !== "cancelling")) return;
 
     if (event.type === "report") {
@@ -930,6 +946,13 @@ export class SubagentManager {
       cost: baseline.cost + promptUsage.cost,
       turns: baseline.turns + promptUsage.turns,
     };
+  }
+
+  private retainFatalChannelFailure(entry: InternalSession, error: SessionChannelFailureError): void {
+    if (entry.session.state !== "open" || entry.channelFailed) return;
+    entry.channelFailed = true;
+    entry.session.errorMessage = this.normalizeFailure(error).text;
+    this.notify();
   }
 
   private normalizeFailure(error: unknown, launchProfile?: AgentProfile): ReturnType<typeof truncateUtf8> {

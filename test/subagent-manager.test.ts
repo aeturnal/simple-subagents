@@ -5,7 +5,13 @@ import { projectJobStatus } from "../src/job-status.js";
 import { SubagentManager } from "../src/subagent-manager.js";
 import { CAPTURED_TEXT_MAX_BYTES, truncateUtf8 } from "../src/output.js";
 import { ControlledSession, ControlledSessionRunner } from "./helpers/controlled-session.ts";
-import { PiRpcSessionRunner, TrackedSessionOpenError, type SessionOpenOptions, type SessionRunner } from "../src/session-runner.ts";
+import {
+  PiRpcSessionRunner,
+  SessionChannelFailureError,
+  TrackedSessionOpenError,
+  type SessionOpenOptions,
+  type SessionRunner,
+} from "../src/session-runner.ts";
 import {
   REPORT_DEDUPE_MAX_BYTES,
   REPORT_DEDUPE_MAX_ITEMS,
@@ -838,6 +844,116 @@ test("pending prompt rejection yields to an unexpected close before scheduling i
   assert.deepEqual(runner.sessions[0]?.prompts, ["Task 1"]);
 });
 
+test("silent RPC prompt timeout keeps the fifth generation queued until the child actually exits", async () => {
+  class RpcChild extends EventEmitter {
+    readonly stdout = new EventEmitter();
+    readonly stderr = new EventEmitter();
+    readonly writes: string[] = [];
+    readonly stdin: EventEmitter & { write(data: string, callback?: (error?: Error | null) => void): boolean };
+
+    constructor(readonly pid: number, private readonly silentPrompt: boolean) {
+      super();
+      this.stdin = Object.assign(new EventEmitter(), {
+        write: (data: string): boolean => {
+          this.writes.push(data);
+          const command = JSON.parse(data) as { id: string; type: string; message?: string };
+          if (command.type === "get_state" || (command.type === "prompt" && !this.silentPrompt)) {
+            queueMicrotask(() => this.stdout.emit("data", Buffer.from(`${JSON.stringify({
+              id: command.id,
+              type: "response",
+              command: command.type,
+              success: true,
+            })}\n`)));
+          }
+          return true;
+        },
+      });
+    }
+
+    kill(_signal: NodeJS.Signals): boolean {
+      return true;
+    }
+
+    close(code: number | null, signal?: NodeJS.Signals): void {
+      this.emit("close", code, signal);
+    }
+  }
+
+  const children = Array.from({ length: 5 }, (_, index) => new RpcChild(index + 1, index === 0));
+  const timers: Array<{ callback: () => void; delay: number; cleared: boolean }> = [];
+  const treeSignals: Array<{ target: number; signal: NodeJS.Signals }> = [];
+  let childIndex = 0;
+  const runner = new PiRpcSessionRunner({
+    platform: "linux",
+    spawnProcess: () => children[childIndex++]!,
+    signalProcessTree(target, signal) {
+      treeSignals.push({ target, signal });
+      return true;
+    },
+    setTimer(callback, delay) {
+      const timer = { callback, delay, cleared: false };
+      timers.push(timer);
+      return timer;
+    },
+    clearTimer(timer) {
+      (timer as { cleared: boolean }).cleared = true;
+    },
+  });
+  const manager = new SubagentManager({ runner, now: () => 100 });
+  const publicProfile = { ...profile, systemPrompt: "" };
+
+  await manager.enqueue(requests(5), new Map([[publicProfile.name, publicProfile]]), defaults);
+  await flush();
+  const first = children[0]!;
+  const fifth = children[4]!;
+  const firstPrompt = first.writes.map((write) => JSON.parse(write) as { id: string; type: string })
+    .find((command) => command.type === "prompt");
+  assert.ok(firstPrompt);
+  assert.equal(fifth.writes.filter((write) => (JSON.parse(write) as { type: string }).type === "prompt").length, 0);
+
+  const promptTimeout = timers.find((timer) => !timer.cleared && timer.delay === 10_000);
+  assert.ok(promptTimeout);
+  promptTimeout.callback();
+  await flush();
+
+  assert.deepEqual(treeSignals, [{ target: -1, signal: "SIGTERM" }]);
+  assert.equal(manager.get("job-1")?.generation.state, "running");
+  assert.equal(manager.get("job-1")?.generation.resultState, "none");
+  assert.equal(fifth.writes.filter((write) => (JSON.parse(write) as { type: string }).type === "prompt").length, 0);
+
+  first.stdout.emit("data", Buffer.from(`${JSON.stringify({
+    id: firstPrompt.id,
+    type: "response",
+    command: "prompt",
+    success: true,
+  })}\n${JSON.stringify({
+    type: "message_update",
+    assistantMessageEvent: { type: "text_delta", delta: "late output" },
+  })}\n${JSON.stringify({ type: "agent_settled" })}\n`));
+  await flush();
+
+  assert.equal(manager.get("job-1")?.generation.state, "running");
+  assert.equal(manager.get("job-1")?.generation.resultState, "none");
+  assert.equal(fifth.writes.filter((write) => (JSON.parse(write) as { type: string }).type === "prompt").length, 0);
+
+  first.close(null, "SIGTERM");
+  await flush();
+
+  assert.equal(manager.get("job-1")?.state, "failed");
+  assert.equal(manager.collect("job-1").generation.result?.output, "");
+  assert.deepEqual(
+    fifth.writes
+      .map((write) => JSON.parse(write) as { type: string; message?: string })
+      .filter((command) => command.type === "prompt")
+      .map((command) => command.message),
+    ["Task 5"],
+  );
+
+  for (const child of children.slice(1)) child.close(1);
+  await flush();
+  assert.ok(timers.every((timer) => timer.cleared));
+});
+
 test("prompt rejections keep eight opened sessions at capacity", async () => {
   const runner = new PromptFailingRunner(Array.from({ length: 8 }, (_, index) => index));
   const manager = new SubagentManager({ runner, now: () => 100 });
@@ -1029,6 +1145,48 @@ test("unexpected child exit during a pending abort rejects cancellation and fail
 
   assert.deepEqual(fifth.prompts, ["Task 5"]);
   assert.deepEqual(sixth.prompts, []);
+});
+
+test("fatal abort channel failure keeps cancelling work active until confirmed close", async () => {
+  const runner = new ControlledSessionRunner({ deferOpens: true });
+  const manager = new SubagentManager({ runner, now: () => 100 });
+
+  const enqueued = manager.enqueue(requests(5), profiles, defaults);
+  for (let index = 0; index < 5; index += 1) runner.resolveOpen(index);
+  await enqueued;
+  const first = runner.sessions.find((session) => session.prompts[0] === "Task 1");
+  const fifth = runner.sessions.find((session) => session.prompts.length === 0);
+  assert.ok(first && fifth);
+  first.abort = async () => {
+    first.abortCalls += 1;
+    throw new SessionChannelFailureError("command_timeout");
+  };
+
+  await assert.rejects(manager.cancel("job-1"), (error: unknown) =>
+    error instanceof SessionChannelFailureError,
+  );
+  assert.equal(manager.get("job-1")?.generation.state, "cancelling");
+  assert.equal(manager.get("job-1")?.errorMessage, "Child Pi RPC channel failed");
+  assert.deepEqual(fifth.prompts, []);
+
+  first.emit({
+    type: "settled",
+    result: {
+      output: "late cancellation result",
+      stderr: "",
+      usage: { input: 1, output: 1, cacheRead: 1, cacheWrite: 1, cost: 1, turns: 1 },
+      malformedEventCount: 0,
+    },
+  });
+  await flush();
+  assert.equal(manager.get("job-1")?.generation.state, "cancelling");
+  assert.equal(manager.get("job-1")?.generation.resultState, "none");
+  assert.deepEqual(fifth.prompts, []);
+
+  first.exit({ exitCode: 1, expected: false, error: "Child Pi RPC channel failed", stderr: "" });
+  await flush();
+  assert.equal(manager.get("job-1")?.state, "failed");
+  assert.deepEqual(fifth.prompts, ["Task 5"]);
 });
 
 test("cancel rolls back running work when the child rejects abort with a safe diagnostic", async () => {

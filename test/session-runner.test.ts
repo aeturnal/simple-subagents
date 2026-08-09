@@ -937,24 +937,118 @@ test("expected exit retains bounded stderr truncation metadata", async () => {
   assert.deepEqual(exit.stderrTruncation, { originalBytes: 60 * 1024, keptBytes: 50 * 1024 });
 });
 
-test("prompt rejects when its response times out", async () => {
+for (const timedOutCommand of ["prompt", "steer", "abort"] as const) {
+  test(`${timedOutCommand} timeout fails the channel, terminates the process tree, and retains exit observation`, async () => {
+    const child = new FakeChildProcess();
+    child.pid = 321;
+    const timers: Array<{ callback: () => void; delay: number; cleared: boolean }> = [];
+    const treeSignals: Array<{ target: number; signal: NodeJS.Signals }> = [];
+    const session = await openReadySession(child, {
+      platform: "linux",
+      signalProcessTree(target, signal) {
+        treeSignals.push({ target, signal });
+        return true;
+      },
+      setTimer(callback, delay) {
+        const timer = { callback, delay, cleared: false };
+        timers.push(timer);
+        return timer;
+      },
+      clearTimer(timer) {
+        (timer as { cleared: boolean }).cleared = true;
+      },
+    });
+    const events: unknown[] = [];
+    session.subscribe((event) => events.push(event));
+
+    let rejectionCount = 0;
+    const operation = timedOutCommand === "prompt"
+      ? session.prompt("Review this change")
+      : timedOutCommand === "steer"
+        ? session.steer("Focus here")
+        : session.abort();
+    void operation.catch(() => { rejectionCount += 1; });
+    const command = JSON.parse(child.stdin.writes[1] ?? "") as { id: string };
+    const timeout = timers.find((timer) => !timer.cleared && timer.delay === 10_000);
+    assert.ok(timeout);
+    timeout.callback();
+
+    await assert.rejects(operation, (error: unknown) => {
+      assert.ok(error instanceof Error);
+      assert.equal(error.name, "SessionChannelFailureError");
+      assert.equal(error.message, "Child Pi RPC channel failed");
+      return true;
+    });
+    assert.equal(rejectionCount, 1);
+    assert.deepEqual(treeSignals, [{ target: -321, signal: "SIGTERM" }]);
+
+    child.stdout.emit("data", Buffer.from(`${JSON.stringify({
+      id: command.id,
+      type: "response",
+      command: timedOutCommand,
+      success: true,
+    })}\n${JSON.stringify({
+      type: "message_update",
+      assistantMessageEvent: { type: "text_delta", delta: "late output" },
+    })}\n${JSON.stringify({ type: "agent_settled" })}\n`));
+    await Promise.resolve();
+    assert.equal(rejectionCount, 1);
+    assert.deepEqual(events, []);
+
+    let observedExit = false;
+    void session.closed.then(() => { observedExit = true; });
+    await Promise.resolve();
+    assert.equal(observedExit, false);
+    child.close(null, "SIGTERM");
+    assert.deepEqual(await session.closed, {
+      exitCode: 1,
+      signal: "SIGTERM",
+      expected: false,
+      error: "Child Pi RPC channel failed",
+      stderr: "",
+    });
+    assert.ok(timers.every((timer) => timer.cleared));
+    assertSessionListenerCounts(child, 0);
+  });
+}
+
+test("one command timeout rejects every pending command once with the same typed channel failure", async () => {
   const child = new FakeChildProcess();
-  const timers: Array<{ callback: () => void; delay: number }> = [];
+  const timers: Array<{ callback: () => void; delay: number; cleared: boolean }> = [];
   const session = await openReadySession(child, {
     setTimer(callback, delay) {
-      const timer = { callback, delay };
+      const timer = { callback, delay, cleared: false };
       timers.push(timer);
       return timer;
     },
-    clearTimer() {},
+    clearTimer(timer) {
+      (timer as { cleared: boolean }).cleared = true;
+    },
   });
+  const operations = [
+    session.prompt("Review this change"),
+    session.steer("Focus here"),
+    session.abort(),
+  ];
+  const errors: unknown[] = [];
+  for (const operation of operations) void operation.catch((error: unknown) => errors.push(error));
 
-  const acceptance = session.prompt("Review this change");
-  const timeout = timers.at(-1);
+  const timeout = timers.find((timer) => !timer.cleared && timer.delay === 10_000);
   assert.ok(timeout);
   timeout.callback();
+  await Promise.resolve();
 
-  await assert.rejects(acceptance, /Timed out waiting for child Pi RPC prompt response/u);
+  assert.equal(errors.length, 3);
+  assert.ok(errors.every((error) => error instanceof Error
+    && error.name === "SessionChannelFailureError"
+    && error.message === "Child Pi RPC channel failed"));
+  const commandTimers = timers.filter((timer) => timer.delay === 10_000);
+  assert.ok(commandTimers.every((timer) => timer.cleared));
+  for (const timer of commandTimers) timer.callback();
+  await Promise.resolve();
+  assert.equal(errors.length, 3);
+  child.close(1);
+  await session.closed;
 });
 
 const closeTimers = (): {
