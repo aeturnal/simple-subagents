@@ -104,8 +104,8 @@ export class SubagentManager {
   close(id: string): Promise<SubagentSessionSnapshot> {
     const entry = this.sessions.get(id);
     if (!entry) return Promise.reject(new Error(`Unknown subagent session: ${id}`));
-    if (entry.closePromise) return entry.closePromise;
     if (entry.session.state === "closed") return Promise.resolve(this.snapshot(entry));
+    if (entry.closePromise) return entry.closePromise;
     if (entry.session.state === "failed") return Promise.reject(new Error(`Session ${id} is failed and cannot be closed`));
 
     entry.closePromise = new Promise<SubagentSessionSnapshot>((resolve, reject) => {
@@ -365,10 +365,14 @@ export class SubagentManager {
       }
     }
 
-    void entry.running.close().then(
-      () => this.finishClose(entry),
-      (error: unknown) => this.failClose(entry, error),
-    );
+    try {
+      void entry.running.close().then(
+        () => this.finishClose(entry),
+        (error: unknown) => this.failClose(entry, error),
+      );
+    } catch (error) {
+      this.failClose(entry, error);
+    }
   }
 
   private finishClose(entry: InternalSession): void {

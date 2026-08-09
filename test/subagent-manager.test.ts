@@ -815,6 +815,41 @@ test("repeated explicit close calls share one close operation", async () => {
   assert.equal(runner.sessions[0]?.closeCalls, 1);
 });
 
+test("explicit close rejects when child close throws synchronously instead of leaving its promise pending", async () => {
+  const runner = new ControlledSessionRunner({ closeThrows: new Error("child close threw") });
+  const manager = new SubagentManager({ runner });
+
+  await manager.enqueue(requests(1), profiles, defaults);
+
+  await assert.rejects(manager.close("job-1"), /child close threw/);
+
+  assert.equal(manager.get("job-1")?.state, "closing");
+  assert.equal(manager.get("job-1")?.errorMessage, "child close threw");
+  assert.equal(runner.sessions[0]?.closeCalls, 1);
+});
+
+test("explicit close becomes idempotent after a rejected close later exits", async () => {
+  const runner = new ControlledSessionRunner({ closeRejects: new Error("child close rejected") });
+  const manager = new SubagentManager({ runner });
+
+  await manager.enqueue(requests(6), profiles, defaults);
+  const child = runner.sessions[0];
+  assert.ok(child);
+
+  await assert.rejects(manager.close("job-1"), /child close rejected/);
+  child.exit({ exitCode: 0, expected: true, stderr: "" });
+  await flush();
+
+  assert.equal(manager.get("job-1")?.state, "closed");
+  assert.deepEqual(runner.sessions[4]?.prompts, ["Task 5"]);
+
+  const closed = await manager.close("job-1");
+
+  assert.equal(closed.state, "closed");
+  assert.equal(child.closeCalls, 1);
+  assert.deepEqual(runner.sessions[5]?.prompts, []);
+});
+
 test("explicit close removes queued follow-up and ready work without prompting", async () => {
   const runner = new ControlledSessionRunner({ deferOpens: true });
   const manager = new SubagentManager({ runner });
