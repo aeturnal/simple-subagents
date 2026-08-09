@@ -304,7 +304,7 @@ test("cancel aborts running work once, retains its slot, and keeps the session o
   assert.deepEqual(fifth.prompts, ["Task 5"]);
 });
 
-test("cancelled child exit releases one active slot without settlement", async () => {
+test("unexpected child exit during cancellation fails work and releases one active slot", async () => {
   const runner = new ControlledSessionRunner();
   const manager = new SubagentManager({ runner, now: () => 100 });
 
@@ -323,7 +323,8 @@ test("cancelled child exit releases one active slot without settlement", async (
   first.exit({ exitCode: 1, expected: false, stderr: "" });
   await flush();
 
-  assert.equal(manager.get("job-1")?.generation.state, "cancelled");
+  assert.equal(manager.get("job-1")?.state, "failed");
+  assert.equal(manager.get("job-1")?.generation.state, "failed");
   assert.equal(manager.get("job-1")?.generation.finishedAt, 100);
   assert.deepEqual(fifth.prompts, ["Task 5"]);
   assert.deepEqual(sixth.prompts, []);
@@ -344,7 +345,7 @@ test("cancelled child exit releases one active slot without settlement", async (
   assert.deepEqual(sixth.prompts, []);
 });
 
-test("cancelled child exit wins over its pending abort rejection", async () => {
+test("unexpected child exit during a pending abort rejects cancellation and fails work", async () => {
   const runner = new ControlledSessionRunner({ rejectAbortOnExit: true });
   const manager = new SubagentManager({ runner, now: () => 100 });
 
@@ -366,7 +367,8 @@ test("cancelled child exit wins over its pending abort rejection", async () => {
   ]);
   await flush();
 
-  assert.equal(manager.get("job-1")?.generation.state, "cancelled");
+  assert.equal(manager.get("job-1")?.state, "failed");
+  assert.equal(manager.get("job-1")?.generation.state, "failed");
   assert.equal(manager.get("job-1")?.generation.finishedAt, 100);
   assert.deepEqual(fifth.prompts, ["Task 5"]);
   assert.deepEqual(sixth.prompts, []);
@@ -889,6 +891,121 @@ test("send rejects closing, closed, and failed sessions", async () => {
     entry.session.state = state;
     await assert.rejects(manager.send("job-1", "Continue"), new RegExp(state));
   }
+});
+
+test("child failure while opening bounds its error and releases open capacity", async () => {
+  const runner = new ControlledSessionRunner({ deferOpens: true });
+  const manager = new SubagentManager({ runner, now: () => 100 });
+  const opening = manager.enqueue(requests(1), profiles, defaults);
+  const error = new Error("x".repeat(CAPTURED_TEXT_MAX_BYTES + 10));
+
+  runner.rejectOpen(0, error);
+  const [failed] = await opening;
+  const replacements = manager.enqueue(requests(8), profiles, defaults);
+  for (let index = 1; index <= 8; index += 1) runner.resolveOpen(index);
+  await replacements;
+
+  assert.equal(failed?.state, "failed");
+  assert.equal(failed?.generation.state, "failed");
+  assert.equal(Buffer.byteLength(failed?.errorMessage ?? "", "utf8"), CAPTURED_TEXT_MAX_BYTES);
+  assert.equal(runner.openCalls.length, 9);
+});
+
+test("unexpected close during running work retains bounded partial output and releases capacity", async () => {
+  const runner = new ControlledSessionRunner();
+  const manager = new SubagentManager({ runner, now: () => 100 });
+  const error = "e".repeat(CAPTURED_TEXT_MAX_BYTES + 10);
+  const stderr = "s".repeat(CAPTURED_TEXT_MAX_BYTES + 10);
+
+  await manager.enqueue(requests(6), profiles, defaults);
+  await manager.send("job-1", "Do not run this follow-up");
+  const first = runner.sessions[0];
+  assert.ok(first);
+  first.emit({ type: "progress", text: "private reasoning", timestamp: 100 });
+  first.emit({ type: "output", text: "partial output", truncation: { originalBytes: 100, keptBytes: 14 } });
+  first.emit({
+    type: "telemetry",
+    usage: { input: 1, output: 2, cacheRead: 3, cacheWrite: 4, cost: 5, turns: 6 },
+    model: "openai/test",
+  });
+  first.exit({ exitCode: 1, expected: false, error, stderr });
+  await flush();
+
+  const failed = manager.get("job-1");
+  assert.equal(failed?.state, "failed");
+  assert.equal(failed?.generation.state, "failed");
+  assert.equal(failed?.generation.resultState, "ready");
+  assert.equal(failed?.errorMessage, truncateUtf8(error, CAPTURED_TEXT_MAX_BYTES).text);
+  assert.deepEqual(runner.sessions[4]?.prompts, ["Task 5"]);
+  assert.equal(runner.sessions[0]?.prompts.includes("Do not run this follow-up"), false);
+  assert.equal(JSON.stringify(failed).includes("private reasoning"), false);
+
+  const collected = manager.collect("job-1").generation.result;
+  assert.equal(collected?.output, "partial output");
+  assert.deepEqual(collected?.usage, { input: 1, output: 2, cacheRead: 3, cacheWrite: 4, cost: 5, turns: 6 });
+  assert.equal(collected?.model, "openai/test");
+  assert.deepEqual(collected?.outputTruncation, { originalBytes: 100, keptBytes: 14 });
+  assert.equal(Buffer.byteLength(collected?.stderr ?? "", "utf8"), CAPTURED_TEXT_MAX_BYTES);
+  assert.equal(Buffer.byteLength(collected?.errorMessage ?? "", "utf8"), CAPTURED_TEXT_MAX_BYTES);
+});
+
+test("unexpected close during cancellation fails the session instead of marking work cancelled", async () => {
+  const runner = new ControlledSessionRunner();
+  const manager = new SubagentManager({ runner, now: () => 100 });
+
+  await manager.enqueue(requests(6), profiles, defaults);
+  const first = runner.sessions[0];
+  assert.ok(first);
+  const cancellation = manager.cancel("job-1");
+  first.exit({ exitCode: 1, expected: false, error: "child lost", stderr: "" });
+  await cancellation;
+  await flush();
+
+  assert.equal(manager.get("job-1")?.state, "failed");
+  assert.equal(manager.get("job-1")?.generation.state, "failed");
+  assert.equal(manager.get("job-1")?.generation.resultState, "ready");
+  assert.deepEqual(runner.sessions[4]?.prompts, ["Task 5"]);
+});
+
+test("unexpected close while idle preserves its ready result and records failure metadata", async () => {
+  const runner = new ControlledSessionRunner();
+  const manager = new SubagentManager({ runner, now: () => 100 });
+
+  await manager.enqueue(requests(1), profiles, defaults);
+  runner.sessions[0]?.emit({
+    type: "settled",
+    result: {
+      output: "ready result",
+      stderr: "",
+      usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0, turns: 1 },
+      malformedEventCount: 0,
+    },
+  });
+  await flush();
+  runner.sessions[0]?.exit({ exitCode: 1, expected: false, error: "child lost while idle", stderr: "" });
+  await flush();
+
+  assert.equal(manager.get("job-1")?.state, "failed");
+  assert.equal(manager.get("job-1")?.generation.state, "completed");
+  assert.equal(manager.get("job-1")?.generation.resultState, "ready");
+  assert.equal(manager.get("job-1")?.errorMessage, "child lost while idle");
+  assert.equal(manager.collect("job-1").generation.result?.output, "ready result");
+});
+
+test("child failure from a rejected closed promise releases capacity without an unhandled rejection", async () => {
+  const runner = new ControlledSessionRunner();
+  const manager = new SubagentManager({ runner, now: () => 100 });
+
+  await manager.enqueue(requests(6), profiles, defaults);
+  runner.sessions[0]?.failClosed(new Error("closed promise rejected"));
+  await flush();
+
+  assert.equal(manager.get("job-1")?.state, "failed");
+  assert.equal(manager.get("job-1")?.generation.state, "failed");
+  assert.equal(manager.get("job-1")?.generation.resultState, "ready");
+  assert.equal(manager.get("job-1")?.errorMessage, "closed promise rejected");
+  assert.equal(manager.collect("job-1").generation.result?.errorMessage, "closed promise rejected");
+  assert.deepEqual(runner.sessions[4]?.prompts, ["Task 5"]);
 });
 
 test("snapshot APIs return independent structured clones", async () => {

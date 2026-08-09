@@ -1,6 +1,6 @@
 import { resolveLaunchOptions, type LaunchDefaults, type LaunchOptions } from "./launch-options.js";
 import { CAPTURED_TEXT_MAX_BYTES, truncateUtf8 } from "./output.js";
-import type { RunningSubagentSession, SessionEvent, SessionRunner } from "./session-runner.js";
+import type { RunningSubagentSession, SessionEvent, SessionExit, SessionResult, SessionRunner } from "./session-runner.js";
 import type { AgentProfile, JobRequest, SubagentGeneration, SubagentSession } from "./types.js";
 
 const MAX_OPEN_SESSIONS = 8;
@@ -12,6 +12,7 @@ interface InternalSession {
   queuedFollowUp?: string;
   generationPrompt?: string;
   resultPreview?: string;
+  partialResult?: SessionResult;
   cancellation?: Promise<void>;
   closePromise?: Promise<SubagentSessionSnapshot>;
   resolveClose?: (session: SubagentSessionSnapshot) => void;
@@ -141,7 +142,7 @@ export class SubagentManager {
         queueMicrotask(() => {
           if (entry.session.state !== "open" || entry.session.generation.state !== "cancelling") return;
           entry.session.generation.state = "running";
-          entry.session.errorMessage = error instanceof Error ? error.message : String(error);
+          entry.session.errorMessage = this.normalizeFailure(error).text;
           this.notify();
         });
         throw error;
@@ -244,8 +245,8 @@ export class SubagentManager {
         launchOptions: structuredClone(entry.launchOptions),
       });
       void entry.running.closed.then(
-        () => this.handleClosed(entry),
-        () => {},
+        (exit) => this.handleClosed(entry, exit),
+        (error: unknown) => this.handleClosedRejection(entry, error),
       );
       entry.running.subscribe((event) => this.handleEvent(entry, event));
       if (entry.session.state === "closing") {
@@ -258,7 +259,7 @@ export class SubagentManager {
       entry.session.state = "failed";
       entry.session.failedAt = this.now();
       entry.session.generation.state = "failed";
-      entry.session.errorMessage = error instanceof Error ? error.message : String(error);
+      entry.session.errorMessage = this.normalizeFailure(error).text;
       entry.rejectClose?.(error);
     }
     this.pump();
@@ -298,20 +299,38 @@ export class SubagentManager {
     entry.generationPrompt = undefined;
     session.generation.state = "running";
     session.generation.startedAt = this.now();
+    entry.partialResult = this.emptyPartialResult();
     this.notify();
     try {
       await running.prompt(prompt);
     } catch (error) {
       if (session.state === "closing" || !this.releaseActiveSlot(entry)) return;
       session.generation.state = "failed";
-      session.errorMessage = error instanceof Error ? error.message : String(error);
+      session.errorMessage = this.normalizeFailure(error).text;
       this.pump();
       this.notify();
     }
   }
 
   private handleEvent(entry: InternalSession, event: SessionEvent): void {
-    if (event.type !== "settled" || entry.session.state === "closing" || !this.releaseActiveSlot(entry)) return;
+    if (entry.session.state !== "open" || (entry.session.generation.state !== "running" && entry.session.generation.state !== "cancelling")) return;
+
+    if (event.type === "output") {
+      const output = truncateUtf8(event.text, CAPTURED_TEXT_MAX_BYTES);
+      const partial = entry.partialResult ?? this.emptyPartialResult();
+      partial.output = output.text;
+      partial.outputTruncation = output.truncation ?? event.truncation;
+      entry.partialResult = partial;
+      return;
+    }
+    if (event.type === "telemetry") {
+      const partial = entry.partialResult ?? this.emptyPartialResult();
+      partial.usage = structuredClone(event.usage);
+      partial.model = event.model === undefined ? undefined : truncateUtf8(event.model, CAPTURED_TEXT_MAX_BYTES).text;
+      entry.partialResult = partial;
+      return;
+    }
+    if (event.type !== "settled" || !this.releaseActiveSlot(entry)) return;
 
     entry.session.generation.result = structuredClone(event.result);
     entry.resultPreview = truncateUtf8(entry.session.generation.result.output, CAPTURED_TEXT_MAX_BYTES).text;
@@ -322,15 +341,81 @@ export class SubagentManager {
     this.notify();
   }
 
-  private handleClosed(entry: InternalSession): void {
+  private handleClosed(entry: InternalSession, exit: SessionExit): void {
     if (entry.session.state === "closing") {
       this.finishClose(entry);
       return;
     }
-    if (entry.session.generation.state !== "cancelling" || !this.releaseActiveSlot(entry)) return;
+    if (exit.expected) {
+      entry.session.state = "closing";
+      this.clearQueuedWorkForClose(entry);
+      this.finishClose(entry);
+      return;
+    }
+    this.failUnexpectedChild(entry, this.exitFailure(exit), exit);
+  }
 
-    entry.session.generation.state = "cancelled";
-    entry.session.generation.finishedAt = this.now();
+  private handleClosedRejection(entry: InternalSession, error: unknown): void {
+    if (entry.session.state === "closing") {
+      this.failClose(entry, error);
+      return;
+    }
+    this.failUnexpectedChild(entry, this.normalizeFailure(error));
+  }
+
+  private emptyPartialResult(): SessionResult {
+    return {
+      output: "",
+      stderr: "",
+      usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0, turns: 0 },
+      malformedEventCount: 0,
+    };
+  }
+
+  private normalizeFailure(error: unknown): ReturnType<typeof truncateUtf8> {
+    const message = error instanceof Error ? error.message : typeof error === "string" ? error : "Child session failed";
+    return truncateUtf8(message, CAPTURED_TEXT_MAX_BYTES);
+  }
+
+  private exitFailure(exit: SessionExit): ReturnType<typeof truncateUtf8> {
+    if (exit.error) return truncateUtf8(exit.error, CAPTURED_TEXT_MAX_BYTES);
+    const reason = exit.signal ? `Child session exited with signal ${exit.signal}` : `Child session exited with code ${exit.exitCode}`;
+    return truncateUtf8(reason, CAPTURED_TEXT_MAX_BYTES);
+  }
+
+  private failUnexpectedChild(
+    entry: InternalSession,
+    failure: ReturnType<typeof truncateUtf8>,
+    exit?: SessionExit,
+  ): void {
+    if (entry.session.state === "failed" || entry.session.state === "closed") return;
+
+    const { generation } = entry.session;
+    entry.session.state = "failed";
+    entry.session.failedAt = this.now();
+    entry.session.errorMessage = failure.text;
+    entry.queuedFollowUp = undefined;
+    entry.generationPrompt = undefined;
+    this.removeQueuedId(this.followUpQueue, entry.session.id);
+    this.removeQueuedId(this.readyQueue, entry.session.id);
+
+    if (generation.resultState === "none") {
+      generation.state = "failed";
+      generation.finishedAt = this.now();
+      const partial = entry.partialResult ?? this.emptyPartialResult();
+      const stderr = truncateUtf8(exit?.stderr ?? "", CAPTURED_TEXT_MAX_BYTES);
+      generation.result = {
+        ...partial,
+        stderr: stderr.text,
+        errorMessage: failure.text,
+        ...(failure.truncation ? { errorTruncation: failure.truncation } : {}),
+        ...(stderr.truncation ? { stderrTruncation: stderr.truncation } : {}),
+      };
+      generation.resultState = "ready";
+      entry.resultPreview = truncateUtf8(generation.result.output, CAPTURED_TEXT_MAX_BYTES).text;
+    }
+
+    this.releaseActiveSlot(entry);
     this.pump();
     this.notify();
   }
@@ -356,12 +441,12 @@ export class SubagentManager {
       try {
         void entry.running.abort().catch((error: unknown) => {
           if (entry.session.state === "closing") {
-            entry.session.errorMessage = error instanceof Error ? error.message : String(error);
+            entry.session.errorMessage = this.normalizeFailure(error).text;
             this.notify();
           }
         });
       } catch (error) {
-        entry.session.errorMessage = error instanceof Error ? error.message : String(error);
+        entry.session.errorMessage = this.normalizeFailure(error).text;
       }
     }
 
@@ -395,7 +480,7 @@ export class SubagentManager {
 
   private failClose(entry: InternalSession, error: unknown): void {
     if (entry.session.state !== "closing") return;
-    entry.session.errorMessage = error instanceof Error ? error.message : String(error);
+    entry.session.errorMessage = this.normalizeFailure(error).text;
     entry.rejectClose?.(error);
     this.notify();
   }
