@@ -995,9 +995,86 @@ test("explicit close rejects when child close throws synchronously instead of le
 
   await assert.rejects(manager.close("job-1"), /child close threw/);
 
-  assert.equal(manager.get("job-1")?.state, "closing");
+  assert.equal(manager.get("job-1")?.state, "failed");
   assert.equal(manager.get("job-1")?.errorMessage, "child close threw");
   assert.equal(runner.sessions[0]?.closeCalls, 1);
+});
+
+test("closeAll and shutdown share one mixed-state close without starting queued work", async () => {
+  const runner = new ControlledSessionRunner({ deferOpens: true });
+  const manager = new SubagentManager({ runner });
+  const opening = manager.enqueue(requests(8), profiles, defaults);
+  const children = Array.from({ length: 5 }, (_, index) => runner.resolveOpen(index));
+  await flush();
+
+  const internals = manager as unknown as {
+    sessions: Map<string, { session: SubagentSession }>;
+    activeIds: Set<string>;
+  };
+  const waiting = internals.sessions.get("job-2");
+  const idle = internals.sessions.get("job-3");
+  const failedWork = internals.sessions.get("job-4");
+  assert.ok(waiting && idle && failedWork);
+  waiting.session.generation.state = "waiting_for_parent";
+  idle.session.generation.state = "completed";
+  idle.session.generation.resultState = "ready";
+  failedWork.session.generation.state = "failed";
+  internals.activeIds.delete("job-2");
+  internals.activeIds.delete("job-3");
+  internals.activeIds.delete("job-4");
+
+  const first = manager.closeAll();
+  const second = manager.shutdown();
+  assert.equal(first, second);
+
+  const deferredChildren = [runner.resolveOpen(5), runner.resolveOpen(6), runner.resolveOpen(7)];
+  const [[created]] = await Promise.all([opening, first]);
+
+  assert.equal(created?.state, "closed");
+  assert.deepEqual(manager.list().map((session) => session.state), Array(8).fill("closed"));
+  assert.deepEqual([...children, ...deferredChildren].map((child) => child.closeCalls), Array(8).fill(1));
+  assert.equal(children[0]?.abortCalls, 1);
+  assert.deepEqual(children[4]?.prompts, []);
+  assert.deepEqual(deferredChildren.map((child) => child.prompts), [[], [], []]);
+
+  const replacement = manager.enqueue(requests(8), profiles, defaults);
+  for (let index = 8; index < 16; index += 1) runner.resolveOpen(index);
+  await replacement;
+});
+
+test("closeAll resolves without sessions", async () => {
+  const manager = new SubagentManager({ runner: new ControlledSessionRunner() });
+
+  const first = manager.closeAll();
+  const second = manager.shutdown();
+  assert.equal(first, second);
+  await first;
+});
+
+test("closeAll settles failed closes, closes the remaining children, and resets for later sessions", async () => {
+  const runner = new ControlledSessionRunner();
+  const manager = new SubagentManager({ runner });
+  await manager.enqueue(requests(2), profiles, defaults);
+  const rejected = runner.sessions[0];
+  assert.ok(rejected);
+  rejected.close = async () => {
+    rejected.closeCalls += 1;
+    throw new Error("child close rejected");
+  };
+
+  await manager.closeAll();
+
+  assert.equal(manager.get("job-1")?.state, "failed");
+  assert.equal(manager.get("job-1")?.errorMessage, "child close rejected");
+  assert.equal(manager.get("job-2")?.state, "closed");
+  assert.equal(rejected.closeCalls, 1);
+  assert.equal(runner.sessions[1]?.closeCalls, 1);
+
+  const [replacement] = await manager.enqueue(requests(1), profiles, defaults);
+  await manager.closeAll();
+
+  assert.equal(manager.get(replacement!.id)?.state, "closed");
+  assert.equal(runner.sessions[2]?.closeCalls, 1);
 });
 
 test("explicit close becomes idempotent after a rejected close later exits", async () => {

@@ -72,6 +72,8 @@ export class SubagentManager {
   private nextId = 1;
   private nextReadyId = 1;
   private pumping = false;
+  private closeAllPromise?: Promise<void>;
+  private closingAll = false;
 
   constructor(options: {
     runner: SessionRunner;
@@ -179,6 +181,25 @@ export class SubagentManager {
     this.notify();
     this.startClose(entry);
     return entry.closePromise;
+  }
+
+  closeAll(): Promise<void> {
+    if (this.closeAllPromise) return this.closeAllPromise;
+
+    this.closingAll = true;
+    const closes = [...this.sessions.values()].map((entry) => this.close(entry.session.id));
+    const operation = Promise.allSettled(closes).then(() => undefined);
+    this.closeAllPromise = operation;
+    void operation.then(() => {
+      this.closingAll = false;
+      if (this.closeAllPromise === operation) this.closeAllPromise = undefined;
+      this.pump();
+    });
+    return operation;
+  }
+
+  shutdown(): Promise<void> {
+    return this.closeAll();
   }
 
   async cancel(id: string): Promise<SubagentSessionSnapshot> {
@@ -425,7 +446,7 @@ export class SubagentManager {
   }
 
   private pump(): void {
-    if (this.pumping) return;
+    if (this.pumping || this.closingAll) return;
     this.pumping = true;
     try {
       this.moveOpenedSessionsToReadyQueue();
@@ -697,8 +718,25 @@ export class SubagentManager {
 
   private failClose(entry: InternalSession, error: unknown): void {
     if (entry.session.state !== "closing") return;
+
+    const generation = entry.session.generation;
+    if (
+      generation.state === "queued"
+      || generation.state === "running"
+      || generation.state === "cancelling"
+      || generation.state === "waiting_for_parent"
+    ) {
+      generation.state = "cancelled";
+      generation.finishedAt = this.now();
+    }
+    if (generation.resultState === "ready") generation.resultState = "discarded";
+    generation.result = undefined;
+    entry.session.state = "failed";
+    entry.session.failedAt = this.now();
     entry.session.errorMessage = this.normalizeFailure(error).text;
+    this.releaseActiveSlot(entry);
     entry.rejectClose?.(error);
+    this.pump();
     this.notify();
   }
 
