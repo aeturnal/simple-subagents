@@ -1,6 +1,7 @@
 import { inspectJobState } from "./job-lifecycle.js";
 import { truncateUtf8 } from "./output.js";
-import type { AccessMode, Job, JobState, UsageStats } from "./types.js";
+import type { SubagentSessionSnapshot } from "./subagent-manager.js";
+import type { AccessMode, Job, JobState, SessionState, UsageStats, WorkState } from "./types.js";
 
 export const STATUS_ACTIVITY_LIMIT = 3;
 export const STATUS_JOB_LIMIT = 20;
@@ -52,13 +53,26 @@ export function boundedPreview(text: string, maxBytes = STATUS_PREVIEW_MAX_BYTES
 
 export interface StatusActivity {
   timestamp: number;
-  kind: "assistant" | "tool" | "diagnostic" | "model";
+  kind: "assistant" | "tool" | "diagnostic" | "model" | "progress" | "help";
   summary: string;
 }
 
 export interface JobStatus {
   id: string;
+  /** Legacy work-state projection kept until the runtime cutover. */
   state: JobState;
+  /** Present for persistent-session projections. */
+  sessionState?: SessionState;
+  /** Present for persistent-session projections. */
+  generationNumber?: number;
+  /** Present for persistent-session projections. */
+  workState?: WorkState;
+  /** Present for persistent-session projections. */
+  queued?: boolean;
+  /** Present for persistent-session projections. */
+  unreadReportCount?: number;
+  /** The sole report text status may expose, terminal-safe and bounded. */
+  pendingHelpQuestion?: string;
   task: string;
   agent: string;
   access: AccessMode;
@@ -84,7 +98,7 @@ export interface StatusListResult {
 
 const clampDuration = (end: number, start: number): number => Math.max(0, end - start);
 
-const thinkingSelection = (job: Readonly<Job>): string => {
+const thinkingSelection = (job: Readonly<Pick<Job, "launchThinkingLevel" | "launchThinkingSource">>): string => {
   const source = job.launchThinkingSource === "job" ? "job override"
     : job.launchThinkingSource === "profile" ? "profile"
       : job.launchThinkingSource === "parent" ? "parent session"
@@ -95,7 +109,67 @@ const thinkingSelection = (job: Readonly<Job>): string => {
 const captureNotice = (label: string, truncation?: { originalBytes: number; keptBytes: number }): string | undefined =>
   truncation && `${label} capture truncated: retained ${truncation.keptBytes} of ${truncation.originalBytes} bytes.`;
 
-export function projectJobStatus(job: Readonly<Job>, now: number): JobStatus {
+const emptyUsage = (): UsageStats => ({ input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0, turns: 0 });
+
+const isSessionSnapshot = (value: Readonly<Job | SubagentSessionSnapshot>): value is Readonly<SubagentSessionSnapshot> =>
+  "generation" in value && !("progress" in value);
+
+const isSettledWork = (state: WorkState): boolean => state === "completed" || state === "failed" || state === "cancelled";
+
+const legacyState = (session: Readonly<SubagentSessionSnapshot>, workState: WorkState | undefined): JobState => {
+  if (session.state === "failed" || workState === "failed") return "failed";
+  if (session.state === "closed" || workState === "cancelled") return "cancelled";
+  if (workState === "queued" || session.state === "opening") return "queued";
+  if (workState === "running" || workState === "cancelling" || workState === "waiting_for_parent") return "running";
+  return "completed";
+};
+
+const projectSessionStatus = (session: Readonly<SubagentSessionSnapshot>, now: number): JobStatus => {
+  // Snapshots deliberately omit results and live telemetry. Status must not infer either from private captures.
+  const generation = session.generation as SubagentSessionSnapshot["generation"] | undefined;
+  const workState = generation?.state;
+  const queueEnd = workState === "queued" ? now : generation?.startedAt ?? (workState !== undefined && isSettledWork(workState) ? generation?.finishedAt : undefined);
+  const runEnd = workState === "queued" ? undefined : workState !== undefined && !isSettledWork(workState) ? now : generation?.finishedAt;
+  const recentActivity = session.reports.slice(-STATUS_ACTIVITY_LIMIT).map((report): StatusActivity => ({
+    timestamp: report.timestamp,
+    kind: report.kind === "help_request" ? "help" : "progress",
+    // Report bodies belong to subagent_inbox, not status.
+    summary: report.kind === "help_request" ? "Help requested" : "Progress reported",
+  }));
+
+  return {
+    id: boundedPreview(session.id),
+    state: legacyState(session, workState),
+    sessionState: session.state,
+    generationNumber: generation?.number,
+    workState,
+    queued: workState === "queued",
+    unreadReportCount: session.reports.length,
+    pendingHelpQuestion: session.pendingHelpQuestion && boundedPreview(session.pendingHelpQuestion),
+    // The request task is a child prompt. Keep the legacy renderer's field non-sensitive until cutover.
+    task: "Task details withheld.",
+    agent: boundedPreview(session.profile.name),
+    access: session.request.writeAccess ? "write" : "read-only",
+    createdAt: session.createdAt,
+    startedAt: generation?.startedAt,
+    finishedAt: generation?.finishedAt,
+    queueDurationMs: generation === undefined || queueEnd === undefined ? undefined : clampDuration(queueEnd, generation.createdAt),
+    runDurationMs: generation?.startedAt === undefined || runEnd === undefined ? undefined : clampDuration(runEnd, generation.startedAt),
+    launchModel: session.launchModel && boundedPreview(session.launchModel),
+    launchThinking: thinkingSelection(session),
+    usage: emptyUsage(),
+    recentActivity,
+    resultReady: generation?.resultState === "ready",
+    hasError: session.state === "failed" || workState === "failed",
+    captureNotices: [],
+  };
+};
+
+export function projectJobStatus(job: Readonly<Job>, now: number): JobStatus;
+export function projectJobStatus(session: Readonly<SubagentSessionSnapshot>, now: number): JobStatus;
+export function projectJobStatus(source: Readonly<Job | SubagentSessionSnapshot>, now: number): JobStatus;
+export function projectJobStatus(job: Readonly<Job | SubagentSessionSnapshot>, now: number): JobStatus {
+  if (isSessionSnapshot(job)) return projectSessionStatus(job, now);
   const lifecycle = inspectJobState(job.state);
   const queueEnd = job.state === "queued" ? now : job.startedAt ?? (lifecycle.settled ? job.finishedAt : undefined);
   const runEnd = job.state === "running" ? now : lifecycle.settled ? job.finishedAt : undefined;
@@ -144,16 +218,24 @@ export function projectJobStatus(job: Readonly<Job>, now: number): JobStatus {
   };
 }
 
-export function selectStatusList(jobs: readonly Job[], now: number): StatusListResult {
-  const group = (state: JobState): number => {
-    const lifecycle = inspectJobState(state);
-    if (!lifecycle.settled) return 0;
-    if (lifecycle.inbox) return 1;
+const statusGroup = (status: JobStatus): number => {
+  if (status.sessionState !== undefined) {
+    if (status.sessionState === "opening" || (status.sessionState === "open" && status.workState !== undefined && !isSettledWork(status.workState))) return 0;
+    if (status.resultReady || (status.unreadReportCount ?? 0) > 0) return 1;
     return 2;
-  };
-  const statuses = jobs
-    .map((job, index) => ({ index, status: projectJobStatus(job, now) }))
-    .sort((left, right) => group(left.status.state) - group(right.status.state) || left.index - right.index)
+  }
+  const lifecycle = inspectJobState(status.state as JobState);
+  if (!lifecycle.settled) return 0;
+  if (lifecycle.inbox) return 1;
+  return 2;
+};
+
+export function selectStatusList(jobs: readonly Job[], now: number): StatusListResult;
+export function selectStatusList(sessions: readonly SubagentSessionSnapshot[], now: number): StatusListResult;
+export function selectStatusList(items: readonly (Job | SubagentSessionSnapshot)[], now: number): StatusListResult {
+  const statuses = items
+    .map((item, index) => ({ index, status: projectJobStatus(item, now) }))
+    .sort((left, right) => statusGroup(left.status) - statusGroup(right.status) || left.index - right.index)
     .map(({ status }) => status);
   return { statuses: statuses.slice(0, STATUS_JOB_LIMIT), omitted: Math.max(0, statuses.length - STATUS_JOB_LIMIT) };
 }
@@ -189,6 +271,11 @@ export function formatSingleJobStatus(status: JobStatus, now: number): string {
     `Launch thinking: ${status.launchThinking ?? "model or Pi default"}`,
     ...(status.reportedModel && status.reportedModel !== status.launchModel ? [`Reported model: ${status.reportedModel}`] : []),
     `Usage: ${usageText(status.usage)}`,
+    ...(status.sessionState === undefined ? [] : [
+      `Session: ${status.sessionState}${status.generationNumber === undefined ? "" : ` · Generation: ${status.generationNumber}`}${status.workState === undefined ? "" : ` · Work: ${status.workState}`}`,
+      `Queued: ${status.queued ? "yes" : "no"} · Unread reports: ${status.unreadReportCount ?? 0}`,
+      ...(status.pendingHelpQuestion ? [`Pending help: ${status.pendingHelpQuestion}`] : []),
+    ]),
     ...(status.recentActivity.length ? ["Recent activity:", ...status.recentActivity.map((item) => `  ${activityAge(item.timestamp, now)}  ${item.summary}`)] : ["Recent activity: No activity reported yet"]),
     ...(status.captureNotices.length ? ["Capture limits:", ...status.captureNotices.map((notice) => `  ${notice}`)] : []),
     ...(status.hasError ? ["Error reported."] : []),

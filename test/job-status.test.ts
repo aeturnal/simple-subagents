@@ -2,7 +2,8 @@ import assert from "node:assert/strict";
 import test from "node:test";
 import { Buffer } from "node:buffer";
 import { boundedPreview, formatSingleJobStatus, projectJobStatus, sanitizeTerminalText, selectStatusList } from "../src/job-status.js";
-import type { Job, JobState } from "../src/types.js";
+import type { SubagentSessionSnapshot } from "../src/subagent-manager.js";
+import type { Job, JobState, SessionState, SubagentGeneration, SubagentReport } from "../src/types.js";
 
 test("removes unsafe terminal controls while optionally retaining SGR", () => {
   const hostile = "ok\rreplace\t😀 e\u0301 漢\u001B]0;owned\u0007\u001B[2J\u001B[H\u001B[K\u001B[31mred\u001B[0m";
@@ -37,6 +38,93 @@ const job = (state: JobState, overrides: Partial<Job> = {}): Job => ({
   ...overrides,
 });
 
+const session = (overrides: {
+  state?: SessionState;
+  generation?: Partial<SubagentGeneration>;
+  reports?: SubagentReport[];
+  pendingHelpQuestion?: string;
+  errorMessage?: string;
+} = {}): SubagentSessionSnapshot => {
+  const value: SubagentSessionSnapshot = {
+    id: "session-1",
+    request: { task: "Summarize private project instructions", agent: "reviewer", writeAccess: false },
+    profile: { name: "reviewer", description: "Reviews changes", systemPrompt: "private system instructions", source: "user" },
+    state: "open",
+    createdAt: 1_000,
+    openedAt: 1_500,
+    reports: [],
+    reportBytes: 0,
+    omittedReports: 0,
+    generation: {
+      number: 2,
+      state: "running",
+      resultState: "none",
+      createdAt: 1_600,
+      startedAt: 2_000,
+    },
+    launchModel: "openai/gpt-test",
+    launchThinkingLevel: "medium",
+    launchThinkingSource: "profile",
+  };
+  return {
+    ...value,
+    ...overrides,
+    generation: { ...value.generation, ...overrides.generation },
+  };
+};
+
+test("projects bounded current session and generation status without private records", () => {
+  const reports: SubagentReport[] = [
+    { sessionId: "session-1", generation: 2, reportId: "r1", kind: "progress", message: "private report one", timestamp: 2_100 },
+    { sessionId: "session-1", generation: 2, reportId: "r2", kind: "progress", message: "private report two", timestamp: 2_200 },
+    { sessionId: "session-1", generation: 2, reportId: "r3", kind: "help_request", message: "private report three", timestamp: 2_300 },
+    { sessionId: "session-1", generation: 2, reportId: "r4", kind: "progress", message: "private report four", timestamp: 2_400 },
+  ];
+  const pendingHelpQuestion = `\u001B[2JWhich API should I use? ${"x".repeat(1_000)}`;
+  const status = projectJobStatus(session({ reports, pendingHelpQuestion }), 6_000);
+
+  assert.equal(status.state, "running");
+  assert.equal(status.sessionState, "open");
+  assert.equal(status.generationNumber, 2);
+  assert.equal(status.workState, "running");
+  assert.equal(status.queued, false);
+  assert.equal(status.resultReady, false);
+  assert.equal(status.unreadReportCount, 4);
+  assert.equal(status.launchModel, "openai/gpt-test");
+  assert.equal(status.launchThinking, "medium (profile)");
+  assert.equal(status.queueDurationMs, 400);
+  assert.equal(status.runDurationMs, 4_000);
+  assert.equal(status.recentActivity.length, 3);
+  assert.deepEqual(status.recentActivity.map((item) => item.timestamp), [2_200, 2_300, 2_400]);
+  assert.deepEqual(status.recentActivity.map((item) => item.summary), ["Progress reported", "Help requested", "Progress reported"]);
+  assert.ok(Buffer.byteLength(status.pendingHelpQuestion ?? "", "utf8") <= 512);
+  assert.doesNotMatch(status.pendingHelpQuestion ?? "", /\u001B/);
+
+  const projected = JSON.stringify(status);
+  const formatted = formatSingleJobStatus(status, 6_000);
+  assert.doesNotMatch(projected, /Summarize private project instructions|private system instructions|private report (one|two|three|four)/);
+  assert.doesNotMatch(formatted, /Summarize private project instructions|private system instructions|private report (one|two|three|four)/);
+});
+
+test("projects opening, failed, closed, queued, and result-ready session states", () => {
+  const opening = projectJobStatus(session({ state: "opening", generation: { state: "queued", startedAt: undefined } }), 6_000);
+  const withoutGeneration = projectJobStatus({ ...session({ state: "opening" }), generation: undefined } as unknown as SubagentSessionSnapshot, 6_000);
+  const ready = projectJobStatus(session({ generation: { state: "completed", resultState: "ready", finishedAt: 5_000 } }), 6_000);
+  const failed = projectJobStatus(session({ state: "failed", errorMessage: "private raw failure" }), 6_000);
+  const closed = projectJobStatus(session({ state: "closed", generation: { state: "cancelled", finishedAt: 5_000 } }), 6_000);
+
+  assert.equal(opening.queued, true);
+  assert.equal(opening.runDurationMs, undefined);
+  assert.equal(withoutGeneration.sessionState, "opening");
+  assert.equal(withoutGeneration.generationNumber, undefined);
+  assert.equal(withoutGeneration.queueDurationMs, undefined);
+  assert.equal(ready.resultReady, true);
+  assert.equal(ready.runDurationMs, 3_000);
+  assert.equal(failed.hasError, true);
+  assert.equal(closed.sessionState, "closed");
+  assert.doesNotMatch(JSON.stringify(failed), /private raw failure/);
+});
+
 test("projects queue, running, and final durations with one injected clock", () => {
   const queued = projectJobStatus(job("queued"), 6_000);
   const running = projectJobStatus(job("running"), 6_000);
@@ -47,6 +135,7 @@ test("projects queue, running, and final durations with one injected clock", () 
   assert.equal(running.runDurationMs, 4_000);
   assert.equal(completed.queueDurationMs, 1_000);
   assert.equal(completed.runDurationMs, 5_000);
+  assert.deepEqual(completed.usage, { input: 1_000, output: 500, cacheRead: 20, cacheWrite: 10, cost: 0.25, turns: 3 });
 });
 
 test("projects a terminal queued job duration from creation to finish", () => {
