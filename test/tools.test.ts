@@ -2513,6 +2513,151 @@ test("runtime loads config and profiles, preserves parent launch defaults, and s
   assert.deepEqual(manager.list().map((session) => session.state), ["closed", "closed"]);
 });
 
+test("session_shutdown closes running, waiting, and idle children without confirmation and shares one shutdown", async () => {
+  const pi = new FakePi();
+  const runner = new ControlledSessionRunner();
+  const manager = new SubagentManager({ runner });
+  let shutdownCalls = 0;
+  const shutdown = manager.shutdown.bind(manager);
+  manager.shutdown = () => {
+    shutdownCalls += 1;
+    return shutdown();
+  };
+  createSimpleSubagentsExtension({
+    createManager: () => manager,
+    loadConfig: async () => ({ config: { confirmWrites: false, allowThinkingOverrides: false } }),
+    discoverProfiles: async () => ({ agents: [{ ...profile, name: "generic", source: "builtin" }], diagnostics: [] }),
+  })(pi as never);
+  const ctx = fakeContext({ hasUI: true }, pi);
+  await pi.emit("session_start", {}, ctx);
+  await manager.enqueue(
+    [
+      { task: "running", agent: "generic", writeAccess: false },
+      { task: "idle", agent: "generic", writeAccess: false },
+      { task: "waiting", agent: "generic", writeAccess: false },
+    ],
+    new Map([["generic", { ...profile, name: "generic", source: "builtin" }]]),
+    { cwd: "/workspace" },
+  );
+  settle(runner, 1);
+  runner.sessions[2]?.emit({ type: "report", reportId: "help", kind: "help_request", message: "need input", timestamp: 1 });
+  settle(runner, 2);
+  await flush();
+
+  await Promise.all([
+    pi.emit("session_shutdown", {}, ctx),
+    pi.emit("session_shutdown", {}, ctx),
+  ]);
+
+  assert.equal(shutdownCalls, 1);
+  assert.deepEqual(pi.confirmations, []);
+  assert.deepEqual(runner.sessions.map((session) => [session.abortCalls, session.closeCalls]), [[1, 1], [0, 1], [0, 1]]);
+  assert.deepEqual(manager.list().map((session) => session.state), ["closed", "closed", "closed"]);
+});
+
+test("session_shutdown contains close failures and leaves its help listener removed", async () => {
+  const pi = new FakePi();
+  const runner = new ControlledSessionRunner({ closeRejects: new Error("PRIVATE_CLOSE_FAILURE") });
+  const manager = new SubagentManager({ runner });
+  const listeners: Array<(event: Parameters<Parameters<SubagentManager["subscribeEvents"]>[0]>[0]) => void> = [];
+  const subscribeEvents = manager.subscribeEvents.bind(manager);
+  manager.subscribeEvents = (listener) => {
+    listeners.push(listener);
+    return subscribeEvents(listener);
+  };
+  createSimpleSubagentsExtension({
+    createManager: () => manager,
+    loadConfig: async () => ({ config: { confirmWrites: false, allowThinkingOverrides: false } }),
+    discoverProfiles: async () => ({ agents: [{ ...profile, name: "generic", source: "builtin" }], diagnostics: [] }),
+  })(pi as never);
+  const ctx = fakeContext({ hasUI: true }, pi);
+  await pi.emit("session_start", {}, ctx);
+  await manager.enqueue(
+    [{ task: "close failure", agent: "generic", writeAccess: false }],
+    new Map([["generic", { ...profile, name: "generic", source: "builtin" }]]),
+    { cwd: "/workspace" },
+  );
+
+  await pi.emit("session_shutdown", {}, ctx);
+  listeners[0]?.({
+    type: "report_added",
+    report: { sessionId: "job-1", generation: 1, reportId: "captured", kind: "help_request", message: "must not deliver", timestamp: 1 },
+  });
+
+  assert.equal(pi.confirmations.length, 0);
+  assert.equal(pi.sendAttempts, 0);
+  assert.deepEqual(pi.notifications, []);
+  assert.equal(manager.get("job-1")?.state, "failed");
+  assert.equal(manager.hasOpenChildren(), true);
+});
+
+test("session_shutdown resets for a later session_start and closes its next child epoch", async () => {
+  const pi = new FakePi();
+  const runner = new ControlledSessionRunner();
+  const manager = new SubagentManager({ runner });
+  let shutdownCalls = 0;
+  let releaseFirstShutdown!: () => void;
+  const firstShutdown = new Promise<void>((resolve) => { releaseFirstShutdown = resolve; });
+  const shutdown = manager.shutdown.bind(manager);
+  manager.shutdown = async () => {
+    shutdownCalls += 1;
+    if (shutdownCalls === 1) await firstShutdown;
+    return shutdown();
+  };
+  let uiSubscriptions = 0;
+  const subscribe = manager.subscribe.bind(manager);
+  manager.subscribe = (listener) => {
+    uiSubscriptions += 1;
+    return subscribe(listener);
+  };
+  const listeners: Array<(event: Parameters<Parameters<SubagentManager["subscribeEvents"]>[0]>[0]) => void> = [];
+  let listenerCleanups = 0;
+  const subscribeEvents = manager.subscribeEvents.bind(manager);
+  manager.subscribeEvents = (listener) => {
+    listeners.push(listener);
+    const unsubscribe = subscribeEvents(listener);
+    return () => {
+      listenerCleanups += 1;
+      unsubscribe();
+    };
+  };
+  createSimpleSubagentsExtension({
+    createManager: () => manager,
+    loadConfig: async () => ({ config: { confirmWrites: false, allowThinkingOverrides: false } }),
+    discoverProfiles: async () => ({ agents: [{ ...profile, name: "generic", source: "builtin" }], diagnostics: [] }),
+  })(pi as never);
+  const firstContext = fakeContext({ hasUI: true, mode: "tui" }, pi);
+  await pi.emit("session_start", {}, firstContext);
+  const start = pi.tools.get("subagent_start");
+  assert.ok(start);
+  await start.execute("first", { tasks: [{ task: "first child" }] }, undefined, undefined, firstContext);
+  const firstShutdownComplete = pi.emit("session_shutdown", {}, firstContext);
+  await flush();
+
+  const secondContext = fakeContext({ hasUI: true, mode: "tui" }, pi);
+  let secondStartComplete = false;
+  const secondStart = pi.emit("session_start", {}, secondContext).then(() => { secondStartComplete = true; });
+  await flush();
+  assert.equal(secondStartComplete, false);
+  releaseFirstShutdown();
+  await Promise.all([firstShutdownComplete, secondStart]);
+  listeners[0]?.({
+    type: "report_added",
+    report: { sessionId: "job-1", generation: 1, reportId: "old", kind: "help_request", message: "must not deliver", timestamp: 1 },
+  });
+  await start.execute("second", { tasks: [{ task: "second child" }] }, undefined, undefined, secondContext);
+  await pi.emit("session_shutdown", {}, secondContext);
+
+  assert.equal(shutdownCalls, 2);
+  assert.equal(uiSubscriptions, 2);
+  assert.equal(listeners.length, 2);
+  assert.equal(listenerCleanups, 2);
+  assert.equal(pi.sendAttempts, 0);
+  assert.deepEqual(pi.confirmations, []);
+  assert.deepEqual(runner.sessions.map((session) => session.closeCalls), [1, 1]);
+  assert.deepEqual(manager.list().map((session) => session.state), ["closed", "closed"]);
+});
+
 test("runtime reports writable jobs declined when UI confirmation rejects", async () => {
   const pi = new FakePi();
   const runner = new ControlledSessionRunner();

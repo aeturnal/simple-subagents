@@ -52,7 +52,13 @@ export function createSimpleSubagentsExtension(dependencies: ExtensionDependenci
     let replacementGuard: Promise<{ cancel: true } | undefined> | undefined;
     let activeHelpListener: object | undefined;
     let cleanupHelpListener: (() => void) | undefined;
-    const cleanupUi = registerSubagentsUi(pi, manager);
+    let cleanupUi: (() => void) | undefined = registerSubagentsUi(pi, manager);
+
+    const clearUi = (): void => {
+      const cleanup = cleanupUi;
+      cleanupUi = undefined;
+      cleanup?.();
+    };
 
     const clearHelpListener = (): void => {
       activeHelpListener = undefined;
@@ -149,6 +155,14 @@ export function createSimpleSubagentsExtension(dependencies: ExtensionDependenci
     };
 
     pi.on("session_start", async (_event, ctx) => {
+      const priorShutdown = shutdown;
+      if (priorShutdown) {
+        await priorShutdown;
+        if (shutdown === priorShutdown) {
+          shutdown = undefined;
+          cleanupUi = registerSubagentsUi(pi, manager);
+        }
+      }
       subscribeToHelp(ctx);
       const [loadedConfig, discovered] = await Promise.all([
         readConfig(join(resolveAgentDir(), "simple-subagents.json")),
@@ -169,10 +183,10 @@ export function createSimpleSubagentsExtension(dependencies: ExtensionDependenci
 
     pi.on("session_shutdown", async () => {
       clearHelpListener();
-      shutdown ??= (async () => {
-        cleanupUi();
-        await manager.shutdown();
-      })();
+      clearUi();
+      shutdown ??= Promise.resolve()
+        .then(() => manager.shutdown())
+        .catch(() => {});
       await shutdown;
     });
   };
