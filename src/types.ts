@@ -71,6 +71,8 @@ export interface SubagentSession {
   openedAt?: number;
   failedAt?: number;
   errorMessage?: string;
+  pendingHelpReportId?: string;
+  pendingHelpQuestion?: string;
   reports: SubagentReport[];
   reportBytes: number;
   omittedReports: number;

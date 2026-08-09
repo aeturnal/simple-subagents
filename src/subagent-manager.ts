@@ -10,6 +10,9 @@ interface InternalSession {
   launchOptions: LaunchOptions;
   running?: RunningSubagentSession;
   queuedFollowUp?: string;
+  helpReply?: string;
+  helpReportId?: string;
+  helpQuestion?: string;
   generationPrompt?: string;
   resultPreview?: string;
   partialResult?: SessionResult;
@@ -181,6 +184,13 @@ export class SubagentManager {
       return this.snapshot(entry);
     }
 
+    if (entry.helpReply !== undefined && generation.state === "waiting_for_parent") {
+      entry.helpReply = undefined;
+      this.removeQueuedId(this.readyQueue, id);
+      this.notify();
+      return this.snapshot(entry);
+    }
+
     if (entry.queuedFollowUp !== undefined) {
       entry.queuedFollowUp = undefined;
       this.removeQueuedId(this.followUpQueue, id);
@@ -245,6 +255,17 @@ export class SubagentManager {
     if (!entry) throw new Error(`Unknown subagent session: ${id}`);
     if (entry.session.state !== "open") {
       throw new Error(`Session ${id} is ${entry.session.state} and cannot receive messages`);
+    }
+
+    if (entry.session.generation.state === "waiting_for_parent" && (delivery === "follow_up" || delivery === "redirect")) {
+      if (entry.helpReply !== undefined) {
+        throw new Error(`Session ${id} already has a queued help reply`);
+      }
+      entry.helpReply = message;
+      this.readyQueue.push(id);
+      this.pump();
+      this.notify();
+      return;
     }
 
     if (delivery === "follow_up") {
@@ -326,19 +347,35 @@ export class SubagentManager {
     if (!running) return;
 
     const generation = session.generation;
-    const prompt = entry.generationPrompt ?? session.request.task;
+    const resumingHelp = generation.state === "waiting_for_parent" && entry.helpReply !== undefined;
+    const prompt = resumingHelp ? entry.helpReply! : entry.generationPrompt ?? session.request.task;
     entry.generationPrompt = undefined;
-    session.generation.state = "running";
-    session.generation.startedAt = this.now();
+    generation.state = "running";
+    generation.startedAt ??= this.now();
     entry.partialResult = this.emptyPartialResult();
     this.notify();
     try {
       await running.prompt(prompt);
+      if (resumingHelp) {
+        entry.helpReply = undefined;
+        entry.helpReportId = undefined;
+        entry.helpQuestion = undefined;
+        session.pendingHelpReportId = undefined;
+        session.pendingHelpQuestion = undefined;
+        session.errorMessage = undefined;
+        this.notify();
+      }
     } catch (error) {
       queueMicrotask(() => {
         if (session.state !== "open" || session.generation !== generation || generation.state !== "running" || !this.releaseActiveSlot(entry)) return;
-        generation.state = "failed";
-        session.errorMessage = this.normalizeFailure(error).text;
+        if (resumingHelp) {
+          entry.helpReply = undefined;
+          generation.state = "waiting_for_parent";
+          session.errorMessage = undefined;
+        } else {
+          generation.state = "failed";
+          session.errorMessage = this.normalizeFailure(error).text;
+        }
         this.pump();
         this.notify();
       });
@@ -349,7 +386,7 @@ export class SubagentManager {
     if (entry.session.state !== "open" || (entry.session.generation.state !== "running" && entry.session.generation.state !== "cancelling")) return;
 
     if (event.type === "report") {
-      if (event.kind === "progress") this.addProgressReport(entry, event);
+      this.addReport(entry, event);
       return;
     }
     if (event.type === "output") {
@@ -369,6 +406,22 @@ export class SubagentManager {
     }
     if (event.type !== "settled" || !this.releaseActiveSlot(entry)) return;
 
+    if (entry.helpReportId !== undefined && entry.session.generation.state !== "cancelling") {
+      entry.session.pendingHelpReportId = entry.helpReportId;
+      entry.session.pendingHelpQuestion = entry.helpQuestion;
+      entry.queuedFollowUp = undefined;
+      this.removeQueuedId(this.followUpQueue, entry.session.id);
+      entry.session.generation.state = "waiting_for_parent";
+      entry.session.generation.result = undefined;
+      entry.session.generation.resultState = "none";
+      entry.resultPreview = undefined;
+      this.pump();
+      this.notify();
+      return;
+    }
+
+    entry.helpReportId = undefined;
+    entry.helpQuestion = undefined;
     entry.session.generation.result = structuredClone(event.result);
     entry.resultPreview = truncateUtf8(entry.session.generation.result.output, CAPTURED_TEXT_MAX_BYTES).text;
     entry.session.generation.state = entry.session.generation.state === "cancelling" ? "cancelled" : "completed";
@@ -435,6 +488,7 @@ export class SubagentManager {
     entry.session.failedAt = this.now();
     entry.session.errorMessage = failure.text;
     entry.queuedFollowUp = undefined;
+    entry.helpReply = undefined;
     entry.generationPrompt = undefined;
     this.removeQueuedId(this.followUpQueue, entry.session.id);
     this.removeQueuedId(this.readyQueue, entry.session.id);
@@ -464,6 +518,7 @@ export class SubagentManager {
 
   private clearQueuedWorkForClose(entry: InternalSession): void {
     entry.queuedFollowUp = undefined;
+    entry.helpReply = undefined;
     entry.generationPrompt = undefined;
     this.removeQueuedId(this.followUpQueue, entry.session.id);
     this.removeQueuedId(this.readyQueue, entry.session.id);
@@ -600,7 +655,7 @@ export class SubagentManager {
     return entry;
   }
 
-  private addProgressReport(entry: InternalSession, event: Extract<SessionEvent, { type: "report" }>): void {
+  private addReport(entry: InternalSession, event: Extract<SessionEvent, { type: "report" }>): void {
     if (entry.reportIds.has(event.reportId)) return;
 
     const message = truncateUtf8(event.message, REPORT_MAX_BYTES).text;
@@ -609,13 +664,19 @@ export class SubagentManager {
       sessionId: entry.session.id,
       generation: entry.session.generation.number,
       reportId: event.reportId,
-      kind: "progress",
+      kind: event.kind,
       message,
       timestamp: event.timestamp,
     };
     entry.reportIds.add(event.reportId);
+    if (event.kind === "help_request" && entry.helpReportId === undefined) {
+      entry.helpReportId = report.reportId;
+      entry.helpQuestion = report.message;
+    }
     while (entry.session.reportBytes + messageBytes > REPORT_INBOX_MAX_BYTES) {
-      const evicted = entry.session.reports.shift();
+      const index = entry.session.reports.findIndex((candidate) => candidate.kind === "progress");
+      if (index < 0) break;
+      const [evicted] = entry.session.reports.splice(index, 1);
       if (!evicted) break;
       entry.session.reportBytes -= Buffer.byteLength(evicted.message, "utf8");
       entry.session.omittedReports += 1;
