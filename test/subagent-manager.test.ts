@@ -464,6 +464,68 @@ test("active limit starts four generation prompts in original FIFO order after o
   ]);
 });
 
+test("FIFO skips pruned and terminal IDs without duplicate prompts after a held opening", async () => {
+  const runner = new ControlledSessionRunner({ deferOpens: true });
+  const manager = new SubagentManager({ runner, now: () => 100 });
+  let reentered = false;
+  manager.subscribe((sessions) => {
+    if (reentered || sessions.some((session) => session.id === "job-2")) return;
+    reentered = true;
+    manager.readInbox();
+  });
+
+  const opening = manager.enqueue(requests(1), profiles, defaults);
+  const laterCount = SESSION_TOMBSTONE_MAX_ITEMS + 1;
+  for (let index = 0; index < laterCount; index += 1) {
+    const later = manager.enqueue(requests(1), profiles, defaults);
+    const child = runner.resolveOpen(index + 1);
+    const [laterSession] = await later;
+    await manager.close(laterSession!.id);
+    assert.equal(child.prompts.length, 0);
+  }
+
+  const first = runner.resolveOpen(0);
+  await opening;
+  assert.deepEqual(first.prompts, ["Task 1"]);
+  first.emit({
+    type: "settled",
+    result: {
+      output: "first done",
+      stderr: "",
+      usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0, turns: 1 },
+      malformedEventCount: 0,
+    },
+  });
+
+  const newest = manager.enqueue(requests(7), profiles, defaults);
+  const newestChildren = Array.from({ length: 7 }, (_, index) => runner.resolveOpen(laterCount + index + 1));
+  await newest;
+
+  assert.equal(reentered, true);
+  assert.deepEqual(newestChildren.map((child) => child.prompts), [
+    ["Task 1"], ["Task 2"], ["Task 3"], ["Task 4"], [], [], [],
+  ]);
+  assert.equal(manager.list().filter((session) => session.state === "open").length, 8);
+
+  for (const child of newestChildren.slice(0, 4)) {
+    child.emit({
+      type: "settled",
+      result: {
+        output: "done",
+        stderr: "",
+        usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0, turns: 1 },
+        malformedEventCount: 0,
+      },
+    });
+  }
+  await flush();
+
+  assert.deepEqual(newestChildren.map((child) => child.prompts), [
+    ["Task 1"], ["Task 2"], ["Task 3"], ["Task 4"], ["Task 5"], ["Task 6"], ["Task 7"],
+  ]);
+  assert.equal(new Set(newestChildren.flatMap((child) => child.prompts)).size, 7);
+});
+
 test("ready result snapshots exclude output and error payloads", async () => {
   const runner = new ControlledSessionRunner();
   const manager = new SubagentManager({ runner, now: () => 100 });

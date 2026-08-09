@@ -1191,11 +1191,13 @@ export class SubagentManager {
   }
 
   private moveOpenedSessionsToReadyQueue(): void {
-    for (;;) {
+    while (this.nextReadyId < this.nextId) {
       const entry = this.sessions.get(`job-${this.nextReadyId}`);
-      if (!entry || entry.session.state === "opening") return;
+      if (entry?.session.state === "opening") return;
       this.nextReadyId += 1;
-      if (entry.session.state === "open" && entry.session.generation.state === "queued") this.readyQueue.push(entry.session.id);
+      if (entry?.session.state === "open" && entry.session.generation.state === "queued") {
+        this.readyQueue.push(entry.session.id);
+      }
     }
   }
 
