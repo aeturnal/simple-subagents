@@ -348,8 +348,14 @@ export class SubagentManager {
 
     const generation = session.generation;
     const resumingHelp = generation.state === "waiting_for_parent" && entry.helpReply !== undefined;
+    const answeredHelpReportId = resumingHelp ? session.pendingHelpReportId : undefined;
+    const answeredHelpQuestion = resumingHelp ? session.pendingHelpQuestion : undefined;
     const prompt = resumingHelp ? entry.helpReply! : entry.generationPrompt ?? session.request.task;
     entry.generationPrompt = undefined;
+    if (entry.helpReportId === answeredHelpReportId) {
+      entry.helpReportId = undefined;
+      entry.helpQuestion = undefined;
+    }
     generation.state = "running";
     generation.startedAt ??= this.now();
     entry.partialResult = this.emptyPartialResult();
@@ -358,10 +364,10 @@ export class SubagentManager {
       await running.prompt(prompt);
       if (resumingHelp) {
         entry.helpReply = undefined;
-        entry.helpReportId = undefined;
-        entry.helpQuestion = undefined;
-        session.pendingHelpReportId = undefined;
-        session.pendingHelpQuestion = undefined;
+        if (session.pendingHelpReportId === answeredHelpReportId) {
+          session.pendingHelpReportId = undefined;
+          session.pendingHelpQuestion = undefined;
+        }
         session.errorMessage = undefined;
         this.notify();
       }
@@ -370,6 +376,10 @@ export class SubagentManager {
         if (session.state !== "open" || session.generation !== generation || generation.state !== "running" || !this.releaseActiveSlot(entry)) return;
         if (resumingHelp) {
           entry.helpReply = undefined;
+          if (session.pendingHelpReportId === answeredHelpReportId && entry.helpReportId === undefined) {
+            entry.helpReportId = answeredHelpReportId;
+            entry.helpQuestion = answeredHelpQuestion;
+          }
           generation.state = "waiting_for_parent";
           session.errorMessage = undefined;
         } else {
@@ -409,8 +419,6 @@ export class SubagentManager {
     if (entry.helpReportId !== undefined && entry.session.generation.state !== "cancelling") {
       entry.session.pendingHelpReportId = entry.helpReportId;
       entry.session.pendingHelpQuestion = entry.helpQuestion;
-      entry.queuedFollowUp = undefined;
-      this.removeQueuedId(this.followUpQueue, entry.session.id);
       entry.session.generation.state = "waiting_for_parent";
       entry.session.generation.result = undefined;
       entry.session.generation.resultState = "none";
@@ -488,7 +496,7 @@ export class SubagentManager {
     entry.session.failedAt = this.now();
     entry.session.errorMessage = failure.text;
     entry.queuedFollowUp = undefined;
-    entry.helpReply = undefined;
+    this.clearHelp(entry);
     entry.generationPrompt = undefined;
     this.removeQueuedId(this.followUpQueue, entry.session.id);
     this.removeQueuedId(this.readyQueue, entry.session.id);
@@ -518,7 +526,7 @@ export class SubagentManager {
 
   private clearQueuedWorkForClose(entry: InternalSession): void {
     entry.queuedFollowUp = undefined;
-    entry.helpReply = undefined;
+    this.clearHelp(entry);
     entry.generationPrompt = undefined;
     this.removeQueuedId(this.followUpQueue, entry.session.id);
     this.removeQueuedId(this.readyQueue, entry.session.id);
@@ -561,7 +569,12 @@ export class SubagentManager {
     if (entry.session.state !== "closing") return;
 
     const generation = entry.session.generation;
-    if (generation.state === "queued" || generation.state === "running" || generation.state === "cancelling") {
+    if (
+      generation.state === "queued"
+      || generation.state === "running"
+      || generation.state === "cancelling"
+      || generation.state === "waiting_for_parent"
+    ) {
       generation.state = "cancelled";
       generation.finishedAt = this.now();
     }
@@ -580,6 +593,14 @@ export class SubagentManager {
     entry.session.errorMessage = this.normalizeFailure(error).text;
     entry.rejectClose?.(error);
     this.notify();
+  }
+
+  private clearHelp(entry: InternalSession): void {
+    entry.helpReply = undefined;
+    entry.helpReportId = undefined;
+    entry.helpQuestion = undefined;
+    entry.session.pendingHelpReportId = undefined;
+    entry.session.pendingHelpQuestion = undefined;
   }
 
   private releaseActiveSlot(entry: InternalSession): boolean {
@@ -673,8 +694,12 @@ export class SubagentManager {
       entry.helpReportId = report.reportId;
       entry.helpQuestion = report.message;
     }
+    const protectedHelpIds = new Set([entry.helpReportId, entry.session.pendingHelpReportId]);
     while (entry.session.reportBytes + messageBytes > REPORT_INBOX_MAX_BYTES) {
-      const index = entry.session.reports.findIndex((candidate) => candidate.kind === "progress");
+      const progressIndex = entry.session.reports.findIndex((candidate) => candidate.kind === "progress");
+      const index = progressIndex >= 0
+        ? progressIndex
+        : entry.session.reports.findIndex((candidate) => !protectedHelpIds.has(candidate.reportId));
       if (index < 0) break;
       const [evicted] = entry.session.reports.splice(index, 1);
       if (!evicted) break;

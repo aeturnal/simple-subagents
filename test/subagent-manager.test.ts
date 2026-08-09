@@ -4,7 +4,7 @@ import { SubagentManager } from "../src/subagent-manager.js";
 import { CAPTURED_TEXT_MAX_BYTES, truncateUtf8 } from "../src/output.js";
 import { ControlledSession, ControlledSessionRunner } from "./helpers/controlled-session.ts";
 import type { SessionOpenOptions, SessionRunner } from "../src/session-runner.ts";
-import { REPORT_MAX_BYTES, type AgentProfile, type JobRequest, type SubagentSession } from "../src/types.ts";
+import { REPORT_INBOX_MAX_BYTES, REPORT_MAX_BYTES, type AgentProfile, type JobRequest, type SubagentSession } from "../src/types.ts";
 
 const profile: AgentProfile = {
   name: "reviewer",
@@ -121,6 +121,60 @@ class HelpReplyRejectOnceRunner implements SessionRunner {
 
   async open(_options: SessionOpenOptions): Promise<HelpReplyRejectOnceSession> {
     const session = new HelpReplyRejectOnceSession();
+    this.sessions.push(session);
+    return session;
+  }
+}
+
+class SynchronousHelpReplySession extends ControlledSession {
+  constructor(private readonly reportsNewHelp: boolean) {
+    super();
+  }
+
+  override async prompt(message: string): Promise<void> {
+    await super.prompt(message);
+    if (message !== "Parent answer") return;
+    if (this.reportsNewHelp) {
+      this.emit({ type: "report", reportId: "new-help", kind: "help_request", message: "A new question", timestamp: 102 });
+    }
+    this.emit({
+      type: "settled",
+      result: {
+        output: "reply complete",
+        stderr: "",
+        usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0, turns: 1 },
+        malformedEventCount: 0,
+      },
+    });
+  }
+}
+
+class SynchronousHelpReplyRunner implements SessionRunner {
+  readonly sessions: SynchronousHelpReplySession[] = [];
+
+  constructor(private readonly reportsNewHelp: boolean) {}
+
+  async open(_options: SessionOpenOptions): Promise<SynchronousHelpReplySession> {
+    const session = new SynchronousHelpReplySession(this.reportsNewHelp);
+    this.sessions.push(session);
+    return session;
+  }
+}
+
+class HelpReplyReportsThenRejectsSession extends ControlledSession {
+  override async prompt(message: string): Promise<void> {
+    await super.prompt(message);
+    if (message !== "Parent answer") return;
+    this.emit({ type: "report", reportId: "new-help", kind: "help_request", message: "n".repeat(REPORT_MAX_BYTES), timestamp: 100 });
+    throw new Error("child rejected help reply");
+  }
+}
+
+class HelpReplyReportsThenRejectsRunner implements SessionRunner {
+  readonly sessions: HelpReplyReportsThenRejectsSession[] = [];
+
+  async open(_options: SessionOpenOptions): Promise<HelpReplyReportsThenRejectsSession> {
+    const session = new HelpReplyReportsThenRejectsSession();
     this.sessions.push(session);
     return session;
   }
@@ -1432,6 +1486,220 @@ test("cancelled help request does not pause a later follow-up generation", async
   assert.equal(manager.get("job-1")?.generation.state, "completed");
   assert.equal(manager.get("job-1")?.pendingHelpReportId, undefined);
   assert.deepEqual(child.prompts, ["Task 1", "Ordinary follow-up"]);
+});
+
+test("synchronous settled help reply clears only the answered pending help", async () => {
+  const runner = new SynchronousHelpReplyRunner(false);
+  const manager = new SubagentManager({ runner, now: () => 100 });
+
+  await manager.enqueue(requests(1), profiles, defaults);
+  const child = runner.sessions[0];
+  assert.ok(child);
+  child.emit({ type: "report", reportId: "old-help", kind: "help_request", message: "Old question", timestamp: 101 });
+  child.emit({
+    type: "settled",
+    result: {
+      output: "stopped for help",
+      stderr: "",
+      usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0, turns: 1 },
+      malformedEventCount: 0,
+    },
+  });
+  await flush();
+
+  await manager.send("job-1", "Parent answer");
+  await flush();
+
+  const session = manager.get("job-1");
+  assert.equal(session?.generation.state, "completed");
+  assert.equal(session?.generation.resultState, "ready");
+  assert.equal(session?.pendingHelpReportId, undefined);
+  assert.equal(session?.pendingHelpQuestion, undefined);
+});
+
+test("synchronous new help and settlement leaves the new help waiting", async () => {
+  const runner = new SynchronousHelpReplyRunner(true);
+  const manager = new SubagentManager({ runner, now: () => 100 });
+
+  await manager.enqueue(requests(1), profiles, defaults);
+  const child = runner.sessions[0];
+  assert.ok(child);
+  child.emit({ type: "report", reportId: "old-help", kind: "help_request", message: "Old question", timestamp: 101 });
+  child.emit({
+    type: "settled",
+    result: {
+      output: "stopped for help",
+      stderr: "",
+      usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0, turns: 1 },
+      malformedEventCount: 0,
+    },
+  });
+  await flush();
+
+  await manager.send("job-1", "Parent answer");
+  await flush();
+
+  const session = manager.get("job-1");
+  assert.equal(session?.generation.state, "waiting_for_parent");
+  assert.equal(session?.generation.resultState, "none");
+  assert.equal(session?.pendingHelpReportId, "new-help");
+  assert.equal(session?.pendingHelpQuestion, "A new question");
+});
+
+test("help-only inbox evicts inactive help reports within its byte limit", async () => {
+  const runner = new ControlledSessionRunner();
+  const manager = new SubagentManager({ runner });
+
+  await manager.enqueue(requests(1), profiles, defaults);
+  const child = runner.sessions[0];
+  assert.ok(child);
+  for (let index = 1; index <= 13; index += 1) {
+    child.emit({ type: "report", reportId: `help-${index}`, kind: "help_request", message: "h".repeat(REPORT_MAX_BYTES), timestamp: index });
+  }
+
+  const session = manager.get("job-1");
+  assert.ok((session?.reportBytes ?? Infinity) <= REPORT_INBOX_MAX_BYTES);
+  assert.equal(session?.omittedReports, 1);
+  assert.deepEqual(session?.reports.map((report) => report.reportId), [
+    "help-1",
+    ...Array.from({ length: 11 }, (_, index) => `help-${index + 3}`),
+  ]);
+});
+
+test("mixed help inbox protects the pending and active help while evicting inactive help", async () => {
+  const runner = new HelpReplyReportsThenRejectsRunner();
+  const manager = new SubagentManager({ runner, now: () => 100 });
+
+  await manager.enqueue(requests(1), profiles, defaults);
+  const child = runner.sessions[0];
+  assert.ok(child);
+  for (let index = 1; index <= 12; index += 1) {
+    child.emit({
+      type: "report",
+      reportId: `help-${index}`,
+      kind: "help_request",
+      message: "h".repeat(REPORT_MAX_BYTES),
+      timestamp: index,
+    });
+  }
+  child.emit({
+    type: "settled",
+    result: {
+      output: "stopped for help",
+      stderr: "",
+      usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0, turns: 1 },
+      malformedEventCount: 0,
+    },
+  });
+  await flush();
+
+  await manager.send("job-1", "Parent answer");
+  await flush();
+
+  const session = manager.get("job-1");
+  assert.equal(session?.generation.state, "waiting_for_parent");
+  assert.equal(session?.pendingHelpReportId, "help-1");
+  assert.ok((session?.reportBytes ?? Infinity) <= REPORT_INBOX_MAX_BYTES);
+  assert.equal(session?.omittedReports, 1);
+  assert.deepEqual(session?.reports.map((report) => report.reportId), [
+    "help-1",
+    ...Array.from({ length: 10 }, (_, index) => `help-${index + 3}`),
+    "new-help",
+  ]);
+});
+
+test("queued normal follow-up runs after the resumed generation result is released", async () => {
+  const runner = new ControlledSessionRunner();
+  const manager = new SubagentManager({ runner, now: () => 100 });
+
+  await manager.enqueue(requests(1), profiles, defaults);
+  await manager.send("job-1", "Normal follow-up");
+  const child = runner.sessions[0];
+  assert.ok(child);
+  child.emit({ type: "report", reportId: "need-guidance", kind: "help_request", message: "Which API?", timestamp: 101 });
+  child.emit({
+    type: "settled",
+    result: {
+      output: "stopped for help",
+      stderr: "",
+      usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0, turns: 1 },
+      malformedEventCount: 0,
+    },
+  });
+  await flush();
+
+  await manager.send("job-1", "Parent answer");
+  child.emit({
+    type: "settled",
+    result: {
+      output: "resumed result",
+      stderr: "",
+      usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0, turns: 2 },
+      malformedEventCount: 0,
+    },
+  });
+  await flush();
+  manager.collect("job-1");
+  await flush();
+
+  assert.equal(manager.get("job-1")?.generation.number, 2);
+  assert.equal(manager.get("job-1")?.generation.state, "running");
+  assert.deepEqual(child.prompts, ["Task 1", "Parent answer", "Normal follow-up"]);
+});
+
+test("orderly close from help waiting cancels work and clears answerable help", async () => {
+  const runner = new ControlledSessionRunner();
+  const manager = new SubagentManager({ runner, now: () => 100 });
+
+  await manager.enqueue(requests(1), profiles, defaults);
+  const child = runner.sessions[0];
+  assert.ok(child);
+  child.emit({ type: "report", reportId: "need-guidance", kind: "help_request", message: "Which API?", timestamp: 101 });
+  child.emit({
+    type: "settled",
+    result: {
+      output: "stopped for help",
+      stderr: "",
+      usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0, turns: 1 },
+      malformedEventCount: 0,
+    },
+  });
+  await flush();
+
+  const closed = await manager.close("job-1");
+  assert.equal(closed.state, "closed");
+  assert.equal(closed.generation.state, "cancelled");
+  assert.equal(closed.pendingHelpReportId, undefined);
+  assert.equal(closed.pendingHelpQuestion, undefined);
+});
+
+test("unexpected close from help waiting fails work and clears answerable help", async () => {
+  const runner = new ControlledSessionRunner();
+  const manager = new SubagentManager({ runner, now: () => 100 });
+
+  await manager.enqueue(requests(1), profiles, defaults);
+  const child = runner.sessions[0];
+  assert.ok(child);
+  child.emit({ type: "report", reportId: "need-guidance", kind: "help_request", message: "Which API?", timestamp: 101 });
+  child.emit({
+    type: "settled",
+    result: {
+      output: "stopped for help",
+      stderr: "",
+      usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0, turns: 1 },
+      malformedEventCount: 0,
+    },
+  });
+  await flush();
+  child.exit({ exitCode: 1, expected: false, error: "child lost", stderr: "" });
+  await flush();
+
+  const session = manager.get("job-1");
+  assert.equal(session?.state, "failed");
+  assert.equal(session?.generation.state, "failed");
+  assert.equal(session?.pendingHelpReportId, undefined);
+  assert.equal(session?.pendingHelpQuestion, undefined);
+  await assert.rejects(manager.send("job-1", "Parent answer"), /failed/i);
 });
 
 test("snapshot APIs return independent structured clones", async () => {
