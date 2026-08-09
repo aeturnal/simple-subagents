@@ -733,9 +733,14 @@ export class PiRpcSessionRunner implements SessionRunner {
       finishStderr();
       const capturedStderr = getStderrCapture();
       const expected = closePromise !== undefined && !stdinFailed;
-      const capturedError = expected
-        ? undefined
-        : processError ?? truncateUtf8(`Child Pi RPC process exited unexpectedly (${signal ? `signal ${signal}` : `code ${code ?? 1}`})`, CAPTURED_TEXT_MAX_BYTES);
+      let capturedError: ReturnType<typeof truncateUtf8> | undefined;
+      if (!expected) {
+        const exitReason = signal ? `signal ${signal}` : `code ${code ?? 1}`;
+        capturedError = processError ?? truncateUtf8(
+          `Child Pi RPC process exited unexpectedly (${exitReason})`,
+          CAPTURED_TEXT_MAX_BYTES,
+        );
+      }
       const commandError = new Error(capturedError?.text ?? "Child Pi RPC process exited during close");
       releaseSessionResources(commandError, false);
       removeExitListeners();
@@ -924,7 +929,14 @@ export class PiRpcSessionRunner implements SessionRunner {
         }
       }
       const toolName = typeof event.toolName === "string" && SAFE_TOOL_NAMES.has(event.toolName) ? event.toolName : "tool";
-      const action = event.type === "tool_execution_start" ? "Started" : event.type === "tool_execution_update" ? "Updated" : "Completed";
+      let action: "Started" | "Updated" | "Completed";
+      if (event.type === "tool_execution_start") {
+        action = "Started";
+      } else if (event.type === "tool_execution_update") {
+        action = "Updated";
+      } else {
+        action = "Completed";
+      }
       this.emitProgress(child, `${action} ${toolName}`);
       return;
     }
@@ -1055,7 +1067,8 @@ export class PiRpcSessionRunner implements SessionRunner {
   private parseStdout(parser: StdoutParserState, data: Buffer): ParsedStdoutRecord[] {
     const records: ParsedStdoutRecord[] = [];
     let offset = 0;
-    while (offset < data.length) {
+    for (;;) {
+      if (offset >= data.length) return records;
       if (parser.discardUntilLineFeed) {
         const lineFeed = data.indexOf(0x0a, offset);
         if (lineFeed < 0) return records;
