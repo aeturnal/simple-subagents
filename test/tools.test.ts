@@ -2598,8 +2598,7 @@ test("runtime delivers help context only after settlement and resumes an immedia
   assert.equal(pi.sentMessages.length, 1);
   assert.deepEqual(pi.notifications, [["Subagent job-1 requested help.", "warning"]]);
   const delivered = pi.sentMessages[0];
-  assert.deepEqual(delivered?.options, { deliverAs: "nextTurn" });
-  assert.equal(Object.hasOwn(delivered?.options ?? {}, "triggerTurn"), false);
+  assert.deepEqual(delivered?.options, { deliverAs: "steer", triggerTurn: true });
   assert.equal(delivered?.message.customType, "simple-subagents-help");
   assert.equal(delivered?.message.display, true);
   assert.equal(Object.hasOwn(delivered?.message ?? {}, "details"), false);
@@ -2681,8 +2680,8 @@ test("runtime injects one newly selected help report per resumed run in the same
   assert.deepEqual(child.prompts, ["request repeated help", "Answer A", "Answer B"]);
   assert.deepEqual(manager.readInbox("job-1").map((report) => report.reportId), ["help-a", "help-a2", "help-b"]);
   assert.deepEqual(pi.sentMessages.map((message) => message.options), [
-    { deliverAs: "nextTurn" },
-    { deliverAs: "nextTurn" },
+    { deliverAs: "steer", triggerTurn: true },
+    { deliverAs: "steer", triggerTurn: true },
   ]);
   await pi.emit("session_shutdown", {}, ctx);
 });

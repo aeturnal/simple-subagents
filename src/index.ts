@@ -112,7 +112,7 @@ export function createSimpleSubagentsExtension(dependencies: ExtensionDependenci
               customType: HELP_MESSAGE_TYPE,
               content: help.content,
               display: true,
-            }, { deliverAs: "nextTurn" });
+            }, { deliverAs: "steer", triggerTurn: true });
           } catch {
             notify(HELP_DELIVERY_FAILURE);
             return;
