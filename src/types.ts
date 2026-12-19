@@ -38,6 +38,7 @@ export interface AgentProfile {
   systemPrompt: string;
   tools?: string[];
   model?: string;
+  modelPolicy?: "latest-stable-codex";
   thinking?: ThinkingLevel;
   source: "builtin" | "user";
   filePath?: string;

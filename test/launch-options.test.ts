@@ -69,6 +69,22 @@ test("resolves thinking with job, profile, parent, then model or Pi default prec
   }
 });
 
+test("opts into the newest stable Codex model in the pinned family", () => {
+  const pinned = profile("openai-codex/gpt-5.6-terra");
+  const optedIn = { ...pinned, modelPolicy: "latest-stable-codex" as const };
+  const availableModels = () => [
+    { provider: "openai-codex", id: "gpt-6.2-terra" },
+    { provider: "openai-codex", id: "gpt-6.10-terra" },
+    { provider: "openai-codex", id: "gpt-7-terra-preview" },
+    { provider: "openai-codex", id: "gpt-8-sol" },
+    { provider: "openai", id: "gpt-9-terra" },
+  ];
+  assert.equal(resolveLaunchOptions(request(), optedIn, { availableModels }).modelArgument, "openai-codex/gpt-6.10-terra");
+  assert.equal(resolveLaunchOptions(request({ model: "manual/model" }), optedIn, { availableModels }).modelArgument, "manual/model");
+  assert.equal(resolveLaunchOptions(request(), optedIn, { availableModels: () => availableModels().slice(2) }).modelArgument, pinned.model);
+  assert.equal(resolveLaunchOptions(request(), pinned, { availableModels }).modelArgument, pinned.model);
+});
+
 test("accepts every supported job thinking level", () => {
   for (const thinkingLevel of THINKING_LEVELS) {
     assert.deepEqual(

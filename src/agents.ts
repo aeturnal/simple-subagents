@@ -1,6 +1,7 @@
 import { readdir, readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { getAgentDir, parseFrontmatter } from "@earendil-works/pi-coding-agent";
+import { CODEX_PROFILE_MODEL } from "./launch-options.js";
 import { isThinkingLevel, modelThinkingSuffix } from "./thinking.js";
 import { THINKING_LEVELS, type AgentProfile } from "./types.js";
 
@@ -39,10 +40,14 @@ function isSupportedProfile(frontmatter: Record<string, unknown>): boolean {
   return source !== "project";
 }
 
-const profileThinkingError = (frontmatter: Record<string, unknown>): string | undefined => {
+const profileOptionsError = (frontmatter: Record<string, unknown>): string | undefined => {
   if (frontmatter.thinking !== undefined && !isThinkingLevel(frontmatter.thinking))
     return `thinking must be one of ${THINKING_LEVELS.join(", ")}`;
   const model = asTrimmedString(frontmatter.model);
+  if (frontmatter.modelPolicy !== undefined &&
+      (frontmatter.modelPolicy !== "latest-stable-codex" || !CODEX_PROFILE_MODEL.test(model))) {
+    return "modelPolicy must be latest-stable-codex with a stable, versioned openai-codex model pin";
+  }
   const suffix = model ? modelThinkingSuffix(model) : undefined;
   return suffix
     ? `model must not encode thinking with the reserved suffix :${suffix}; use thinking: ${suffix}`
@@ -70,6 +75,7 @@ function createAgent(filePath: string, frontmatter: Record<string, unknown>, bod
     systemPrompt: body.trim(),
     tools,
     model: model || undefined,
+    modelPolicy: frontmatter.modelPolicy === "latest-stable-codex" ? frontmatter.modelPolicy : undefined,
     thinking: isThinkingLevel(frontmatter.thinking) ? frontmatter.thinking : undefined,
     source: "user",
     filePath,
@@ -137,7 +143,7 @@ export async function discoverAgents(agentsDir: string): Promise<DiscoverAgentsR
       continue;
     }
 
-    const error = profileThinkingError(frontmatter);
+    const error = profileOptionsError(frontmatter);
     if (error) {
       diagnostics.push(`Skipped ${filePath}: ${error}`);
       continue;

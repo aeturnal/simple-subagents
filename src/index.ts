@@ -102,7 +102,9 @@ export function createSimpleSubagentsExtension(dependencies: ExtensionDependenci
           if (!ctx.hasUI) return;
           try {
             ctx.ui.notify(message, "warning");
-          } catch {}
+          } catch {
+            // A best-effort notification must not interrupt the job event listener.
+          }
         };
 
         if (event.type === "help_waiting") {
@@ -197,6 +199,7 @@ export function createSimpleSubagentsExtension(dependencies: ExtensionDependenci
           cwd: ctx.cwd,
           parentModel,
           thinkingLevel: ctx.thinkingLevel,
+          availableModels: () => ctx.modelRegistry.getAvailable(),
         };
       },
     };

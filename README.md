@@ -65,6 +65,17 @@ thinking: medium
 Return concise, line-referenced findings.
 ```
 
+### Latest stable Codex model by profile
+
+To opt in, add `modelPolicy: latest-stable-codex` next to the profile’s existing `model`:
+
+```yaml
+model: openai-codex/gpt-5.6-terra
+modelPolicy: latest-stable-codex
+```
+
+At launch, `simple-subagents` chooses the highest numeric version in the same family from Pi’s available catalog. Supported families are Sol, Terra, Luna, and Codex Spark. Only plain versioned IDs from `openai-codex` match; preview and experimental suffixes are excluded. If there is no match, the configured `model` is used as the fallback. An explicit per-job model still wins. Profiles without this setting keep their existing behavior, including `generic` inheriting the parent model.
+
 ### Per-job model and optional thinking
 
 Model overrides remain available by default. A start task can temporarily override its child model without changing the profile or parent session:

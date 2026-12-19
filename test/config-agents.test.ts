@@ -136,6 +136,21 @@ test("discovers generic and user markdown profiles", async () => {
   assert.equal(result.agents[1]?.systemPrompt, "Return line-referenced findings.");
 });
 
+test("accepts latest-stable Codex opt-in only with a supported fallback pin", async () => {
+  const agentsDir = await mkdtemp(join(tmpdir(), "simple-subagents-agents-"));
+  for (const [name, modelPolicy, model] of [
+    ["valid", "latest-stable-codex", "openai-codex/gpt-5.6-sol"],
+    ["wrong-provider", "latest-stable-codex", "openai/gpt-5.6-sol"],
+    ["unknown-policy", "latest", "openai-codex/gpt-5.6-sol"],
+  ]) {
+    await writeFile(join(agentsDir, `${name}.md`), `---\nname: ${name}\ndescription: Test profile\nmodel: ${model}\nmodelPolicy: ${modelPolicy}\n---\nTest.\n`);
+  }
+  const { agents, diagnostics } = await discoverAgents(agentsDir);
+  assert.deepEqual(agents.map(({ name }) => name), ["generic", "valid"]);
+  assert.equal(agents[1]?.modelPolicy, "latest-stable-codex");
+  assert.equal(diagnostics.filter((message) => message.includes("modelPolicy")).length, 2);
+});
+
 test("preserves every valid profile thinking level", async () => {
   const root = await mkdtemp(join(tmpdir(), "simple-subagents-agents-"));
   const agentsDir = join(root, "agents");

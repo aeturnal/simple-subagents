@@ -1,11 +1,15 @@
 import type { AgentProfile, JobRequest, LaunchThinkingSource, ThinkingLevel } from "./types.js";
 import { isThinkingLevel, modelThinkingSuffix } from "./thinking.js";
 
+export const CODEX_PROFILE_MODEL = /^openai-codex\/gpt-(\d+(?:\.\d+)*)-(sol|terra|luna|codex-spark)$/;
+const versionOrder = new Intl.Collator("en", { numeric: true });
+
 const CONTROL_CHARACTERS = /[\u0000-\u001f\u007f-\u009f]/u;
 
 export interface LaunchDefaults {
   parentModel?: string;
   thinkingLevel?: string;
+  availableModels?: () => readonly { provider: string; id: string }[];
 }
 
 export interface LaunchOptions {
@@ -15,6 +19,22 @@ export interface LaunchOptions {
   launchThinkingLevel?: ThinkingLevel;
   launchThinkingSource: LaunchThinkingSource;
   diagnostics: string[];
+}
+
+function latestProfileModel(profile: AgentProfile, defaults: LaunchDefaults): string | undefined {
+  if (profile.modelPolicy !== "latest-stable-codex") return;
+  const family = CODEX_PROFILE_MODEL.exec(profile.model ?? "")?.[2];
+  if (!family) return;
+
+  let latest: { model: string; version: string } | undefined;
+  for (const { provider, id } of defaults.availableModels?.() ?? []) {
+    const model = `${provider}/${id}`;
+    const match = CODEX_PROFILE_MODEL.exec(model);
+    if (!match || match[2] !== family) continue;
+    const version = match[1]!;
+    if (!latest || versionOrder.compare(version, latest.version) > 0) latest = { model, version };
+  }
+  return latest?.model;
 }
 
 export const resolveLaunchOptions = (
@@ -38,7 +58,7 @@ export const resolveLaunchOptions = (
     diagnostics.push(`Unsupported thinking level: ${String(request.thinkingLevel)}`);
   }
 
-  const modelArgument = request.model ?? profile.model ?? defaults.parentModel;
+  const modelArgument = request.model ?? latestProfileModel(profile, defaults) ?? profile.model ?? defaults.parentModel;
   let thinkingArgument: ThinkingLevel | undefined;
   let launchThinkingSource: LaunchThinkingSource = "model_or_pi_default";
   if (isThinkingLevel(request.thinkingLevel)) {
