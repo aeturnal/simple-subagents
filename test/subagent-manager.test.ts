@@ -395,15 +395,37 @@ test("help reply outcome records selection even on synchronous settlement or new
   }
 });
 
-test("capacity-blocked help reply and reentrant help reply report queued", async () => {
+test("cancel removes a capacity-blocked help reply and preserves its waiting snapshot", async () => {
   const runner = new ControlledSessionRunner();
   const manager = new SubagentManager({ runner });
   await manager.enqueue(requests(5), profiles, defaults);
+  await manager.send("job-1", "ordinary follow-up");
   runner.sessions[0]!.emit({ type: "report", reportId: "help", kind: "help_request", message: "question", timestamp: 1 });
   runner.sessions[0]!.emit({ type: "settled", result: sendResult });
   const outcome = await manager.send("job-1", "answer");
   assert.deepEqual([outcome.disposition, outcome.session.generation.number, outcome.session.generation.state], ["help_reply_queued", 1, "waiting_for_parent"]);
 
+  let replacement: ReturnType<typeof manager.send> | undefined;
+  let removingReply = false;
+  const unsubscribe = manager.subscribe(() => {
+    if (!removingReply) return;
+    removingReply = false;
+    runner.sessions[1]!.emit({ type: "settled", result: sendResult });
+    replacement = manager.send("job-1", "replacement answer");
+  });
+  removingReply = true;
+  const cancelled = await manager.cancel("job-1");
+  unsubscribe();
+  assert.ok(replacement);
+  await replacement;
+  assert.deepEqual([cancelled.generation.number, cancelled.queuedFollowUp, cancelled.generation.state], [1, true, "waiting_for_parent"]);
+  assert.equal(cancelled.pendingHelpReportId, "help");
+  assert.equal(manager.get("job-1")?.generation.state, "running");
+  assert.deepEqual(runner.sessions[0]?.prompts, ["Task 1", "replacement answer"]);
+  assert.equal(runner.sessions[0]?.abortCalls, 0);
+});
+
+test("reentrant help reply reports queued", async () => {
   const runner2 = new ControlledSessionRunner();
   const manager2 = new SubagentManager({ runner: runner2 });
   await manager2.enqueue(requests(2), profiles, defaults);
@@ -1366,7 +1388,9 @@ test("discard releases a ready result without exposing it or closing its session
   const discarded = manager.discard("job-1");
   assert.equal(formatterCalls, 0);
   assert.equal(discarded.state, "open");
+  assert.deepEqual([discarded.generation.number, discarded.queuedFollowUp, discarded.generation.state], [1, true, "completed"]);
   assert.equal(discarded.generation.resultState, "discarded");
+  assert.equal(manager.get("job-1")?.generation.number, 2);
   assert.equal("result" in discarded.generation, false);
   assert.equal("resultPreview" in discarded.generation, false);
   assert.deepEqual(runner.sessions[0]?.prompts, ["Task 1", "Follow up"]);
@@ -1577,6 +1601,134 @@ test("cancel aborts running work once, retains its slot, and keeps the session o
   assert.deepEqual(fifth.prompts, ["Task 5"]);
 });
 
+for (const response of ["acknowledgement", "rejection", "synchronous throw"] as const) {
+  const name = "cancel joins from the cancelling notification";
+  test(response === "acknowledgement" ? name : `${name} (${response})`, async () => {
+    const runner = new ControlledSessionRunner();
+    const manager = new SubagentManager({ runner });
+    await manager.enqueue(requests(1), profiles, defaults);
+    const child = runner.sessions[0]!;
+    const error = new Error("abort rejected");
+    let acknowledge!: () => void;
+    let reject!: (error: Error) => void;
+    const abort = new Promise<void>((resolve, rejectAbort) => { acknowledge = resolve; reject = rejectAbort; });
+    child.abort = () => {
+      child.abortCalls += 1;
+      if (response === "synchronous throw") throw error;
+      return abort;
+    };
+
+    let completed = 0;
+    const observeCancel = () => manager.cancel("job-1").then(
+      (value) => { completed += 1; return { status: "fulfilled", value } as const; },
+      (reason: unknown) => { completed += 1; return { status: "rejected", reason } as const; },
+    );
+    let joined: ReturnType<typeof observeCancel> | undefined;
+    let callsAtNotification: number | undefined;
+    const unsubscribe = manager.subscribe(([job]) => {
+      if (callsAtNotification !== undefined || job?.generation.state !== "cancelling") return;
+      callsAtNotification = child.abortCalls;
+      joined = observeCancel();
+    });
+    const first = observeCancel();
+    unsubscribe();
+    assert.equal(callsAtNotification, 0);
+    assert.ok(joined);
+    await new Promise<void>((resolve) => queueMicrotask(resolve));
+    assert.equal(child.abortCalls, 1);
+    let joinedAtAcknowledgement: ReturnType<typeof observeCancel> | undefined;
+    if (response !== "synchronous throw") {
+      assert.equal(completed, 0);
+      if (response === "acknowledgement") {
+        acknowledge();
+        queueMicrotask(() => {
+          child.emit({ type: "telemetry", usage: sendResult.usage });
+          joinedAtAcknowledgement = observeCancel();
+        });
+      } else reject(error);
+    }
+
+    const [original, repeated] = await Promise.all([first, joined]);
+    if (response === "acknowledgement") {
+      assert.equal(original.status, "fulfilled");
+      assert.deepEqual(repeated, original);
+      assert.deepEqual(await joinedAtAcknowledgement, original);
+      assert.equal(original.value.generation.number, 1);
+      assert.equal(original.value.generation.state, "cancelling");
+      assert.equal(original.value.generation.usage.turns, 0);
+      assert.equal(manager.get("job-1")?.generation.usage.turns, 1);
+    } else {
+      assert.equal(original.status, "rejected");
+      assert.equal(repeated.status, "rejected");
+      assert.equal(original.reason, error);
+      assert.equal(repeated.reason, error);
+      assert.equal(manager.get("job-1")?.generation.state, "running");
+    }
+  });
+}
+
+for (const rejectOldAbort of [false, true]) {
+  const name = "cancel preserves the settled generation across a second active abort";
+  test(rejectOldAbort ? `${name} (old abort rejects)` : name, async () => {
+    let now = 100;
+    const runner = new ControlledSessionRunner();
+    const manager = new SubagentManager({ runner, now: () => now });
+    await manager.enqueue(requests(1), profiles, defaults);
+    await manager.send("job-1", "follow-up");
+    const child = runner.sessions[0]!;
+    const aborts: Array<{ acknowledge: () => void; reject: (error: Error) => void }> = [];
+    child.abort = () => {
+      child.abortCalls += 1;
+      return new Promise<void>((acknowledge, reject) => { aborts.push({ acknowledge, reject }); });
+    };
+    let discarded = false;
+    const unsubscribe = manager.subscribe(([job]) => {
+      if (discarded || job?.generation.number !== 1 || job.generation.resultState !== "ready") return;
+      discarded = true;
+      manager.discard("job-1");
+    });
+
+    const first = manager.cancel("job-1");
+    now = 200;
+    child.emit({ type: "settled", result: { ...sendResult, model: "child-model" } });
+    unsubscribe();
+    assert.equal(discarded, true);
+    assert.equal(manager.get("job-1")?.generation.number, 2);
+    assert.equal(manager.get("job-1")?.generation.state, "running");
+    assert.deepEqual(child.prompts, ["Task 1", "follow-up"]);
+
+    const second = manager.cancel("job-1");
+    assert.equal(child.abortCalls, 2);
+    if (rejectOldAbort) {
+      const error = new Error("old abort rejected");
+      const rejected = assert.rejects(first, (failure: unknown) => failure === error);
+      aborts[0]!.reject(error);
+      await rejected;
+    } else {
+      aborts[0]!.acknowledge();
+      const cancelled = await first;
+      assert.deepEqual([cancelled.generation.number, cancelled.queuedFollowUp, cancelled.generation.state, cancelled.generation.resultState], [1, true, "cancelled", "ready"]);
+      assert.equal(cancelled.generation.usage.turns, 1);
+      assert.equal(cancelled.generation.finishedAt, 200);
+      assert.equal(cancelled.generation.reportedModel, "child-model");
+      assert.equal("result" in cancelled.generation, false);
+    }
+    assert.equal(manager.get("job-1")?.generation.state, "cancelling");
+    assert.equal(manager.get("job-1")?.errorMessage, undefined);
+    let joinedCompleted = false;
+    const joined = manager.cancel("job-1");
+    void joined.then(() => { joinedCompleted = true; });
+    await new Promise<void>((resolve) => queueMicrotask(resolve));
+    assert.equal(child.abortCalls, 2);
+    assert.equal(joinedCompleted, false);
+    aborts[1]!.acknowledge();
+    const [cancelling, repeated] = await Promise.all([second, joined]);
+    assert.deepEqual(repeated, cancelling);
+    assert.equal(cancelling.generation.number, 2);
+    assert.equal(cancelling.generation.state, "cancelling");
+  });
+}
+
 test("cancel rejects a closing session with cancelling work without a second abort or state change", async () => {
   const runner = new ControlledSessionRunner();
   const manager = new SubagentManager({ runner });
@@ -1782,14 +1934,23 @@ test("cancel removes a queued follow-up while preserving the ready current resul
   await flush();
 
   assert.equal(manager.get("job-1")?.cancellable, true);
-  await manager.cancel("job-1");
+  let replacement: ReturnType<typeof manager.send> | undefined;
+  const unsubscribe = manager.subscribe(([job]) => {
+    if (!replacement && job && !job.queuedFollowUp) replacement = manager.send("job-1", "Replacement follow-up");
+  });
+  const cancelled = await manager.cancel("job-1");
+  unsubscribe();
+  assert.ok(replacement);
+  await replacement;
 
-  assert.equal(manager.get("job-1")?.state, "open");
-  assert.equal(manager.get("job-1")?.generation.state, "completed");
-  assert.equal(manager.get("job-1")?.cancellable, false);
-  assert.equal(manager.get("job-1")?.generation.resultState, "ready");
-  assert.equal(collectCaptured(manager, "job-1")?.output, "first result");
+  assert.equal(cancelled.state, "open");
+  assert.deepEqual([cancelled.generation.number, cancelled.queuedFollowUp, cancelled.generation.state], [1, false, "completed"]);
+  assert.equal(cancelled.cancellable, false);
+  assert.equal(cancelled.generation.resultState, "ready");
+  assert.equal(manager.get("job-1")?.queuedFollowUp, true);
   assert.deepEqual(runner.sessions[0]?.prompts, ["Task 1"]);
+  assert.equal(collectCaptured(manager, "job-1")?.output, "first result");
+  assert.deepEqual(runner.sessions[0]?.prompts, ["Task 1", "Replacement follow-up"]);
   assert.equal(runner.sessions[0]?.abortCalls, 0);
   assert.equal(runner.sessions[0]?.closeCalls, 0);
 });
@@ -1803,11 +1964,22 @@ test("cancel removes a generation queued in the scheduler without prompting it",
   await enqueued;
 
   assert.equal(manager.get("job-5")?.cancellable, true);
-  await manager.cancel("job-5");
+  let replacement: ReturnType<typeof manager.send> | undefined;
+  const unsubscribe = manager.subscribe((sessions) => {
+    if (!replacement && sessions.find((job) => job.id === "job-5")?.generation.state === "cancelled") {
+      replacement = manager.send("job-5", "Replacement work");
+    }
+  });
+  const cancelled = await manager.cancel("job-5");
+  unsubscribe();
+  assert.ok(replacement);
+  await replacement;
 
-  assert.equal(manager.get("job-5")?.state, "open");
-  assert.equal(manager.get("job-5")?.generation.state, "cancelled");
-  assert.equal(manager.get("job-5")?.generation.resultState, "none");
+  assert.equal(cancelled.state, "open");
+  assert.deepEqual([cancelled.generation.number, cancelled.queuedFollowUp, cancelled.generation.state], [1, false, "cancelled"]);
+  assert.equal(cancelled.generation.resultState, "none");
+  assert.equal(manager.get("job-5")?.generation.number, 2);
+  assert.equal(manager.get("job-5")?.generation.state, "queued");
   assert.deepEqual(runner.sessions[4]?.prompts, []);
   assert.equal(runner.sessions[4]?.abortCalls, 0);
   assert.equal(runner.sessions[4]?.closeCalls, 0);
@@ -2377,7 +2549,9 @@ test("explicit close of an idle session releases its ready result and open slot"
   const closed = await manager.close("job-1");
 
   assert.equal(closed.state, "closed");
+  assert.deepEqual([closed.generation.number, closed.queuedFollowUp, closed.generation.state], [1, false, "completed"]);
   assert.equal(closed.generation.resultState, "discarded");
+  assert.deepEqual(await manager.close("job-1"), closed);
   assert.equal("resultPreview" in closed.generation, false);
   assert.throws(() => manager.collect("job-1"), rejectionKind("no_ready_result"));
   assert.equal(runner.sessions[0]?.abortCalls, 0);
@@ -2398,6 +2572,39 @@ test("explicit close of active work aborts once and closes without waiting for s
   assert.equal(runner.sessions[0]?.abortCalls, 1);
   assert.equal(runner.sessions[0]?.closeCalls, 1);
 });
+
+for (const closeFails of [false, true]) {
+  test(`cancel captures pending abort settlement when close ${closeFails ? "fails" : "succeeds"}`, async () => {
+    const closeError = new Error("close rejected");
+    const runner = new ControlledSessionRunner({ closeRejects: closeFails ? closeError : undefined });
+    const manager = new SubagentManager({ runner, now: () => 100 });
+    await manager.enqueue(requests(1), profiles, defaults);
+    const child = runner.sessions[0]!;
+    let acknowledge!: () => void;
+    child.abort = () => {
+      child.abortCalls += 1;
+      return new Promise<void>((resolve) => { acknowledge = resolve; });
+    };
+
+    const cancellation = manager.cancel("job-1");
+    const closing = manager.close("job-1");
+    if (closeFails) {
+      await assert.rejects(closing, (error: unknown) => error === closeError);
+      assert.equal(manager.get("job-1")?.state, "failed");
+      child.exit({ exitCode: 0, expected: true, stderr: "" });
+      await child.closed;
+    } else {
+      assert.equal((await closing).generation.state, "cancelled");
+    }
+    assert.equal(manager.get("job-1")?.state, "closed");
+    acknowledge();
+    const cancelled = await cancellation;
+    assert.equal(cancelled.state, closeFails ? "failed" : "closed");
+    assert.deepEqual([cancelled.generation.number, cancelled.queuedFollowUp, cancelled.generation.state, cancelled.generation.resultState], [1, false, "cancelled", "none"]);
+    assert.equal(cancelled.generation.finishedAt, 100);
+    assert.equal(child.abortCalls, 1);
+  });
+}
 
 test("closing state rejects sends and closes a child obtained by a deferred open without prompting", async () => {
   const runner = new ControlledSessionRunner({ deferOpens: true });

@@ -158,6 +158,12 @@ interface SendSelection {
   previous?: SubagentSessionSnapshot;
 }
 
+interface CancellationAttempt {
+  generation: number;
+  promise: Promise<SubagentSessionSnapshot>;
+  settled?: SubagentSessionSnapshot;
+}
+
 interface InternalSession {
   session: SubagentSession;
   launchProfile?: AgentProfile;
@@ -177,7 +183,7 @@ interface InternalSession {
   helpResumeUsage?: UsageStats;
   generationPrompt?: string;
   partialResult?: SessionResult;
-  cancellation?: Promise<void>;
+  cancellation?: CancellationAttempt;
   closePromise?: Promise<SubagentSessionSnapshot>;
   resolveClose?: (session: SubagentSessionSnapshot) => void;
   rejectClose?: (error: unknown) => void;
@@ -503,8 +509,7 @@ export class SubagentManager {
 
     const generation = entry.session.generation;
     if (generation.state === "cancelling") {
-      await entry.cancellation;
-      return this.snapshot(entry);
+      return entry.cancellation?.promise ?? this.snapshot(entry);
     }
 
     if (this.activeIds.has(id)) {
@@ -512,36 +517,24 @@ export class SubagentManager {
         throw new ManagerCommandRejection({ kind: "no_cancellable_work" }, `Session ${id} has no cancellable running child`);
       }
 
+      const outcome = deferred<SubagentSessionSnapshot>();
+      const attempt: CancellationAttempt = { generation: generation.number, promise: outcome.promise };
+      entry.cancellation = attempt;
       generation.state = "cancelling";
-      this.notify();
-      const cancellation = entry.running.abort().catch((error: unknown) => {
-        // A fatal channel failure leaves command acceptance unknown until child exit confirms it.
-        if (error instanceof SessionChannelFailureError) {
-          this.retainFatalChannelFailure(entry, error);
-          throw error;
-        }
-        queueMicrotask(() => {
-          if (entry.session.state !== "open" || entry.session.generation.state !== "cancelling") return;
-          entry.session.generation.state = "running";
-          entry.session.errorMessage = this.normalizeFailure(error).text;
-          this.notify();
-        });
-        throw error;
-      });
-      entry.cancellation = cancellation;
+      void this.abortGeneration(entry, entry.running, attempt).then(outcome.resolve, outcome.reject);
       try {
-        await cancellation;
+        return await attempt.promise;
       } finally {
-        if (entry.cancellation === cancellation) entry.cancellation = undefined;
+        if (entry.cancellation === attempt) entry.cancellation = undefined;
       }
-      return this.snapshot(entry);
     }
 
     if (entry.helpReply !== undefined && generation.state === "waiting_for_parent") {
       entry.helpReply = undefined;
       this.removeQueuedId(this.readyQueue, id);
+      const cancelled = this.snapshot(entry);
       this.notify();
-      return this.snapshot(entry);
+      return cancelled;
     }
 
     if (generation.state === "queued") {
@@ -559,11 +552,44 @@ export class SubagentManager {
     if (entry.queuedFollowUp !== undefined) {
       entry.queuedFollowUp = undefined;
       this.removeQueuedId(this.followUpQueue, id);
+      const cancelled = this.snapshot(entry);
       this.notify();
-      return this.snapshot(entry);
+      return cancelled;
     }
 
     throw new ManagerCommandRejection({ kind: "no_cancellable_work" }, `Session ${id} has no cancellable work`);
+  }
+
+  private async abortGeneration(entry: InternalSession, running: RunningSubagentSession, attempt: CancellationAttempt): Promise<SubagentSessionSnapshot> {
+    try {
+      this.notify();
+      await running.abort();
+      return attempt.settled ?? this.snapshot(entry);
+    } catch (error) {
+      if (error instanceof SessionChannelFailureError) {
+        // A fatal channel failure leaves command acceptance unknown until child exit confirms it.
+        this.retainFatalChannelFailure(entry, error);
+      } else {
+        // Let a concurrent child exit take precedence over rollback.
+        await Promise.resolve();
+        const { session } = entry;
+        if (entry.cancellation === attempt && session.state === "open"
+          && session.generation.number === attempt.generation && session.generation.state === "cancelling") {
+          session.generation.state = "running";
+          session.errorMessage = this.normalizeFailure(error).text;
+          this.notify();
+        }
+      }
+      throw error;
+    }
+  }
+
+  private captureCancelledSettlement(entry: InternalSession): void {
+    const attempt = entry.cancellation;
+    const { generation } = entry.session;
+    if (attempt?.generation === generation.number && generation.state === "cancelled") {
+      attempt.settled ??= this.snapshot(entry);
+    }
   }
 
   collect(id: string): PreparedCollection {
@@ -1012,6 +1038,7 @@ export class SubagentManager {
     entry.session.generation.state = entry.session.generation.state === "cancelling" ? "cancelled" : "completed";
     entry.session.generation.resultState = "ready";
     entry.session.generation.finishedAt = this.now();
+    this.captureCancelledSettlement(entry);
     this.pump();
     this.notify();
   }
@@ -1227,6 +1254,7 @@ export class SubagentManager {
     entry.session.generation.result = undefined;
     entry.session.state = "closed";
     this.releaseActiveSlot(entry);
+    this.captureCancelledSettlement(entry);
     const closed = this.snapshot(entry);
     this.pump();
     this.notify();
@@ -1256,6 +1284,7 @@ export class SubagentManager {
     entry.session.failedAt = this.now();
     entry.session.errorMessage = this.normalizeFailure(error).text;
     if (!entry.childPotentiallyLive) this.releaseActiveSlot(entry);
+    this.captureCancelledSettlement(entry);
     this.pump();
     this.notify();
     this.requestTombstonePrune();
