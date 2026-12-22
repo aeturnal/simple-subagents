@@ -267,7 +267,7 @@ export class SubagentManager {
   private readonly eventSubscribers = new Set<(event: SubagentManagerEvent) => void>();
   private readonly tombstoneProtections = new Map<string, number>();
   private readonly readyQueue: string[] = [];
-  private readonly followUpQueue: string[] = [];
+  private readonly followUpQueue = new Map<string, symbol>();
   private readonly activeIds = new Set<string>();
   private nextId = 1;
   private nextReadyId = 1;
@@ -528,7 +528,7 @@ export class SubagentManager {
 
     if (target === "follow_up") {
       entry.work.cancelFollowUp();
-      this.removeQueuedId(this.followUpQueue, id);
+      this.followUpQueue.delete(id);
       const cancelled = this.snapshot(entry);
       this.notify();
       return cancelled;
@@ -770,7 +770,7 @@ export class SubagentManager {
       entry.followUpSelection = selection;
       try {
         entry.work.queueFollowUp(message);
-        this.followUpQueue.push(id);
+        this.followUpQueue.set(id, Symbol());
         this.pump();
         this.notify();
         return { disposition: selection.selected ? "follow_up_started" : "follow_up_queued", session: this.sendSnapshot(entry, selection) };
@@ -1035,7 +1035,7 @@ export class SubagentManager {
     entry.session.state = "failed";
     entry.session.failedAt = this.now();
     entry.session.errorMessage = failure.text;
-    this.removeQueuedId(this.followUpQueue, entry.session.id);
+    this.followUpQueue.delete(entry.session.id);
     this.removeQueuedId(this.readyQueue, entry.session.id);
     entry.work.failUnexpectedExit(failure, exit, () => this.now());
 
@@ -1060,7 +1060,7 @@ export class SubagentManager {
   }
 
   private clearQueuedWorkForClose(entry: InternalSession): void {
-    this.removeQueuedId(this.followUpQueue, entry.session.id);
+    this.followUpQueue.delete(entry.session.id);
     this.removeQueuedId(this.readyQueue, entry.session.id);
     entry.work.beginClose();
   }
@@ -1127,30 +1127,24 @@ export class SubagentManager {
   }
 
   private scheduleEligibleFollowUps(): void {
-    const queuedIds = this.followUpQueue.splice(0);
-    for (let index = 0; index < queuedIds.length; index += 1) {
-      const id = queuedIds[index]!;
+    // Keep FIFO positions in place until promotion commits. A replacement is appended.
+    for (const [id, submission] of this.followUpQueue) {
       const entry = this.sessions.get(id);
-      if (!entry || entry.session.state !== "open") continue;
+      if (!entry || entry.session.state !== "open") {
+        this.followUpQueue.delete(id);
+        continue;
+      }
 
       const { work } = entry;
+      if (!work.canPromoteFollowUp) continue;
       const { number } = work.current();
-      try {
-        const promoted = work.promoteFollowUp(() => {
-          const createdAt = this.now();
-          for (const selection of entry.sendSelections ?? []) {
-            if (selection.generation === number) selection.previous = this.snapshot(entry);
-          }
-          return createdAt;
-        });
-        if (!promoted) {
-          if (work.hasQueuedFollowUp) this.followUpQueue.push(id);
-          continue;
-        }
-      } catch (error) {
-        this.followUpQueue.push(...queuedIds.slice(index));
-        throw error;
+      const createdAt = this.now();
+      if (this.followUpQueue.get(id) !== submission) continue;
+      for (const selection of entry.sendSelections ?? []) {
+        if (selection.generation === number) selection.previous = this.snapshot(entry);
       }
+      if (this.followUpQueue.get(id) !== submission || !work.promoteFollowUp(() => createdAt)) continue;
+      this.followUpQueue.delete(id);
       entry.session.errorMessage = undefined;
       entry.generationSelection = entry.followUpSelection;
       if (entry.generationSelection) entry.generationSelection.generation = work.current().number;

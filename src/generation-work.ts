@@ -29,7 +29,7 @@ const boundedModel = (model: string | undefined): string | undefined =>
 export class GenerationWork {
   private generation: SubagentGeneration;
   private generationPrompt?: string;
-  private followUp?: string;
+  private followUp?: { readonly message: string };
   private partialResult?: SessionResult;
   private helpReply?: string;
   private helpCandidate?: SubagentReport;
@@ -47,6 +47,9 @@ export class GenerationWork {
   current(): Readonly<SubagentGeneration> { return this.generation; }
   get promptAttempt(): PromptAttempt | undefined { return this.attempt; }
   get hasQueuedFollowUp(): boolean { return this.followUp !== undefined; }
+  get canPromoteFollowUp(): boolean {
+    return this.hasQueuedFollowUp && this.generation.resultState !== "ready" && isTerminal(this.generation.state);
+  }
   get hasQueuedHelpReply(): boolean { return this.helpReply !== undefined; }
   get pendingHelpFields(): { pendingHelpReportId?: string; pendingHelpQuestion?: string } {
     return this.pendingHelpInitialized
@@ -56,17 +59,17 @@ export class GenerationWork {
 
   queueHelpReply(message: string): void { this.helpReply = message; }
   cancelHelpReply(): void { this.helpReply = undefined; }
-  queueFollowUp(message: string): void { this.followUp = message; }
+  queueFollowUp(message: string): void { this.followUp = { message }; }
   cancelFollowUp(): void { this.followUp = undefined; }
 
   promoteFollowUp(now: () => number): boolean {
-    const generation = this.generation;
-    if (this.followUp === undefined || generation.resultState === "ready" || !isTerminal(generation.state)) return false;
+    const followUp = this.followUp;
+    if (!followUp || !this.canPromoteFollowUp) return false;
     const createdAt = now();
-    // The clock can throw or reenter close/cancel before allocation commits.
-    if (this.followUp === undefined) return false;
-    this.generation = createGeneration(generation.number + 1, createdAt);
-    this.generationPrompt = this.followUp;
+    // Reentry can replace a submission even with identical text.
+    if (this.followUp !== followUp || !this.canPromoteFollowUp) return false;
+    this.generation = createGeneration(this.generation.number + 1, createdAt);
+    this.generationPrompt = followUp.message;
     this.followUp = undefined;
     this.partialResult = undefined;
     this.clearHelp();

@@ -10,6 +10,7 @@ import {
   SessionChannelFailureError,
   TrackedSessionOpenError,
   type SessionOpenOptions,
+  type SessionResult,
   type SessionRunner,
 } from "../src/session-runner.ts";
 import {
@@ -50,6 +51,14 @@ const capturingManager = (options: ConstructorParameters<typeof SubagentManager>
 const collectCaptured = (manager: SubagentManager, id: string) => {
   manager.collect(id);
   return capturedResults.get(manager)!.generation.result;
+};
+
+// Inspect only the owner's retained capture; snapshots cannot prove it was released.
+const retainedCapture = (manager: SubagentManager, id: string): Readonly<SessionResult> | undefined => {
+  type Entry = { work: { readonly partialResult?: Readonly<SessionResult> } };
+  const entry = (manager as unknown as { sessions: ReadonlyMap<string, Entry> }).sessions.get(id);
+  assert.ok(entry);
+  return entry.work.partialResult;
 };
 
 const profiles = new Map([[profile.name, profile]]);
@@ -1157,6 +1166,41 @@ test("follow-up allocation failure preserves the queue for a later scheduler ret
   assert.match(manager.collect("job-1").content, /second/u);
 });
 
+test("replacing a follow-up during allocation keeps the replacement behind earlier submissions", async () => {
+  const runner = new ControlledSessionRunner();
+  const dispatched: string[] = [];
+  let reenter = false;
+  let cancelled: ReturnType<SubagentManager["cancel"]> | undefined;
+  let replacement: ReturnType<SubagentManager["send"]> | undefined;
+  const manager = new SubagentManager({ runner, now: () => {
+    if (reenter) {
+      reenter = false;
+      manager.discard("job-2");
+      cancelled = manager.cancel("job-1");
+      // The same message is still a different submission.
+      replacement = manager.send("job-1", "First message");
+    }
+    return 100;
+  } });
+  await manager.enqueue(requests(2), profiles, defaults);
+  for (const [index, child] of runner.sessions.entries()) {
+    child.emit({ type: "settled", result: sendResult });
+    child.prompt = async (message) => { dispatched.push(`${index + 1}: ${message}`); };
+  }
+  await manager.send("job-1", "First message");
+  await manager.send("job-2", "Second message");
+
+  reenter = true;
+  manager.discard("job-1");
+
+  assert.equal((await cancelled)?.queuedFollowUp, false);
+  const sent = await replacement;
+  assert.equal(sent?.disposition, "follow_up_queued");
+  assert.equal(sent?.session.generation.number, 1);
+  assert.deepEqual(dispatched, ["2: Second message", "1: First message"]);
+  assert.deepEqual(manager.list().map(({ generation }) => generation.number), [2, 2]);
+});
+
 test("follow-up snapshot failure preserves current and later queued work for retry", async () => {
   const runner = new ControlledSessionRunner();
   const manager = new SubagentManager({ runner });
@@ -1315,7 +1359,9 @@ test("collect keeps only a safe preview when an idle child exits unexpectedly", 
   });
   await flush();
 
+  assert.equal(retainedCapture(manager, "job-1")?.output, releasedOutput);
   assert.equal(collectCaptured(manager, "job-1")?.output, releasedOutput);
+  assert.equal(retainedCapture(manager, "job-1"), undefined);
 
   runner.sessions[0]?.exit({ exitCode: 1, expected: false, error: "child lost after collect", stderr: "" });
   await flush();
@@ -1346,7 +1392,9 @@ test("discard keeps no result content when an idle child exits unexpectedly", as
   });
   await flush();
 
+  assert.equal(retainedCapture(manager, "job-1")?.output, "PRIVATE_DISCARDED_OUTPUT");
   manager.discard("job-1");
+  assert.equal(retainedCapture(manager, "job-1"), undefined);
 
   runner.sessions[0]?.exit({ exitCode: 1, expected: false, error: "child lost after discard", stderr: "" });
   await flush();
@@ -2753,9 +2801,13 @@ test("explicit close clears a ready generation private capture", async () => {
   });
   await flush();
 
-  const closed = await manager.close("job-1");
+  assert.equal(retainedCapture(manager, "job-1")?.output, "PRIVATE_CLOSED_OUTPUT");
+  const closing = manager.close("job-1");
+  assert.equal(retainedCapture(manager, "job-1"), undefined);
+  const closed = await closing;
   assert.equal(closed.state, "closed");
   assert.equal(closed.generation.resultState, "discarded");
+  assert.equal(retainedCapture(manager, "job-1"), undefined);
   assert.throws(() => manager.collect("job-1"), rejectionKind("no_ready_result"));
   assert.doesNotMatch(JSON.stringify(closed), /PRIVATE_CLOSED_(?:OUTPUT|STDERR|ERROR)/u);
 });
@@ -3550,8 +3602,6 @@ test("unexpected exit preserves released results and makes only missing results 
       const oversized = "x".repeat(CAPTURED_TEXT_MAX_BYTES + 1);
       child.exit({ exitCode: 1, expected: false, error: oversized, stderr: oversized });
       await flush();
-      child.exit({ exitCode: 2, expected: false, stderr: "late exit" });
-      child.failClosed(new Error("late closed rejection"));
       child.emit({ ...candidate, reportId: "late question" });
       child.emit({ type: "settled", result: sendResult });
       await flush();
@@ -3598,18 +3648,27 @@ test("child failure from a rejected closed promise releases capacity without an 
   assert.deepEqual(runner.sessions[4]?.prompts, ["Task 5"]);
 });
 
-test("unexpected child loss emits one bounded session_failed event without private child data", async () => {
-  const runner = new ControlledSessionRunner();
-  const manager = new SubagentManager({ runner, now: () => 100 });
+test("duplicate RPC process exit notifications emit one bounded session_failed event without private child data", async () => {
+  const child = new RpcChild(1, false);
+  const runner = new PiRpcSessionRunner({ spawnProcess: () => child });
+  const manager = capturingManager({ runner, now: () => 100 });
   const events: unknown[] = [];
   manager.subscribeEvents((event) => events.push(event));
 
-  await manager.enqueue(requests(1), profiles, defaults);
-  const child = runner.sessions[0];
-  assert.ok(child);
-  child.emit({ type: "output", text: "PRIVATE_OUTPUT" });
-  child.exit({ exitCode: 1, expected: false, error: "PRIVATE_EXIT_ERROR", stderr: "PRIVATE_STDERR" });
-  child.exit({ exitCode: 1, expected: false, error: "PRIVATE_LATE_EXIT", stderr: "PRIVATE_LATE_STDERR" });
+  await manager.enqueue(requests(1), new Map([[profile.name, { ...profile, systemPrompt: "" }]]), defaults);
+  child.emitRecords({
+    type: "message_update",
+    assistantMessageEvent: { type: "text_delta", delta: "PRIVATE_OUTPUT" },
+  });
+  child.stderr.emit("data", Buffer.from("PRIVATE_STDERR"));
+  child.emit("error", new Error("PRIVATE_EXIT_ERROR"));
+  child.emit("exit", 1, null);
+  await flush();
+  assert.deepEqual(events, []); // Only process close confirms exit.
+
+  child.close(1);
+  await flush();
+  child.close(2);
   await flush();
 
   assert.deepEqual(events, [{
@@ -3619,7 +3678,11 @@ test("unexpected child loss emits one bounded session_failed event without priva
     reason: "unexpected_child_exit",
     partialResultReady: true,
   }]);
-  assert.doesNotMatch(JSON.stringify(events), /PRIVATE_OUTPUT|PRIVATE_EXIT_ERROR|PRIVATE_STDERR|PRIVATE_LATE_EXIT|PRIVATE_LATE_STDERR/u);
+  assert.doesNotMatch(JSON.stringify(events), /PRIVATE_OUTPUT|PRIVATE_EXIT_ERROR|PRIVATE_STDERR/u);
+  const captured = collectCaptured(manager, "job-1");
+  assert.equal(captured?.output, "PRIVATE_OUTPUT");
+  assert.equal(captured?.stderr, "PRIVATE_STDERR");
+  assert.equal(captured?.errorMessage, "PRIVATE_EXIT_ERROR");
 });
 
 test("session_failed events exclude prompt failures, cancellation settlement, explicit close, and open failure", async () => {
