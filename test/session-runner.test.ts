@@ -1209,6 +1209,87 @@ const activeCloseTimer = (timers: Array<{ callback: () => void; delay: number; c
   return timer;
 };
 
+test("abort timeout during close does not cancel explicit escalation", async () => {
+  const child = new FakeChildProcess();
+  const { timers, dependencies } = closeTimers();
+  const session = await openReadySession(child, dependencies);
+  const rejectedAbort = assert.rejects(session.abort(), { name: "SessionChannelFailureError" });
+  const closing = session.close();
+  assert.equal(session.close(), closing);
+  const rejectedClose = assert.rejects(closing, /did not exit after SIGKILL/u);
+
+  activeCloseTimer(timers).callback(); // 5s: TERM
+  const [abortDeadline, killDeadline] = timers.filter((timer) => !timer.cleared);
+  assert.ok(abortDeadline && killDeadline);
+  abortDeadline.callback(); // 10s: abort deadline was registered first
+  await rejectedAbort;
+  assert.equal(killDeadline.cleared, false);
+  killDeadline.callback(); // 10s: KILL
+  activeCloseTimer(timers).callback(); // 15s: resistant child
+  await rejectedClose;
+  assert.deepEqual(child.signals, ["SIGTERM", "SIGKILL"]);
+  let exited = false;
+  void session.closed.then(() => { exited = true; });
+  child.emit("error", new Error("late process error"));
+  child.stdin.emit("error", new Error("late stdin error"));
+  await Promise.resolve();
+  assert.equal(exited, false);
+  child.close();
+  assert.equal((await session.closed).expected, true);
+});
+
+for (const afterExit of [false, true]) {
+  test(afterExit ? "signal failure after exit cannot fall back" : "superseded TERM failure cannot fall back or fail close", async () => {
+    const child = new FakeChildProcess();
+    child.pid = 123;
+    child.signalResults.push(false);
+    const { timers, dependencies } = closeTimers();
+    let resolveTerm!: (delivered: boolean) => void;
+    let rejectTerm!: (error: Error) => void;
+    const term = new Promise<boolean>((resolve, reject) => {
+      resolveTerm = resolve;
+      rejectTerm = reject;
+    });
+    const session = await openReadySession(child, {
+      ...dependencies,
+      platform: "win32",
+      signalProcessTree: (_target, signal) => signal === "SIGTERM" ? term : true,
+    });
+    const closing = session.close();
+    void closing.catch(() => {});
+    activeCloseTimer(timers).callback();
+    if (afterExit) {
+      child.close();
+      rejectTerm(new Error("late TERM failure"));
+    } else {
+      activeCloseTimer(timers).callback();
+      resolveTerm(false);
+    }
+    await new Promise<void>((resolve) => setImmediate(resolve));
+    assert.deepEqual(child.signals, []);
+    if (!afterExit) child.close();
+    await closing;
+  });
+}
+
+test("synchronous close during signal does not install a timer or fall back", async () => {
+  const child = new FakeChildProcess();
+  child.pid = 123;
+  const { timers, dependencies } = closeTimers();
+  const session = await openReadySession(child, {
+    ...dependencies,
+    signalProcessTree: () => {
+      child.close();
+      return false;
+    },
+  });
+  const closing = session.close();
+  activeCloseTimer(timers).callback();
+  await closing;
+  assert.deepEqual(child.signals, []);
+  assert.ok(timers.every((timer) => timer.cleared));
+});
+
 for (const command of ["prompt", "steer", "abort"] as const) {
   test(`asynchronous stdin error during ${command} rejects pending commands once and tracks bounded termination`, async () => {
     const child = new FakeChildProcess();

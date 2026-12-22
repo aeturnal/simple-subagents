@@ -527,8 +527,9 @@ export class PiRpcSessionRunner implements SessionRunner {
     });
   }
 
-  private signalSessionProcess(child: SpawnedSessionProcess, signal: NodeJS.Signals): boolean | Promise<boolean> {
+  private signalSessionProcess(child: SpawnedSessionProcess, signal: NodeJS.Signals, isCurrent: () => boolean): boolean | Promise<boolean> {
     const signalChild = (): boolean => {
+      if (!isCurrent()) return false;
       try {
         return child.kill(signal);
       } catch {
@@ -571,6 +572,7 @@ export class PiRpcSessionRunner implements SessionRunner {
     return new Promise<void>((resolve) => {
       let exited = false;
       let killTimer: unknown;
+      let signalStep = 0;
       const removeListeners = () => {
         child.removeListener("close", onClose);
         child.removeListener("error", onError);
@@ -587,8 +589,9 @@ export class PiRpcSessionRunner implements SessionRunner {
         // An error event does not prove that the already-spawned process exited.
       };
       const signal = (value: NodeJS.Signals) => {
+        const step = ++signalStep;
         try {
-          const delivered = this.signalSessionProcess(child, value);
+          const delivered = this.signalSessionProcess(child, value, () => !exited && step === signalStep);
           if (typeof delivered !== "boolean") {
             void delivered.catch(() => {
               // Liveness remains tracked until the process emits close.
@@ -627,6 +630,7 @@ export class PiRpcSessionRunner implements SessionRunner {
     let closeTimer: unknown;
     let closePromise: Promise<void> | undefined;
     let closeAttemptSettled = false;
+    let signalStep = 0;
     let resourcesReleased = false;
     let stdinFailed = false;
     let channelFailure: SessionChannelFailureError | undefined;
@@ -709,12 +713,14 @@ export class PiRpcSessionRunner implements SessionRunner {
       rejectCloseAttempt(error);
     };
     const sendSignal = (signal: NodeJS.Signals) => {
+      const step = ++signalStep;
+      const isCurrent = () => !exited && !closeAttemptSettled && step === signalStep;
       const complete = (delivered: boolean) => {
-        if (exited || closeAttemptSettled || delivered) return;
+        if (!isCurrent() || delivered) return;
         failCloseAttempt(new Error(`Failed to send ${signal} to child Pi RPC process`));
       };
       try {
-        const delivered = this.signalSessionProcess(child, signal);
+        const delivered = this.signalSessionProcess(child, signal, isCurrent);
         if (typeof delivered === "boolean") complete(delivered);
         else void delivered.then(complete, () => complete(false));
       } catch {
@@ -766,6 +772,10 @@ export class PiRpcSessionRunner implements SessionRunner {
     const failChannel = (error: SessionChannelFailureError) => {
       if (exited || channelFailure) return;
       channelFailure = error;
+      if (closePromise) {
+        rejectPendingCommands(error);
+        return;
+      }
       stdinFailed = true;
       processError = truncateUtf8(error.message, CAPTURED_TEXT_MAX_BYTES);
       clearCloseTimer();
