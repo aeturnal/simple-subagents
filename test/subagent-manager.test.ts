@@ -3,7 +3,7 @@ import { EventEmitter } from "node:events";
 import test from "node:test";
 import { projectJobStatus } from "../src/job-status.js";
 import { SubagentManager } from "../src/subagent-manager.js";
-import { CAPTURED_TEXT_MAX_BYTES, truncateUtf8 } from "../src/output.js";
+import { CAPTURED_TEXT_MAX_BYTES, formatCollectedResult, truncateUtf8 } from "../src/output.js";
 import { ControlledSession, ControlledSessionRunner } from "./helpers/controlled-session.ts";
 import {
   PiRpcSessionRunner,
@@ -33,6 +33,19 @@ const profile: AgentProfile = {
   description: "Reviews code",
   systemPrompt: "Review carefully.",
   source: "user",
+};
+
+const capturedResults = new WeakMap<SubagentManager, SubagentSession>();
+const capturingManager = (options: ConstructorParameters<typeof SubagentManager>[0]): SubagentManager => {
+  const manager = new SubagentManager({ ...options, formatResult: (session) => {
+    capturedResults.set(manager, session);
+    return formatCollectedResult(session);
+  } });
+  return manager;
+};
+const collectCaptured = (manager: SubagentManager, id: string) => {
+  manager.collect(id);
+  return capturedResults.get(manager)!.generation.result;
 };
 
 const profiles = new Map([[profile.name, profile]]);
@@ -111,10 +124,10 @@ test("manager APIs retain only the safe agent name while runner open receives th
   const listed = manager.list();
   const fetched = manager.get(created.id);
   const waited = await manager.waitFor({ ids: [created.id], until: "all", timeoutMs: 100 });
-  const peeked = manager.peekReadyResult(created.id);
   const collected = manager.collect(created.id);
   const closed = await manager.close(created.id);
-  const sessionSurfaces = [created, ...listed, fetched, peeked, collected, closed].filter((value) => value !== undefined);
+  const sessionSurfaces = [created, ...listed, fetched, closed].filter((value) => value !== undefined);
+  assert.equal(collected.facts.taskPreview, "Task details remain available");
 
   for (const session of sessionSurfaces) {
     assert.deepEqual(session.profile, { name: privateProfile.name });
@@ -622,9 +635,17 @@ test("ready result snapshots exclude output and error payloads", async () => {
   assert.equal("resultPreview" in (generation ?? {}), false);
 });
 
-test("peekReadyResult returns a deep clone of only the current ready generation", async () => {
+test("collect formats a detached ready generation without changing retained facts", async () => {
   const runner = new ControlledSessionRunner();
-  const manager = new SubagentManager({ runner, now: () => 100 });
+  const manager = new SubagentManager({ runner, now: () => 100, formatResult: (session) => {
+    assert.equal(session.generation.resultState, "ready");
+    const content = formatCollectedResult(session);
+    session.request.task = "mutated task";
+    session.profile.name = "mutated agent";
+    session.generation.result!.output = "mutated result";
+    session.generation.result!.usage.input = 99;
+    return content;
+  } });
 
   await manager.enqueue(requests(1), profiles, defaults);
   runner.sessions[0]?.emit({
@@ -638,23 +659,14 @@ test("peekReadyResult returns a deep clone of only the current ready generation"
   });
   await flush();
 
-  const peeked = manager.peekReadyResult("job-1");
-  peeked.request.task = "mutated task";
-  peeked.profile.name = "mutated agent";
-  peeked.generation.result!.output = "mutated result";
-  peeked.generation.result!.usage.input = 99;
-
-  const retry = manager.peekReadyResult("job-1");
-  assert.equal(retry.generation.number, 1);
-  assert.equal(retry.generation.resultState, "ready");
-  assert.equal(retry.request.task, "Task 1");
-  assert.equal(retry.profile.name, "reviewer");
-  assert.equal(retry.generation.result?.output, "original result");
-  assert.equal(retry.generation.result?.usage.input, 1);
-  assert.equal(manager.get("job-1")?.generation.resultState, "ready");
+  const collected = manager.collect("job-1");
+  assert.match(collected.content, /original result/u);
+  assert.equal(collected.facts.taskPreview, "Task 1");
+  assert.equal(manager.get("job-1")?.profile.name, "reviewer");
+  assert.equal(manager.get("job-1")?.generation.usage.input, 1);
 });
 
-test("peekReadyResult does not notify or release a queued follow-up", async () => {
+test("collect releases a queued follow-up and notifies", async () => {
   const runner = new ControlledSessionRunner();
   const manager = new SubagentManager({ runner, now: () => 100 });
 
@@ -673,19 +685,18 @@ test("peekReadyResult does not notify or release a queued follow-up", async () =
   let notifications = 0;
   const unsubscribe = manager.subscribe(() => { notifications += 1; });
 
-  const peeked = manager.peekReadyResult("job-1");
-
-  assert.equal(peeked.generation.number, 1);
-  assert.equal(peeked.generation.resultState, "ready");
   assert.equal(notifications, 1);
   assert.equal(manager.get("job-1")?.blockedByResult, true);
   assert.deepEqual(runner.sessions[0]?.prompts, ["Task 1"]);
 
-  manager.collect("job-1");
+  const collected = manager.collect("job-1");
+  assert.equal(collected.facts.generationNumber, 1);
+  assert.match(collected.content, /ready result/u);
+  assert.ok(notifications > 1);
   unsubscribe();
   assert.equal(manager.get("job-1")?.generation.number, 2);
   assert.deepEqual(runner.sessions[0]?.prompts, ["Task 1", "Follow up"]);
-  assert.throws(() => manager.peekReadyResult("job-1"), /ready result/i);
+  assert.throws(() => manager.collect("job-1"), /ready result/i);
 });
 
 test("safe generation snapshots retain cloned live and final telemetry without payload text", async () => {
@@ -837,7 +848,7 @@ test("safe snapshots and status distinguish queued follow-up from its result bar
 
 test("collect returns the full ready result before releasing it and starts its queued follow-up", async () => {
   const runner = new ControlledSessionRunner();
-  const manager = new SubagentManager({ runner, now: () => 100 });
+  const manager = capturingManager({ runner, now: () => 100 });
   const result = {
     output: "full result",
     stderr: "private stderr",
@@ -852,11 +863,14 @@ test("collect returns the full ready result before releasing it and starts its q
   result.usage.input = 99;
 
   const collected = manager.collect("job-1");
-  assert.equal(collected.state, "open");
-  assert.equal(collected.generation.resultState, "collected");
-  assert.deepEqual(collected.generation.result, {
-    ...result,
+  assert.equal(collected.facts.sessionState, "open");
+  assert.equal(collected.facts.resultState, "collected");
+  assert.match(collected.content, /full result/u);
+  assert.deepEqual(capturedResults.get(manager)?.generation.result, {
+    output: "full result",
+    stderr: "private stderr",
     usage: { input: 1, output: 2, cacheRead: 3, cacheWrite: 4, cost: 5, turns: 6 },
+    malformedEventCount: 7,
   });
   assert.equal(manager.get("job-1")?.generation.resultState, "none");
   assert.equal("resultPreview" in (manager.get("job-1")?.generation ?? {}), false);
@@ -903,9 +917,174 @@ test("collected snapshots retain a bounded terminal-safe output preview without 
   assert.ok(closed.generation.resultPreview?.startsWith("first line\n"));
 });
 
-test("collect prepares its returned snapshot before releasing the ready result", async () => {
+test("collect returns the consumed generation even when release advances the session", async () => {
   const runner = new ControlledSessionRunner();
-  const manager = new SubagentManager({ runner, now: () => 100 });
+  const manager = new SubagentManager({ runner });
+  await manager.enqueue(requests(1), profiles, defaults);
+  await manager.send("job-1", "Follow up");
+  runner.sessions[0]!.emit({ type: "settled", result: { output: "first result", stderr: "", usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0, turns: 1 }, malformedEventCount: 0 } });
+  const collected = manager.collect("job-1");
+  assert.equal(collected.facts.generationNumber, 1);
+  assert.equal(collected.facts.resultState, "collected");
+  assert.match(collected.content, /first result/u);
+  assert.equal(manager.get("job-1")?.generation.number, 2);
+});
+
+test("collect preparation failure keeps the result ready and blocks follow-up until retry", async () => {
+  const runner = new ControlledSessionRunner();
+  let fail = true;
+  const manager = new SubagentManager({ runner, formatResult: (session: SubagentSession) => {
+    if (fail) throw new Error("formatter failure");
+    return formatCollectedResult(session);
+  } });
+  await manager.enqueue(requests(1), profiles, defaults);
+  await manager.send("job-1", "Follow up");
+  runner.sessions[0]!.emit({ type: "settled", result: { output: "still ready", stderr: "", usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0, turns: 1 }, malformedEventCount: 0 } });
+  let notifications = 0;
+  const unsubscribe = manager.subscribe(() => { notifications += 1; });
+  const beforeCollect = notifications;
+  assert.throws(() => manager.collect("job-1"), { reason: "preparation_failed" });
+  assert.equal(manager.get("job-1")?.generation.resultState, "ready");
+  assert.equal(notifications, beforeCollect);
+  assert.equal(manager.get("job-1")?.generation.number, 1);
+  fail = false;
+  assert.match(manager.collect("job-1").content, /still ready/u);
+  assert.equal(manager.get("job-1")?.generation.number, 2);
+  unsubscribe();
+});
+
+test("collect rejects a stale selection without releasing replacement work", async () => {
+  const runner = new ControlledSessionRunner();
+  let manager: SubagentManager;
+  manager = new SubagentManager({ runner, formatResult: (session: SubagentSession) => {
+    const content = formatCollectedResult(session);
+    manager.discard("job-1");
+    runner.sessions[0]!.emit({ type: "settled", result: { output: "replacement", stderr: "", usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0, turns: 1 }, malformedEventCount: 0 } });
+    return content;
+  } });
+  await manager.enqueue(requests(1), profiles, defaults);
+  await manager.send("job-1", "Follow up");
+  runner.sessions[0]!.emit({ type: "settled", result: { output: "original", stderr: "", usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0, turns: 1 }, malformedEventCount: 0 } });
+  assert.throws(() => manager.collect("job-1"), { reason: "release_failed" });
+  assert.equal(manager.get("job-1")?.generation.number, 2);
+  assert.equal(manager.get("job-1")?.generation.resultState, "ready");
+});
+
+test("collect returns prepared content when a post-commit scheduling effect throws", async () => {
+  const runner = new ControlledSessionRunner();
+  const manager = new SubagentManager({ runner });
+  await manager.enqueue(requests(1), profiles, defaults);
+  await manager.send("job-1", "Follow up");
+  runner.sessions[0]!.emit({ type: "settled", result: { output: "committed result", stderr: "", usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0, turns: 1 }, malformedEventCount: 0 } });
+  const internal = manager as unknown as { moveOpenedSessionsToReadyQueue: () => void };
+  const original = internal.moveOpenedSessionsToReadyQueue;
+  internal.moveOpenedSessionsToReadyQueue = function () {
+    internal.moveOpenedSessionsToReadyQueue = original;
+    throw new Error("one-shot scheduling failure before mutation");
+  };
+  const collected = manager.collect("job-1");
+  assert.match(collected.content, /committed result/u);
+  assert.equal(collected.facts.generationNumber, 1);
+  assert.throws(() => manager.collect("job-1"), /ready result/i);
+  assert.equal(manager.get("job-1")?.queuedFollowUp, true);
+  await flush();
+  assert.equal(manager.get("job-1")?.generation.number, 2);
+  assert.deepEqual(runner.sessions[0]?.prompts, ["Task 1", "Follow up"]);
+  runner.sessions[0]!.emit({ type: "settled", result: { output: "follow-up result", stderr: "", usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0, turns: 1 }, malformedEventCount: 0 } });
+  assert.match(manager.collect("job-1").content, /follow-up result/u);
+});
+
+test("follow-up allocation failure preserves the queue for a later scheduler retry", async () => {
+  const runner = new ControlledSessionRunner();
+  let failClock = false;
+  const manager = new SubagentManager({ runner, now: () => {
+    if (failClock) { failClock = false; throw new Error("allocation clock failed"); }
+    return 100;
+  } });
+  await manager.enqueue(requests(1), profiles, defaults);
+  await manager.send("job-1", "Follow up");
+  runner.sessions[0]!.emit({ type: "settled", result: { output: "first", stderr: "", usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0, turns: 1 }, malformedEventCount: 0 } });
+  failClock = true;
+  assert.match(manager.collect("job-1").content, /first/u);
+  assert.equal(manager.get("job-1")?.queuedFollowUp, true);
+  await flush();
+  assert.equal(manager.get("job-1")?.generation.number, 2);
+  assert.deepEqual(runner.sessions[0]?.prompts, ["Task 1", "Follow up"]);
+  runner.sessions[0]!.emit({ type: "settled", result: { output: "second", stderr: "", usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0, turns: 1 }, malformedEventCount: 0 } });
+  assert.match(manager.collect("job-1").content, /second/u);
+});
+
+test("dispatch clock failure leaves allocated follow-up queued for retry", async () => {
+  const runner = new ControlledSessionRunner();
+  let readsUntilFailure = 0;
+  const manager = new SubagentManager({ runner, now: () => {
+    if (readsUntilFailure > 0 && --readsUntilFailure === 0) throw new Error("dispatch clock failed");
+    return 100;
+  } });
+  await manager.enqueue(requests(1), profiles, defaults);
+  await manager.send("job-1", "Original follow-up prompt");
+  runner.sessions[0]!.emit({ type: "settled", result: { output: "first", stderr: "", usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0, turns: 1 }, malformedEventCount: 0 } });
+  readsUntilFailure = 2;
+  assert.match(manager.collect("job-1").content, /first/u);
+  assert.equal(readsUntilFailure, 0);
+  assert.equal(manager.get("job-1")?.generation.number, 2);
+  assert.equal(manager.get("job-1")?.generation.state, "queued");
+  assert.equal((manager as unknown as { activeIds: Set<string> }).activeIds.has("job-1"), false);
+  assert.deepEqual(runner.sessions[0]?.prompts, ["Task 1"]);
+  await flush();
+  assert.equal(manager.get("job-1")?.generation.state, "running");
+  assert.deepEqual(runner.sessions[0]?.prompts, ["Task 1", "Original follow-up prompt"]);
+  runner.sessions[0]!.emit({ type: "settled", result: { output: "second", stderr: "", usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0, turns: 1 }, malformedEventCount: 0 } });
+  assert.match(manager.collect("job-1").content, /second/u);
+});
+
+test("pre-prompt snapshot failure does not strand follow-up dispatch", async () => {
+  const runner = new ControlledSessionRunner();
+  const manager = new SubagentManager({ runner });
+  await manager.enqueue(requests(1), profiles, defaults);
+  await manager.send("job-1", "Follow up");
+  runner.sessions[0]!.emit({ type: "settled", result: { output: "first", stderr: "", usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0, turns: 1 }, malformedEventCount: 0 } });
+  const list = manager.list.bind(manager);
+  let failures = 0;
+  manager.list = () => {
+    manager.list = list;
+    failures += 1;
+    throw new Error("one-shot snapshot failure");
+  };
+  assert.match(manager.collect("job-1").content, /first/u);
+  assert.equal(failures, 1);
+  assert.deepEqual(runner.sessions[0]?.prompts, ["Task 1", "Follow up"]);
+  runner.sessions[0]!.emit({ type: "settled", result: { output: "second", stderr: "", usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0, turns: 1 }, malformedEventCount: 0 } });
+  assert.match(manager.collect("job-1").content, /second/u);
+  await flush();
+});
+
+test("post-commit pump retry stops after one further failure", async () => {
+  const runner = new ControlledSessionRunner();
+  const manager = new SubagentManager({ runner });
+  await manager.enqueue(requests(1), profiles, defaults);
+  await manager.send("job-1", "Follow up");
+  runner.sessions[0]!.emit({ type: "settled", result: { output: "first", stderr: "", usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0, turns: 1 }, malformedEventCount: 0 } });
+  const internal = manager as unknown as { moveOpenedSessionsToReadyQueue: () => void };
+  const original = internal.moveOpenedSessionsToReadyQueue;
+  let attempts = 0;
+  internal.moveOpenedSessionsToReadyQueue = () => { attempts += 1; throw new Error("persistent failure"); };
+  assert.match(manager.collect("job-1").content, /first/u);
+  await flush();
+  await flush();
+  assert.equal(attempts, 2);
+  assert.equal(manager.get("job-1")?.queuedFollowUp, true);
+  internal.moveOpenedSessionsToReadyQueue = original;
+});
+
+test("collect classifies preview preparation failure before releasing the ready result", async () => {
+  const runner = new ControlledSessionRunner();
+  let failPreview = false;
+  const manager = new SubagentManager({ runner, now: () => 100, formatResult: (session: SubagentSession) => {
+    const content = formatCollectedResult(session);
+    failPreview = true;
+    return content;
+  } });
 
   await manager.enqueue(requests(1), profiles, defaults);
   runner.sessions[0]?.emit({
@@ -919,21 +1098,23 @@ test("collect prepares its returned snapshot before releasing the ready result",
   });
   await flush();
 
-  type InternalEntry = { session: { profile: { name: string; uncloneable?: () => void } } };
-  const entry = (manager as unknown as { sessions: Map<string, InternalEntry> }).sessions.get("job-1");
-  assert.ok(entry);
-  entry.session.profile.uncloneable = () => {};
+  type InternalEntry = { session: { generation: { result: { output: string } } } };
+  const entry = (manager as unknown as { sessions: Map<string, InternalEntry> }).sessions.get("job-1")!;
+  const result = entry.session.generation.result;
+  Object.defineProperty(result, "output", { configurable: true, enumerable: true, get: () => {
+    if (failPreview) throw new Error("preview failure");
+    return "still ready";
+  } });
 
-  assert.throws(() => manager.collect("job-1"));
-  delete entry.session.profile.uncloneable;
-
+  assert.throws(() => manager.collect("job-1"), { reason: "release_failed" });
+  failPreview = false;
   assert.equal(manager.get("job-1")?.generation.resultState, "ready");
-  assert.equal(manager.peekReadyResult("job-1").generation.result?.output, "still ready");
+  assert.equal(result.output, "still ready");
 });
 
 test("collect clears its private capture before an idle child exits unexpectedly", async () => {
   const runner = new ControlledSessionRunner();
-  const manager = new SubagentManager({ runner });
+  const manager = capturingManager({ runner });
   const releasedOutput = `${"safe preview ".repeat(100)}PRIVATE_RELEASED_FULL_TAIL`;
 
   await manager.enqueue(requests(1), profiles, defaults);
@@ -950,7 +1131,7 @@ test("collect clears its private capture before an idle child exits unexpectedly
   });
   await flush();
 
-  assert.equal(manager.collect("job-1").generation.result?.output, releasedOutput);
+  assert.equal(collectCaptured(manager, "job-1")?.output, releasedOutput);
   type InternalEntry = { partialResult?: unknown };
   const entry = (manager as unknown as { sessions: Map<string, InternalEntry> }).sessions.get("job-1");
   assert.equal(entry?.partialResult, undefined);
@@ -1001,7 +1182,11 @@ test("discard clears its private capture before an idle child exits unexpectedly
 
 test("discard releases a ready result without exposing it or closing its session", async () => {
   const runner = new ControlledSessionRunner();
-  const manager = new SubagentManager({ runner });
+  let formatterCalls = 0;
+  const manager = new SubagentManager({ runner, formatResult: (session: SubagentSession) => {
+    formatterCalls += 1;
+    return formatCollectedResult(session);
+  } });
 
   await manager.enqueue(requests(1), profiles, defaults);
   await manager.send("job-1", "Follow up");
@@ -1018,6 +1203,7 @@ test("discard releases a ready result without exposing it or closing its session
   await flush();
 
   const discarded = manager.discard("job-1");
+  assert.equal(formatterCalls, 0);
   assert.equal(discarded.state, "open");
   assert.equal(discarded.generation.resultState, "discarded");
   assert.equal("result" in discarded.generation, false);
@@ -1098,7 +1284,7 @@ test("silent RPC prompt timeout keeps the fifth generation queued until the chil
       (timer as { cleared: boolean }).cleared = true;
     },
   });
-  const manager = new SubagentManager({ runner, now: () => 100 });
+  const manager = capturingManager({ runner, now: () => 100 });
   const publicProfile = { ...profile, systemPrompt: "" };
 
   await manager.enqueue(requests(5), new Map([[publicProfile.name, publicProfile]]), defaults);
@@ -1139,7 +1325,7 @@ test("silent RPC prompt timeout keeps the fifth generation queued until the chil
   await flush();
 
   assert.equal(manager.get("job-1")?.state, "failed");
-  assert.equal(manager.collect("job-1").generation.result?.output, "");
+  assert.equal(collectCaptured(manager, "job-1")?.output, "");
   assert.deepEqual(
     fifth.writes
       .map((write) => JSON.parse(write) as { type: string; message?: string })
@@ -1190,7 +1376,7 @@ test("synchronous prompt settlement records a started generation before completi
 
 test("cancel aborts running work once, retains its slot, and keeps the session open after settlement", async () => {
   const runner = new ControlledSessionRunner({ deferOpens: true });
-  const manager = new SubagentManager({ runner });
+  const manager = capturingManager({ runner });
 
   const enqueued = manager.enqueue(requests(5), profiles, defaults);
   for (let index = 0; index < 4; index += 1) runner.resolveOpen(index);
@@ -1226,7 +1412,7 @@ test("cancel aborts running work once, retains its slot, and keeps the session o
   assert.equal(manager.get("job-1")?.generation.state, "cancelled");
   assert.equal(manager.get("job-1")?.generation.resultState, "ready");
   assert.equal(manager.get("job-1")?.cancellable, false);
-  assert.equal(manager.collect("job-1").generation.result?.output, "partial result");
+  assert.equal(collectCaptured(manager, "job-1")?.output, "partial result");
   assert.deepEqual(fifth.prompts, ["Task 5"]);
 });
 
@@ -1419,7 +1605,7 @@ test("cancel rolls back running work when the child rejects abort with a safe di
 
 test("cancel removes a queued follow-up while preserving the ready current result", async () => {
   const runner = new ControlledSessionRunner();
-  const manager = new SubagentManager({ runner });
+  const manager = capturingManager({ runner });
 
   await manager.enqueue(requests(1), profiles, defaults);
   await manager.send("job-1", "Do another review");
@@ -1441,7 +1627,7 @@ test("cancel removes a queued follow-up while preserving the ready current resul
   assert.equal(manager.get("job-1")?.generation.state, "completed");
   assert.equal(manager.get("job-1")?.cancellable, false);
   assert.equal(manager.get("job-1")?.generation.resultState, "ready");
-  assert.equal(manager.collect("job-1").generation.result?.output, "first result");
+  assert.equal(collectCaptured(manager, "job-1")?.output, "first result");
   assert.deepEqual(runner.sessions[0]?.prompts, ["Task 1"]);
   assert.equal(runner.sessions[0]?.abortCalls, 0);
   assert.equal(runner.sessions[0]?.closeCalls, 0);
@@ -1827,7 +2013,7 @@ test("sequential closes retain only the newest bounded tombstones without reusin
 
 test("dead failures retain bounded reports and partial results only for the newest tombstones", async () => {
   const runner = new ControlledSessionRunner();
-  const manager = new SubagentManager({ runner });
+  const manager = capturingManager({ runner });
   const total = SESSION_TOMBSTONE_MAX_ITEMS + 2;
 
   for (let index = 1; index <= total; index += 1) {
@@ -1857,7 +2043,7 @@ test("dead failures retain bounded reports and partial results only for the newe
   assert.equal(newest?.state, "failed");
   assert.equal(newest?.generation.resultState, "ready");
   assert.equal(newest?.reports[0]?.message, `partial report ${total}`);
-  assert.equal(manager.collect(`job-${total}`).generation.result?.output, `partial result ${total}`);
+  assert.equal(collectCaptured(manager, `job-${total}`)?.output, `partial result ${total}`);
   assert.equal(manager.list().length, SESSION_TOMBSTONE_MAX_ITEMS);
   assert.equal(manager.hasOpenChildren(), false);
   assert.ok(runner.sessions.every((session) => session.closeCalls === 0));
@@ -2571,7 +2757,7 @@ test("child failure while opening bounds its error and releases open capacity", 
 
 test("unexpected close during running work retains bounded partial output and releases capacity", async () => {
   const runner = new ControlledSessionRunner();
-  const manager = new SubagentManager({ runner, now: () => 100 });
+  const manager = capturingManager({ runner, now: () => 100 });
   const error = "e".repeat(CAPTURED_TEXT_MAX_BYTES + 10);
   const stderr = "s".repeat(CAPTURED_TEXT_MAX_BYTES + 10);
 
@@ -2598,7 +2784,7 @@ test("unexpected close during running work retains bounded partial output and re
   assert.equal(runner.sessions[0]?.prompts.includes("Do not run this follow-up"), false);
   assert.equal(JSON.stringify(failed).includes("private reasoning"), false);
 
-  const collected = manager.collect("job-1").generation.result;
+  const collected = collectCaptured(manager, "job-1");
   assert.equal(collected?.output, "partial output");
   assert.deepEqual(collected?.usage, { input: 1, output: 2, cacheRead: 3, cacheWrite: 4, cost: 5, turns: 6 });
   assert.equal(collected?.model, "openai/test");
@@ -2609,7 +2795,7 @@ test("unexpected close during running work retains bounded partial output and re
 
 test("child loss after a capacity-blocked follow-up excludes the prior generation partial result", async () => {
   const runner = new ControlledSessionRunner({ deferOpens: true });
-  const manager = new SubagentManager({ runner, now: () => 100 });
+  const manager = capturingManager({ runner, now: () => 100 });
   const enqueued = manager.enqueue(requests(5), profiles, defaults);
   for (let index = 0; index < 5; index += 1) runner.resolveOpen(index);
   await enqueued;
@@ -2642,7 +2828,7 @@ test("child loss after a capacity-blocked follow-up excludes the prior generatio
   first.exit({ exitCode: 1, expected: false, error: "child lost", stderr: "" });
   await flush();
 
-  const failed = manager.collect("job-1").generation.result;
+  const failed = collectCaptured(manager, "job-1");
   assert.equal(failed?.output, "");
   assert.deepEqual(failed?.usage, { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0, turns: 0 });
   assert.equal(failed?.model, undefined);
@@ -2650,7 +2836,7 @@ test("child loss after a capacity-blocked follow-up excludes the prior generatio
 
 test("unexpected close retains runner-provided bounded truncation metadata", async () => {
   const runner = new ControlledSessionRunner();
-  const manager = new SubagentManager({ runner, now: () => 100 });
+  const manager = capturingManager({ runner, now: () => 100 });
   const boundedError = "e".repeat(CAPTURED_TEXT_MAX_BYTES);
   const boundedStderr = "s".repeat(CAPTURED_TEXT_MAX_BYTES);
 
@@ -2665,7 +2851,7 @@ test("unexpected close retains runner-provided bounded truncation metadata", asy
   });
   await flush();
 
-  const result = manager.collect("job-1").generation.result;
+  const result = collectCaptured(manager, "job-1");
   assert.equal(result?.errorMessage, boundedError);
   assert.deepEqual(result?.errorTruncation, { originalBytes: CAPTURED_TEXT_MAX_BYTES + 10, keptBytes: CAPTURED_TEXT_MAX_BYTES });
   assert.equal(result?.stderr, boundedStderr);
@@ -2692,7 +2878,7 @@ test("unexpected close during cancellation fails the session instead of marking 
 
 test("unexpected close while idle preserves its ready result and records failure metadata", async () => {
   const runner = new ControlledSessionRunner();
-  const manager = new SubagentManager({ runner, now: () => 100 });
+  const manager = capturingManager({ runner, now: () => 100 });
 
   await manager.enqueue(requests(1), profiles, defaults);
   runner.sessions[0]?.emit({
@@ -2712,12 +2898,12 @@ test("unexpected close while idle preserves its ready result and records failure
   assert.equal(manager.get("job-1")?.generation.state, "completed");
   assert.equal(manager.get("job-1")?.generation.resultState, "ready");
   assert.equal(manager.get("job-1")?.errorMessage, "child lost while idle");
-  assert.equal(manager.collect("job-1").generation.result?.output, "ready result");
+  assert.equal(collectCaptured(manager, "job-1")?.output, "ready result");
 });
 
 test("child failure from a rejected closed promise releases capacity without an unhandled rejection", async () => {
   const runner = new ControlledSessionRunner();
-  const manager = new SubagentManager({ runner, now: () => 100 });
+  const manager = capturingManager({ runner, now: () => 100 });
 
   await manager.enqueue(requests(6), profiles, defaults);
   runner.sessions[0]?.failClosed(new Error("closed promise rejected"));
@@ -2727,7 +2913,7 @@ test("child failure from a rejected closed promise releases capacity without an 
   assert.equal(manager.get("job-1")?.generation.state, "failed");
   assert.equal(manager.get("job-1")?.generation.resultState, "ready");
   assert.equal(manager.get("job-1")?.errorMessage, "closed promise rejected");
-  assert.equal(manager.collect("job-1").generation.result?.errorMessage, "closed promise rejected");
+  assert.equal(collectCaptured(manager, "job-1")?.errorMessage, "closed promise rejected");
   assert.deepEqual(runner.sessions[4]?.prompts, ["Task 5"]);
 });
 
@@ -3320,7 +3506,7 @@ test("help resume adds prompt-local telemetry and settled usage to the same gene
 
   assert.deepEqual(manager.get("job-1")?.generation.usage, total);
   const collected = manager.collect("job-1");
-  assert.deepEqual(collected.generation.result?.usage, total);
+  assert.match(collected.content, /final answer/u);
   assert.deepEqual(manager.get("job-1")?.generation.usage, total);
   for (let index = 1; index < observedUsage.length; index += 1) {
     for (const field of ["input", "output", "cacheRead", "cacheWrite", "cost", "turns"] as const) {
@@ -3358,7 +3544,7 @@ test("a rejected help reply retry does not add the pre-help usage twice", async 
 
 test("a rejected help reply preserves the pre-help partial result if the child exits", async () => {
   const runner = new HelpReplyRejectOnceRunner();
-  const manager = new SubagentManager({ runner, now: () => 100 });
+  const manager = capturingManager({ runner, now: () => 100 });
   const beforeHelp = {
     output: "partial before help",
     stderr: "pre-help stderr",
@@ -3384,12 +3570,12 @@ test("a rejected help reply preserves the pre-help partial result if the child e
   child.exit({ exitCode: 1, expected: false, stderr: "" });
   await flush();
 
-  assert.deepEqual(manager.collect("job-1").generation.result, beforeHelp);
+  assert.deepEqual(collectCaptured(manager, "job-1"), beforeHelp);
 });
 
 test("an accepted help reply preserves the pre-help partial result if the child exits before output", async () => {
   const runner = new ControlledSessionRunner();
-  const manager = new SubagentManager({ runner, now: () => 100 });
+  const manager = capturingManager({ runner, now: () => 100 });
   const beforeHelp = {
     output: "partial before help",
     stderr: "pre-help stderr",
@@ -3411,7 +3597,7 @@ test("an accepted help reply preserves the pre-help partial result if the child 
   child.exit({ exitCode: 1, expected: false, stderr: "" });
   await flush();
 
-  const result = manager.collect("job-1").generation.result;
+  const result = collectCaptured(manager, "job-1");
   assert.equal(result?.output, beforeHelp.output);
   assert.equal(result?.stderr, beforeHelp.stderr);
   assert.deepEqual(result?.outputTruncation, beforeHelp.outputTruncation);
@@ -3421,7 +3607,7 @@ test("an accepted help reply preserves the pre-help partial result if the child 
 
 test("resumed output and stderr replace rather than concatenate the pre-help partial result", async () => {
   const runner = new ControlledSessionRunner();
-  const manager = new SubagentManager({ runner, now: () => 100 });
+  const manager = capturingManager({ runner, now: () => 100 });
 
   await manager.enqueue(requests(1), profiles, defaults);
   const child = runner.sessions[0];
@@ -3446,7 +3632,7 @@ test("resumed output and stderr replace rather than concatenate the pre-help par
   child.exit({ exitCode: 1, expected: false, stderr: "resumed stderr" });
   await flush();
 
-  const result = manager.collect("job-1").generation.result;
+  const result = collectCaptured(manager, "job-1");
   assert.equal(result?.output, "resumed answer");
   assert.equal(result?.stderr, "resumed stderr");
   assert.equal(result?.outputTruncation, undefined);

@@ -76,25 +76,20 @@ test(
       sessionId = session.id;
 
       await assertCompletedGeneration(manager, sessionId, 1);
-      const firstPeek = manager.peekReadyResult(sessionId);
-      assert.equal(firstPeek.generation.number, 1, "First result must belong to generation 1");
-      assert.ok(firstPeek.generation.result?.output?.includes(token), "Generation 1 did not return the contents read from answer.txt");
       const firstCollected = manager.collect(sessionId);
-      assert.equal(firstCollected.id, sessionId, "Collection must retain the original child session ID");
-      assert.ok(firstCollected.generation.result?.output?.includes(token), "Collected generation 1 result did not contain the contents read from answer.txt");
+      assert.equal(firstCollected.facts.id, sessionId, "Collection must retain the original child session ID");
+      assert.equal(firstCollected.facts.generationNumber, 1);
+      assert.ok(firstCollected.content.includes(token), "Collected generation 1 result did not contain the contents read from answer.txt");
+      assert.equal(manager.get(sessionId)?.state, "open");
 
       rmSync(join(cwd, "answer.txt"));
       await manager.send(sessionId, "Without using tools or reading files, repeat the exact file contents you remembered.");
 
       await assertCompletedGeneration(manager, sessionId, 2);
-      const secondPeek = manager.peekReadyResult(sessionId);
-      assert.equal(secondPeek.id, sessionId, "Follow-up must use the original persistent child session");
-      assert.equal(secondPeek.generation.number, 2, "Follow-up must create generation 2 on the same child");
-      assert.ok(secondPeek.generation.result?.output?.includes(token), "Generation 2 did not remember the contents after answer.txt was removed");
       const secondCollected = manager.collect(sessionId);
-      assert.equal(secondCollected.id, sessionId, "Collected generation 2 must retain the original child session ID");
-      assert.equal(secondCollected.generation.number, 2, "Collected follow-up must be generation 2");
-      assert.ok(secondCollected.generation.result?.output?.includes(token), "Collected generation 2 result did not contain the remembered contents");
+      assert.equal(secondCollected.facts.id, sessionId, "Collected generation 2 must retain the original child session ID");
+      assert.equal(secondCollected.facts.generationNumber, 2, "Collected follow-up must be generation 2");
+      assert.ok(secondCollected.content.includes(token), "Collected generation 2 result did not contain the remembered contents");
       assert.equal(manager.get(sessionId)?.state, "open", "Collecting a result must leave the persistent child session open");
       assert.equal(manager.hasOpenChildren(), true, "The persistent child must remain open until explicitly closed");
     } finally {

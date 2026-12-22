@@ -1,6 +1,7 @@
 import { Buffer } from "node:buffer";
 import { resolveLaunchOptions, type LaunchDefaults, type LaunchOptions } from "./launch-options.js";
-import { CAPTURED_TEXT_MAX_BYTES, truncateUtf8 } from "./output.js";
+import { CAPTURED_TEXT_MAX_BYTES, formatCollectedResult, truncateUtf8 } from "./output.js";
+import { prepareJobDetailFacts, type JobDetailFacts } from "./job-detail-facts.js";
 import {
   BoundedReportIds,
   isReservedChildShutdownMessage,
@@ -228,8 +229,20 @@ export interface ReadInboxLimits {
   maxMessageBytes?: number;
 }
 
+export class CollectionError extends Error {
+  constructor(readonly reason: "unknown_session" | "no_ready_result" | "preparation_failed" | "release_failed", message: string) {
+    super(message);
+  }
+}
+
+export interface PreparedCollection {
+  content: string;
+  facts: JobDetailFacts & { resultState: "collected" };
+}
+
 export class SubagentManager {
   private readonly runner: SessionRunner;
+  private readonly formatResult: (session: SubagentSession) => string;
   private readonly now: () => number;
   private readonly setTimer: (callback: () => void, delay: number) => unknown;
   private readonly clearTimer: (timer: unknown) => void;
@@ -253,11 +266,13 @@ export class SubagentManager {
 
   constructor(options: {
     runner: SessionRunner;
+    formatResult?: (session: SubagentSession) => string;
     now?: () => number;
     setTimer?: (callback: () => void, delay: number) => unknown;
     clearTimer?: (timer: unknown) => void;
   }) {
     this.runner = options.runner;
+    this.formatResult = options.formatResult ?? formatCollectedResult;
     this.now = options.now ?? Date.now;
     this.setTimer = options.setTimer ?? ((callback, delay) => setTimeout(callback, delay));
     this.clearTimer = options.clearTimer ?? ((timer) => clearTimeout(timer as NodeJS.Timeout));
@@ -527,39 +542,47 @@ export class SubagentManager {
     throw new Error(`Session ${id} has no cancellable work`);
   }
 
-  /**
-   * Internal collection seam. Callers must format this deep clone synchronously with a pure
-   * formatter, then immediately call collect(). With no await between those calls, JavaScript
-   * run-to-completion keeps both validations on the same current ready-result barrier.
-   */
-  peekReadyResult(id: string): SubagentSession {
-    return structuredClone(this.requireReadyResult(id, "collect").session);
-  }
-
-  collect(id: string): SubagentSession {
-    const entry = this.requireReadyResult(id, "collect");
-    const result = entry.session.generation.result;
-    if (!result) throw new Error(`Session ${id} no longer has a ready result to collect`);
-    const preview = safeResultPreview(result.output);
-    // Build the complete return value before crossing the irreversible result-release barrier.
-    const collected = structuredClone({
-      ...entry.session,
-      generation: {
-        ...entry.session.generation,
-        resultState: "collected" as const,
-        ...(preview ? { resultPreview: preview } : {}),
-        result,
-      },
-    });
-    entry.session.generation.resultState = "collected";
-    if (preview) entry.session.generation.resultPreview = preview;
-    else entry.session.generation = withoutResultPreview(entry.session.generation);
-    entry.session.generation.result = undefined;
+  collect(id: string): PreparedCollection {
+    const entry = this.sessions.get(id);
+    if (!entry) throw new CollectionError("unknown_session", `Unknown subagent session: ${id}`);
+    const generation = entry.session.generation;
+    const result = generation.result;
+    if (generation.resultState !== "ready" || !result) {
+      throw new CollectionError("no_ready_result", `Session ${id} generation ${generation.number} has no ready result to collect`);
+    }
+    let content: string;
+    try {
+      content = this.formatResult(structuredClone(entry.session));
+    } catch {
+      throw new CollectionError("preparation_failed", `Unable to prepare result for session ${id}`);
+    }
+    let preview: string;
+    let facts: PreparedCollection["facts"];
+    try {
+      preview = safeResultPreview(result.output);
+      facts = { ...prepareJobDetailFacts(entry.session), resultState: "collected" };
+      if (this.sessions.get(id) !== entry || entry.session.generation !== generation
+        || generation.resultState !== "ready" || generation.result !== result) throw new Error("stale selection");
+    } catch {
+      throw new CollectionError("release_failed", `Unable to release result for session ${id}`);
+    }
+    generation.resultState = "collected";
+    if (preview) generation.resultPreview = preview;
+    else delete generation.resultPreview;
+    generation.result = undefined;
     entry.partialResult = undefined;
-    this.pump();
-    this.notify();
-    this.requestTombstonePrune();
-    return collected;
+    // Effects happen after commit; none may hide the already-consumed content.
+    try {
+      this.pump();
+    } catch {
+      queueMicrotask(() => {
+        try { this.pump(); } catch { /* One retry only; later operations can retry again. */ }
+        try { this.notify(); } catch { /* The collection has already committed. */ }
+      });
+    }
+    try { this.notify(); } catch { /* Continue with pruning. */ }
+    try { this.requestTombstonePrune(); } catch { /* Collection has already committed. */ }
+    return { content, facts };
   }
 
   discard(id: string): SubagentSessionSnapshot {
@@ -783,16 +806,17 @@ export class SubagentManager {
         }
         if (entry.session.state !== "open" || !entry.running) return;
 
+        const startedAt = entry.session.generation.startedAt ?? this.now();
         this.readyQueue.shift();
         this.activeIds.add(id);
-        void this.promptGeneration(entry);
+        void this.promptGeneration(entry, startedAt);
       }
     } finally {
       this.pumping = false;
     }
   }
 
-  private async promptGeneration(entry: InternalSession): Promise<void> {
+  private async promptGeneration(entry: InternalSession, startedAt: number): Promise<void> {
     const { session, running } = entry;
     if (!running) return;
 
@@ -814,7 +838,7 @@ export class SubagentManager {
     // Reports already in the inbox stay there; only help newly reported during this run may be selected.
     if (resumingHelp) entry.helpSelectedGeneration = undefined;
     generation.state = "running";
-    generation.startedAt ??= this.now();
+    generation.startedAt ??= startedAt;
     // The runner resets prompt-local captures, but a help reply resumes this manager generation.
     // Keep the paused result as the fallback until the resumed prompt supplies authoritative data.
     entry.partialResult ??= this.emptyPartialResult();
@@ -822,7 +846,7 @@ export class SubagentManager {
     if (resumingHelp && entry.helpResumeUsage) {
       entry.partialResult.usage = structuredClone(entry.helpResumeUsage);
     }
-    this.notify();
+    try { this.notify(); } catch { /* Snapshot failure must not strand the reserved slot. */ }
     try {
       await running.prompt(prompt, !resumingHelp);
       if (resumingHelp) {
@@ -1195,7 +1219,8 @@ export class SubagentManager {
 
   private scheduleEligibleFollowUps(): void {
     const queuedIds = this.followUpQueue.splice(0);
-    for (const id of queuedIds) {
+    for (let index = 0; index < queuedIds.length; index += 1) {
+      const id = queuedIds[index]!;
       const entry = this.sessions.get(id);
       if (!entry || entry.queuedFollowUp === undefined || entry.session.state !== "open") continue;
 
@@ -1208,6 +1233,13 @@ export class SubagentManager {
         continue;
       }
 
+      let createdAt: number;
+      try {
+        createdAt = this.now();
+      } catch (error) {
+        this.followUpQueue.push(...queuedIds.slice(index));
+        throw error;
+      }
       entry.reportIds.clear();
       entry.session.generation = {
         number: generation.number + 1,
@@ -1215,7 +1247,7 @@ export class SubagentManager {
         resultState: "none",
         usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0, turns: 0 },
         activity: [],
-        createdAt: this.now(),
+        createdAt,
       };
       entry.partialResult = undefined;
       entry.helpResumeUsage = undefined;

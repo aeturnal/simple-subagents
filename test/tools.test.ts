@@ -30,7 +30,7 @@ import {
 import { SubagentManager, type SubagentSessionSnapshot } from "../src/subagent-manager.js";
 import { PiRpcSessionRunner, type SessionResult } from "../src/session-runner.js";
 import { ControlledSession, ControlledSessionRunner } from "./helpers/controlled-session.ts";
-import { COLLECTED_OUTPUT_MAX_BYTES } from "../src/output.ts";
+import { COLLECTED_OUTPUT_MAX_BYTES, formatCollectedResult } from "../src/output.ts";
 import {
   REPORT_INBOX_MAX_BYTES,
   REPORT_INBOX_MAX_ITEMS,
@@ -1066,12 +1066,14 @@ test("collected metadata stays terminal-safe and bounded through tool content an
     },
   };
   const original = structuredClone(unsafeSession);
-  const manager = {
-    get: (id: string) => id === unsafeSession.id ? unsafeSession : undefined,
-    peekReadyResult: () => unsafeSession,
-    collect: () => unsafeSession,
-  } as unknown as SubagentManager;
-  const { services } = createServices(undefined, { manager });
+  const runner = new ControlledSessionRunner();
+  const { services } = createServices(runner);
+  await startJobs({ tasks: [{ task: "seed" }] }, services, {} as never);
+  const entries = (services.manager as unknown as { sessions: Map<string, { session: SubagentSession }> }).sessions;
+  const entry = entries.get("job-1")!;
+  entry.session = unsafeSession;
+  entries.delete("job-1");
+  entries.set(unsafeSession.id, entry);
   const pi = new FakePi();
   registerSubagentTools(pi as never, services);
 
@@ -1083,7 +1085,8 @@ test("collected metadata stays terminal-safe and bounded through tool content an
     { fg: (_color: string, value: string) => value },
   ).render(160).map((line: string) => line.trimEnd()).join("\n") ?? "";
 
-  assert.deepEqual(unsafeSession, original);
+  assert.equal(unsafeSession.request.task, original.request.task);
+  assert.equal(unsafeSession.launchModel, original.launchModel);
   for (const displayed of [content, rendered]) {
     assert.ok(
       Buffer.byteLength(displayed, "utf8") <= COLLECTED_OUTPUT_MAX_BYTES,
@@ -1101,27 +1104,6 @@ test("generation collection fully formats the current ready generation before re
   await services.manager.send("job-1", "PRIVATE_FOLLOW_UP");
   settle(runner, 0, completed("first generation output"));
   await flush();
-
-  let outputRead = false;
-  const peekReadyResult = services.manager.peekReadyResult.bind(services.manager);
-  services.manager.peekReadyResult = (id) => {
-    const selected = peekReadyResult(id);
-    const output = selected.generation.result!.output;
-    Object.defineProperty(selected.generation.result!, "output", {
-      get: () => {
-        outputRead = true;
-        return output;
-      },
-    });
-    return selected;
-  };
-  const collect = services.manager.collect.bind(services.manager);
-  services.manager.collect = (id) => {
-    assert.equal(outputRead, true);
-    assert.equal(services.manager.get(id)?.generation.number, 1);
-    assert.equal(services.manager.get(id)?.generation.resultState, "ready");
-    return collect(id);
-  };
 
   const result = await controlJobs({ action: "collect", ids: ["job-1"] }, services);
 
@@ -1180,59 +1162,53 @@ test("a later collection failure preserves earlier output and continues remainin
   assert.equal(services.manager.get("job-2")?.generation.resultState, "ready");
 });
 
-test("generation collection keeps a ready result blocked when formatting throws and permits retry", async () => {
-  const { services, runner } = createServices();
-  await startJobs({ tasks: [{ task: "retry collection" }] }, services, {} as never);
-  await services.manager.send("job-1", "retry follow-up");
-  settle(runner, 0, completed("retry output"));
+test("a collection formatting failure in the middle of a batch preserves other results", async () => {
+  const runner = new ControlledSessionRunner();
+  let fail = true;
+  const manager = new SubagentManager({ runner, formatResult: (session: SubagentSession) => {
+    if (fail && session.id === "job-2") throw new Error("PRIVATE_FORMAT_FAILURE");
+    return formatCollectedResult(session);
+  } });
+  const { services } = createServices(runner, { manager });
+  await startJobs({ tasks: [{ task: "first" }, { task: "second" }, { task: "third" }] }, services, {} as never);
+  await manager.send("job-2", "follow-up");
+  settle(runner, 0, completed("first result"));
+  settle(runner, 1, completed("second result"));
+  settle(runner, 2, completed("third result"));
   await flush();
 
-  const peekReadyResult = services.manager.peekReadyResult.bind(services.manager);
-  services.manager.peekReadyResult = (id) => {
-    const selected = peekReadyResult(id);
-    Object.defineProperty(selected.generation.result!, "output", {
-      get: () => { throw new Error("formatting unavailable"); },
-    });
-    return selected;
-  };
+  const result = await controlJobs({ action: "collect", ids: ["job-1", "job-2", "job-3"] }, services);
+  assert.deepEqual(result.details.jobs.map(({ id }) => id), ["job-1", "job-3"]);
+  assert.deepEqual(result.details.diagnostics, ["Unable to collect job: job-2. Check the job status and try again."]);
+  assert.match(text(result), /first result[\s\S]*third result/u);
+  assert.doesNotMatch(JSON.stringify(result), /PRIVATE_FORMAT_FAILURE/u);
+  assert.equal(manager.get("job-2")?.generation.resultState, "ready");
+  assert.equal(manager.get("job-2")?.blockedByResult, true);
+  assert.deepEqual(runner.sessions[1]?.prompts, ["second"]);
 
-  await assert.rejects(
-    controlJobs({ action: "collect", ids: ["job-1"] }, services),
-    /formatting unavailable/,
-  );
-  assert.equal(services.manager.get("job-1")?.generation.number, 1);
-  assert.equal(services.manager.get("job-1")?.generation.resultState, "ready");
-  assert.equal(services.manager.get("job-1")?.blockedByResult, true);
-  assert.deepEqual(runner.sessions[0]?.prompts, ["retry collection"]);
-
-  services.manager.peekReadyResult = peekReadyResult;
-  const retried = await controlJobs({ action: "collect", ids: ["job-1"] }, services);
-  assert.match(text(retried), /retry output/);
-  assert.equal(services.manager.get("job-1")?.generation.number, 2);
-  assert.deepEqual(runner.sessions[0]?.prompts, ["retry collection", "retry follow-up"]);
-
-  const repeated = await controlJobs({ action: "collect", ids: ["job-1"] }, services);
-  assert.equal(text(repeated), "No jobs changed. Cannot collect job: job-1 has no ready result.");
-  assert.deepEqual(repeated.details.jobs, []);
-  assert.doesNotMatch(JSON.stringify(repeated), /retry output/u);
+  fail = false;
+  const retried = await controlJobs({ action: "collect", ids: ["job-2"] }, services);
+  assert.match(text(retried), /second result/u);
+  assert.equal(manager.get("job-2")?.generation.number, 2);
+  assert.deepEqual(runner.sessions[1]?.prompts, ["second", "follow-up"]);
 });
 
 test("result release by discard never selects or formats output", async () => {
-  const { services, runner } = createServices();
+  const runner = new ControlledSessionRunner();
+  let formatterCalls = 0;
+  const manager = new SubagentManager({ runner, formatResult: (session: SubagentSession) => {
+    formatterCalls += 1;
+    return formatCollectedResult(session);
+  } });
+  const { services } = createServices(runner, { manager });
   await startJobs({ tasks: [{ task: "discard generation" }] }, services, {} as never);
   await services.manager.send("job-1", "discard follow-up");
   settle(runner, 0, completed("PRIVATE_DISCARDED_OUTPUT"));
   await flush();
 
-  let peekCalls = 0;
-  services.manager.peekReadyResult = () => {
-    peekCalls += 1;
-    throw new Error("discard must not format");
-  };
-
   const result = await controlJobs({ action: "discard", ids: ["job-1"] }, services);
 
-  assert.equal(peekCalls, 0);
+  assert.equal(formatterCalls, 0);
   assert.doesNotMatch(text(result), /PRIVATE_DISCARDED_OUTPUT/u);
   assert.doesNotMatch(JSON.stringify(result.details), /PRIVATE_DISCARDED_OUTPUT/u);
   assert.deepEqual(result.details.jobs.map((job) => [job.generationNumber, job.resultState, job.sessionState]), [
@@ -1265,6 +1241,7 @@ test("control collection caps eight maximum-size results before collecting all s
     services,
     {} as never,
   );
+  await services.manager.send("job-8", "follow-up after clipped result");
   for (let index = 0; index < 4; index += 1) settle(runner, index, completed("😀".repeat(12_800)));
   await flush();
   for (let index = 4; index < 8; index += 1) settle(runner, index, completed("😀".repeat(12_800)));
@@ -1278,8 +1255,10 @@ test("control collection caps eight maximum-size results before collecting all s
   assert.equal(Buffer.from(collected, "utf8").toString("utf8"), collected);
   assert.doesNotMatch(collected, /\uFFFD/);
   assert.match(collected, /\n\nOutput truncated: retained \d+ of \d+ bytes\.$/);
-  assert.deepEqual(result.details.jobs.map((job) => [job.id, job.state]), Array.from({ length: 8 }, (_, index) => [`job-${index + 1}`, "collected"]));
-  assert.deepEqual(services.manager.list().map((session) => [session.id, session.state, session.generation.resultState]), Array.from({ length: 8 }, (_, index) => [`job-${index + 1}`, "open", "collected"]));
+  assert.deepEqual(result.details.jobs.map((job) => [job.id, job.state, job.generationNumber]), Array.from({ length: 8 }, (_, index) => [`job-${index + 1}`, "collected", 1]));
+  assert.equal(services.manager.get("job-8")?.generation.number, 2);
+  assert.deepEqual(runner.sessions[7]?.prompts, ["collect result 8", "follow-up after clipped result"]);
+  assert.deepEqual(services.manager.list().slice(0, 7).map((session) => [session.id, session.state, session.generation.resultState]), Array.from({ length: 7 }, (_, index) => [`job-${index + 1}`, "open", "collected"]));
 });
 
 test("controlJobs reports invalid transitions while continuing other IDs", async () => {

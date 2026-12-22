@@ -4,12 +4,14 @@ import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-a
 import { Text, type Component } from "@earendil-works/pi-tui";
 import { Type, type Static } from "typebox";
 import {
+  CollectionError,
   SubagentManager,
   type SubagentSessionSnapshot,
   type WaitResult,
   type WaitUntil,
   type WaitWorkStatus,
 } from "./subagent-manager.js";
+import { prepareJobDetailFacts, type JobDetailFacts } from "./job-detail-facts.js";
 import { isReservedChildShutdownMessage, RESERVED_CHILD_SHUTDOWN_MESSAGE } from "./session-runner.js";
 import {
   boundedPreview,
@@ -26,7 +28,6 @@ import {
   COLLECTED_OUTPUT_MAX_BYTES,
   capCollectedPayload,
   capCollectedPayloadWithDiagnostics,
-  formatCollectedResult,
   truncateUtf8,
 } from "./output.js";
 import { buildPublicAgentDiscovery, formatUnknownProfileDiagnostic, type PublicAgentProfile } from "./profile-discovery.js";
@@ -198,18 +199,12 @@ const publicState = (session: PublicSession): PublicState => {
   return "completed";
 };
 
-const toPublicJobDetail = (session: PublicSession, task = session.request.task): PublicJobDetail => ({
-  id: boundedPreview(session.id),
-  state: publicState(session),
-  sessionState: session.state,
-  generationNumber: session.generation.number,
-  workState: session.generation.state,
-  resultState: session.generation.resultState,
-  task: boundedPreview(task),
-  ...(session.launchModel ? { launchModel: boundedPreview(session.launchModel) } : {}),
-  ...(session.launchThinkingLevel ? { launchThinkingLevel: session.launchThinkingLevel } : {}),
-  ...(session.launchThinkingSource ? { launchThinkingSource: session.launchThinkingSource } : {}),
+const factsToPublicJobDetail = ({ taskPreview, ...facts }: JobDetailFacts, state: PublicState): PublicJobDetail => ({
+  ...facts, state, task: taskPreview,
 });
+
+const toPublicJobDetail = (session: PublicSession, task = session.request.task): PublicJobDetail =>
+  factsToPublicJobDetail(prepareJobDetailFacts(session, task), publicState(session));
 
 export interface ToolDetails {
   jobs: PublicJobDetail[];
@@ -559,9 +554,10 @@ export async function controlJobs(input: ControlInput, services: ToolServices): 
   const sessions: PublicSession[] = [];
   const diagnostics: string[] = [];
   const collectedResults: string[] = [];
+  const collectedJobs: PublicJobDetail[] = [];
 
   for (const id of input.ids) {
-    if (!services.manager.get(id)) {
+    if (input.action !== "collect" && !services.manager.get(id)) {
       diagnostics.push(unknownJobDiagnostic(id));
       continue;
     }
@@ -571,25 +567,21 @@ export async function controlJobs(input: ControlInput, services: ToolServices): 
       else if (input.action === "discard") sessions.push(services.manager.discard(id));
       else if (input.action === "close") sessions.push(await services.manager.close(id));
       else {
-        const ready = services.manager.peekReadyResult(id);
-        const formatted = formatCollectedResult(ready);
-        try {
-          const collected = services.manager.collect(id);
-          collectedResults.push(formatted);
-          sessions.push(collected);
-        } catch (error) {
-          diagnostics.push(
-            expectedControlDiagnostic("collect", id, error)
-              ?? `Unable to collect job: ${boundedPreview(id)}. Check the job status and try again.`,
-          );
-        }
+        const collected = services.manager.collect(id);
+        collectedResults.push(collected.content);
+        collectedJobs.push(factsToPublicJobDetail(collected.facts, "collected"));
       }
     } catch (error) {
-      const diagnostic = expectedControlDiagnostic(input.action, id, error);
-      if (input.action === "collect" && !diagnostic) throw error;
-      diagnostics.push(
-        diagnostic ?? `Unable to ${input.action} job: ${boundedPreview(id)}. Check the job status and try again.`,
-      );
+      if (input.action === "collect") {
+        diagnostics.push(error instanceof CollectionError && error.reason === "unknown_session"
+          ? unknownJobDiagnostic(id)
+          : error instanceof CollectionError && error.reason === "no_ready_result"
+            ? `Cannot collect job: ${boundedPreview(id)} has no ready result.`
+            : `Unable to collect job: ${boundedPreview(id)}. Check the job status and try again.`);
+      } else {
+        diagnostics.push(expectedControlDiagnostic(input.action, id, error)
+          ?? `Unable to ${input.action} job: ${boundedPreview(id)}. Check the job status and try again.`);
+      }
     }
   }
 
@@ -598,7 +590,9 @@ export async function controlJobs(input: ControlInput, services: ToolServices): 
       collectedResults.join("\n\n---\n\n"),
       diagnostics,
     );
-    return response(content, sessions, diagnostics, "collect");
+    const result = response(content, [], diagnostics, "collect");
+    result.details.jobs = collectedJobs;
+    return result;
   }
   const action = controlActionLabel(input.action);
   const compact = sessions.length > 0 ? `${action}: ${summary(sessions)}.` : "No jobs changed.";
