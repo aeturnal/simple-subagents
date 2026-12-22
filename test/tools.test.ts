@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { join } from "node:path";
 import test from "node:test";
 import { Check } from "typebox/value";
 import {
@@ -2957,8 +2958,7 @@ test("runtime loads config only from Pi's agent directory, never the project con
   createSimpleSubagentsExtension(dependencies)(pi as never);
   await pi.emit("session_start", {}, fakeContext({ hasUI: false }, pi));
 
-  assert.deepEqual(configPaths, ["/pi-agent/simple-subagents.json"]);
-  assert.equal(configPaths.includes("/workspace/.pi/simple-subagents.json"), false);
+  assert.deepEqual(configPaths, [join("/pi-agent", "simple-subagents.json")]);
 });
 
 test("runtime loads config and profiles, preserves parent launch defaults, and shuts down exactly once", async () => {
@@ -2975,7 +2975,7 @@ test("runtime loads config and profiles, preserves parent launch defaults, and s
     createManager: () => manager,
     getAgentDir: () => "/pi-agent",
     loadConfig: async (path) => {
-      assert.equal(path, "/pi-agent/simple-subagents.json");
+      assert.equal(path, join("/pi-agent", "simple-subagents.json"));
       return { config: { confirmWrites: true, allowThinkingOverrides: false }, warning: "config warning" };
     },
     discoverProfiles: async () => ({ agents: [{ ...profile, name: "writer" }], diagnostics: ["profile warning"] }),

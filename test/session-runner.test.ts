@@ -156,7 +156,7 @@ test("opens an isolated RPC child only after get_state readiness succeeds", asyn
   assert.equal(argumentValue(child.args, "--tools"), getChildLaunchToolAllowlist(profile(), "write").join(","));
   assert.deepEqual(child.spawnOptions, {
     cwd: "/workspace",
-    detached: true,
+    detached: process.platform !== "win32",
     shell: false,
     stdio: ["pipe", "pipe", "pipe"],
   });
@@ -266,7 +266,7 @@ test("uses PATH pi without a missing current script path", async () => {
     assert.equal(child.args.includes(missingScript), false);
     assert.deepEqual(child.spawnOptions, {
       cwd: "/workspace",
-      detached: true,
+      detached: process.platform !== "win32",
       shell: false,
       stdio: ["pipe", "pipe", "pipe"],
     });
@@ -307,7 +307,7 @@ test("uses PATH pi without a Bun virtual current script path", async () => {
     assert.equal(child.args[1], "rpc");
     assert.deepEqual(child.spawnOptions, {
       cwd: "/workspace",
-      detached: true,
+      detached: process.platform !== "win32",
       shell: false,
       stdio: ["pipe", "pipe", "pipe"],
     });
@@ -322,7 +322,7 @@ test("uses PATH pi without a Bun virtual current script path", async () => {
   }
 });
 
-test("writes an appended system prompt with owner-only permissions before readiness cleanup", async () => {
+test("cleans up the appended system prompt after readiness and checks its POSIX permissions", async () => {
   const child = new FakeChildProcess();
   const runner = new PiRpcSessionRunner({
     spawnProcess(_command, args) {
@@ -334,7 +334,8 @@ test("writes an appended system prompt with owner-only permissions before readin
   const promptPath = argumentValue(child.args, "--append-system-prompt");
 
   assert.ok(promptPath);
-  assert.equal(fs.statSync(promptPath).mode & 0o777, 0o600);
+  assert.equal(existsSync(promptPath), true);
+  if (process.platform !== "win32") assert.equal(fs.statSync(promptPath).mode & 0o777, 0o600);
   child.stdout.emit("data", Buffer.from('{"id":"readiness","type":"response","command":"get_state","success":true}\n'));
   const session = await opening;
   assert.equal(existsSync(promptPath), false);

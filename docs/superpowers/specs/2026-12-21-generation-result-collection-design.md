@@ -30,7 +30,7 @@ Scope covers single-generation collection and its existing batched tool use. Dur
 
 1. Keep peek and collect and improve their documentation. This has the smallest diff and retains the fragile ordering constraint at each caller.
 2. Pass a caller-supplied preparation callback to a transactional collect operation. This hides the two-call protocol, but every caller still needs to understand what can safely be prepared and how to project private result data.
-3. **Proposed: make the manager own collection preparation and release.** Reuse the current result formatter and public metadata projection. This concentrates the ordering and selection invariants while leaving batch formatting in the tool.
+3. **Proposed: make the manager own collection preparation and release.** Reuse the current result formatter and metadata sanitization rules. This concentrates the ordering and selection invariants while leaving renderer mapping and batch formatting in the tool.
 
 ## Design
 
@@ -39,18 +39,18 @@ Scope covers single-generation collection and its existing batched tool use. Dur
 The existing `collect(id)` operation returns a prepared collection containing:
 
 - `content`, the formatted, terminal-safe result for the selected generation, using the existing per-result byte cap and capture-limit notices.
-- `job`, a bounded renderer record for the same session and generation with result state `collected`. Reuse the existing `PublicJobDetail` shape and projection rules.
+- A detached set of bounded, sanitized facts for the same session and generation with result state `collected`. The manager does not return `PublicJobDetail`.
 
-Remove `peekReadyResult()` after migrating its callers. No production caller needs a raw session or result object to collect. Move the pure bounded job-detail projection from `tools.ts` into an internal module usable by collection and tools, retaining one implementation of the allowlist and existing task/launch metadata behavior. Keep Pi tool registration and presentation wording in `tools.ts`.
+Remove `peekReadyResult()` after migrating its callers. No production caller needs a raw session or result object to collect. Keep one implementation of the allowlist and existing task/launch metadata sanitization rules. The manager prepares the facts before release; `tools.ts` only maps them to the existing `PublicJobDetail` fields. That mapping does not reread session state or format result data.
 
 The collection operation is synchronous. A constructor-injected result formatter, defaulting to `formatCollectedResult`, provides a narrow internal seam for existing failure and capture fidelity tests. It receives a detached selected record and returns formatted text. It is never supplied by the Pi tool caller. It must be synchronous, pure, and cannot consume or advance the generation.
 
 ### Preparation and release
 
 1. Resolve the session and validate that its current generation holds a ready result. Capture that generation's identity.
-2. Clone the private data needed for preparation. Format the ready result using the existing formatter, calculate its bounded terminal-safe preview, and prepare the returned job detail with result state `collected`.
+2. Clone the private data needed for preparation. Format the ready result using the existing formatter, calculate its bounded terminal-safe preview, and prepare the returned facts with result state `collected`.
 3. Validate that the same generation and ready result are still selected before committing. All formatting, projection, preview preparation and cloning must have succeeded.
-4. Commit the result state and preview, clear the full result and partial capture, then permit eligible work to be scheduled. Return the content and job detail prepared for the consumed generation.
+4. Commit the result state and preview, clear the full result and partial capture, then permit eligible work to be scheduled. Return the content and facts prepared for the consumed generation.
 5. Preserve manager notification and tombstone pruning order. Subscribers may observe the next generation after release while the collection response identifies the consumed generation.
 
 The result content is formatted from the ready record, matching existing content including the result-state line. The retained metadata reflects the completed collection. No caller-visible reference to mutable private manager state escapes preparation.
@@ -61,24 +61,24 @@ subagent_control
          prepare content, metadata and preview
          commit generation result release
          pump eligible follow-up and notify
-    <- content + job (consumed generation)
+    <- content + bounded facts (consumed generation)
 ```
 
-A failed preparation leaves the generation ready with the same result and queue barrier. It emits no release notification and consumes no follow-up. Preserve the existing distinction between failure phases when the single operation is called by a tool:
+A failed preparation leaves the generation ready with the same result and queue barrier. It emits no release notification and consumes no follow-up. When called by a tool, handle failures per item:
 
 | Failure | Tool behavior |
 |---|---|
 | Unknown session or no ready result | Existing bounded diagnostic and continue the batch. |
-| Selected-result cloning or formatting throws unexpectedly | Propagate the error, matching current peek/format failures. |
-| Preparing release metadata, preview, or confirming selection fails | Fixed safe collection-failure diagnostic and continue the batch. The result remains ready if still selected. |
+| Selected-result cloning or formatting fails | Fixed safe collection-failure diagnostic and continue the batch. The result remains ready to retry. |
+| Preparing bounded facts or preview, or confirming selection fails | Fixed safe collection-failure diagnostic and continue the batch. The result remains ready if still selected. |
 
-Use a narrow structured collection failure reason to communicate the distinction across the single operation. Preserve the underlying error for propagation where required. The command outcomes spec subsequently unifies expected manager rejection classification. The mutation step occurs after all result-dependent fallible work, with no external formatter or callback invoked during commit. Once release commits, the already-prepared content and metadata belong to that successful collection. Its result must not become inaccessible because a subsequent notification or scheduling effect fails. Continue the manager's existing listener-failure containment and keep committed result state coherent.
+Use a narrow structured collection failure reason to distinguish preparation or release failures from validation failures. Do not expose underlying error text in the tool response. The command outcomes spec subsequently unifies expected manager rejection classification. The mutation step occurs after all result-dependent fallible work, with no external formatter or callback invoked during commit. Once release commits, the already-prepared content and metadata belong to that successful collection. Its result must not become inaccessible because a subsequent notification or scheduling effect fails. Continue the manager's existing listener-failure containment and keep committed result state coherent.
 
 Discard does not prepare, expose or format a result. Its result-release behavior and return snapshot survive the refactor.
 
 ### Batch collection and privacy
 
-`controlJobs()` continues to iterate requested IDs in order, retaining successful earlier collections when a later normal operation fails. Unknown IDs, unavailable results and contained release failures are reported as before. Unexpected preparation errors propagate in the same way as today. Batch output continues to use `capCollectedPayloadWithDiagnostics()` and the shared 50 KiB UTF-8 budget, including diagnostic text.
+`controlJobs()` continues to iterate requested IDs in order, retaining successful earlier collections when a later normal operation fails. Unknown IDs and unavailable results are reported as before. A preparation failure no longer aborts the batch: return earlier successes, include a safe diagnostic for the failed item, and process the remaining IDs. Batch output continues to use `capCollectedPayloadWithDiagnostics()` and the shared 50 KiB UTF-8 budget, including diagnostic text. `Collected` means the manager released the ready result; it does not guarantee that every byte was displayed. Batch truncation does not undo collection or block a queued follow-up.
 
 Only bounded renderer details enter `details.jobs`. Full collected text belongs to content. Private task bodies beyond the existing bounded preview, profiles, stderr, raw result records and report messages cannot appear in renderer details. Status continues to expose a bounded result preview only following successful collection, for as long as that generation is current.
 
@@ -88,6 +88,8 @@ Use existing tests as the behavioral contract. Replace assertions about the two-
 
 - Successful collection identifies the correct generation and returns its output before a queued follow-up can replace current work.
 - Formatting or metadata preparation failure preserves the ready result and blocked queue, with no release notification. A retry releases it once.
+- When formatting the middle item of a batch fails, earlier and later successes are returned, a safe diagnostic replaces the raw error, and the failed item remains ready to retry.
+- Batch truncation does not undo collection or block an eligible follow-up. Renderer details still identify the consumed generation without rereading the session.
 - A second collection of consumed work is rejected. Discard never invokes the formatter.
 - Cancelled and failed generations retain the expected partial result, telemetry and diagnostic content when explicitly collected.
 - Input/output limits, sanitized metadata, bounded previews, and private-data exclusion are preserved for collected and batched results, including eight maximum-size results and mixed successes/failures.
