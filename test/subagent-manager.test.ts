@@ -3937,6 +3937,34 @@ test("help_waiting emits once only after the selected report settles and an imme
   assert.deepEqual(child.prompts, ["Task 1", "Use the stable API"]);
 });
 
+test("two help resumes use settled prompt-local usage once each", async () => {
+  const runner = new ControlledSessionRunner();
+  const manager = new SubagentManager({ runner });
+  await manager.enqueue(requests(1), profiles, defaults);
+  const child = runner.sessions[0]!;
+  const usage = (input: number) => ({ input, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0, turns: 0 });
+  const report = (reportId: string) => child.emit({ type: "report", kind: "help_request", reportId, message: reportId, timestamp: 101 });
+  const settle = (input: number) => child.emit({ type: "settled", result: { ...sendResult, usage: usage(input) } });
+  report("A");
+  settle(10);
+  assert.equal(manager.get("job-1")?.generation.state, "waiting_for_parent");
+  assert.equal(manager.get("job-1")?.generation.number, 1);
+  assert.equal(manager.get("job-1")?.generation.usage.input, 10);
+  await manager.send("job-1", "Answer A");
+  child.emit({ type: "telemetry", usage: usage(7) });
+  report("B");
+  settle(20);
+  assert.equal(manager.get("job-1")?.generation.state, "waiting_for_parent");
+  assert.equal(manager.get("job-1")?.generation.number, 1);
+  assert.equal(manager.get("job-1")?.generation.usage.input, 30);
+  await manager.send("job-1", "Answer B");
+  child.emit({ type: "telemetry", usage: usage(13) });
+  settle(30);
+  assert.equal(manager.get("job-1")?.generation.number, 1);
+  assert.equal(manager.get("job-1")?.generation.state, "completed");
+  assert.equal(manager.get("job-1")?.generation.usage.input, 60);
+});
+
 for (const outcome of ["success", "rejection", "fatal rejection"]) {
   test(`published next help accepts an immediate reply before prior acknowledgement (${outcome})`, async () => {
     const runner = new ControlledSessionRunner();
@@ -5514,11 +5542,12 @@ test("command validation exposes structured reasons without changing guard prece
   await assert.rejects(manager.send("job-1", "x", "redirect"), check({ kind: "redirect_no_child" }));
   await assert.rejects(manager.cancel("job-1"), check({ kind: "no_cancellable_work" }));
   entry.running = running;
+  await manager.enqueue(requests(5).slice(1), profiles, defaults);
   runner.sessions[0]!.emit({ type: "report", reportId: "help", kind: "help_request", message: "help", timestamp: 1 });
   runner.sessions[0]!.emit({ type: "settled", result: { output: "", stderr: "", usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0, turns: 0 }, malformedEventCount: 0 } });
-  entry.helpReply = "already queued";
+  assert.equal((await manager.send("job-1", "already queued")).disposition, "help_reply_queued");
   await assert.rejects(manager.send("job-1", "x"), check({ kind: "queued_help_reply" }));
-  entry.helpReply = undefined;
+  await manager.cancel("job-1");
   entry.session.generation.state = "completed";
   await assert.rejects(manager.send("job-1", "x", "redirect"), check({ kind: "redirect_not_running" }));
   entry.queuedFollowUp = undefined;

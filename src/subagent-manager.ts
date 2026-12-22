@@ -2,8 +2,8 @@ import { Buffer } from "node:buffer";
 import { resolveLaunchOptions, type LaunchDefaults, type LaunchOptions } from "./launch-options.js";
 import { CAPTURED_TEXT_MAX_BYTES, formatCollectedResult, truncateUtf8 } from "./output.js";
 import { prepareJobDetailFacts, type JobDetailFacts } from "./job-detail-facts.js";
+import { GenerationWork, type PromptAttempt } from "./generation-work.js";
 import {
-  BoundedReportIds,
   isReservedChildShutdownMessage,
   normalizeReportId,
   RESERVED_CHILD_SHUTDOWN_MESSAGE,
@@ -31,7 +31,6 @@ import {
   type SubagentGeneration,
   type SubagentReport,
   type SubagentSession,
-  type UsageStats,
   type WorkState,
   type SessionState,
 } from "./types.js";
@@ -160,11 +159,6 @@ interface SendSelection {
 
 type CancellationTarget = "active" | "help_reply" | "queued_generation" | "follow_up";
 
-interface PromptAttempt {
-  answeredHelp?: SubagentReport;
-  rejection?: string;
-}
-
 interface CancellationAttempt {
   generation: number;
   promise: Promise<SubagentSessionSnapshot>;
@@ -183,19 +177,13 @@ interface InternalSession {
   generationSelection?: SendSelection;
   helpSelection?: SendSelection;
   sendSelections?: Set<SendSelection>;
-  helpReply?: string;
-  helpReport?: SubagentReport;
-  pendingHelpReport?: SubagentReport;
-  helpResumeUsage?: UsageStats;
-  generationPrompt?: string;
-  promptAttempt?: PromptAttempt;
+  work: GenerationWork;
   partialResult?: SessionResult;
   cancellation?: CancellationAttempt;
   closePromise?: Promise<SubagentSessionSnapshot>;
   resolveClose?: (session: SubagentSessionSnapshot) => void;
   rejectClose?: (error: unknown) => void;
   closeStarted?: boolean;
-  reportIds: BoundedReportIds;
   sessionFailureEmitted: boolean;
   channelFailed?: boolean;
 }
@@ -370,7 +358,7 @@ export class SubagentManager {
         launchProfile: structuredClone(profile),
         launchOptions: structuredClone(launchOptions),
         childPotentiallyLive: true,
-        reportIds: new BoundedReportIds(),
+        work: new GenerationWork(),
         sessionFailureEmitted: false,
       };
       this.sessions.set(session.id, entry);
@@ -538,7 +526,7 @@ export class SubagentManager {
     }
 
     if (target === "help_reply") {
-      entry.helpReply = undefined;
+      entry.work.helpReply = undefined;
       this.removeQueuedId(this.readyQueue, id);
       const cancelled = this.snapshot(entry);
       this.notify();
@@ -546,7 +534,7 @@ export class SubagentManager {
     }
 
     if (target === "queued_generation") {
-      entry.generationPrompt = undefined;
+      entry.work.generationPrompt = undefined;
       generation.state = "cancelled";
       generation.finishedAt = this.now();
       this.removeQueuedId(this.readyQueue, id);
@@ -607,7 +595,7 @@ export class SubagentManager {
         if (entry.cancellation === attempt && session.state === "open" && !entry.channelFailed
           && session.generation.number === attempt.generation && session.generation.state === "cancelling") {
           session.generation.state = "running";
-          if (this.rollbackRejectedPrompt(entry, entry.promptAttempt)) this.pump();
+          if (this.rollbackRejectedPrompt(entry, entry.work.promptAttempt)) this.pump();
           else session.errorMessage = this.normalizeFailure(error).text;
           this.notify();
         }
@@ -787,13 +775,13 @@ export class SubagentManager {
     }
 
     if (entry.session.generation.state === "waiting_for_parent" && (delivery === "follow_up" || delivery === "redirect")) {
-      if (entry.helpReply !== undefined) {
+      if (entry.work.helpReply !== undefined) {
         throw new ManagerCommandRejection({ kind: "queued_help_reply" }, `Session ${id} already has a queued help reply`);
       }
       const selection = this.trackSend(entry);
       entry.helpSelection = selection;
       try {
-        entry.helpReply = message;
+        entry.work.helpReply = message;
         this.readyQueue.push(id);
         this.pump();
         this.notify();
@@ -937,33 +925,21 @@ export class SubagentManager {
     if (!running) return;
 
     const generation = session.generation;
-    const resumingHelp = generation.state === "waiting_for_parent" && entry.helpReply !== undefined;
+    const attempt = entry.work.beginPrompt(generation, session.request.task, startedAt);
+    const { resumingHelp } = attempt;
     const selection = resumingHelp ? entry.helpSelection : entry.generationSelection;
     if (selection) selection.selected = true;
-    const prompt = entry.helpReply ?? entry.generationPrompt ?? session.request.task;
-    entry.generationPrompt = undefined;
-    const attempt: PromptAttempt = { answeredHelp: resumingHelp ? entry.pendingHelpReport : undefined };
-    entry.promptAttempt = attempt;
-    if (resumingHelp) {
-      // Free the queue for the next answer and select help afresh for this run.
-      entry.helpReply = undefined;
-      entry.helpReport = undefined;
-      entry.helpResumeUsage ??= structuredClone(generation.usage);
-    }
-    generation.state = "running";
-    generation.startedAt ??= startedAt;
     // The runner resets prompt-local captures, but a help reply resumes this manager generation.
     // Keep the paused result as the fallback until the resumed prompt supplies authoritative data.
     entry.partialResult ??= this.emptyPartialResult();
     if (!resumingHelp) entry.partialResult = this.emptyPartialResult();
-    if (resumingHelp && entry.helpResumeUsage) {
-      entry.partialResult.usage = structuredClone(entry.helpResumeUsage);
+    if (resumingHelp && entry.work.resumeUsage) {
+      entry.partialResult.usage = structuredClone(entry.work.resumeUsage);
     }
     try { this.notify(); } catch { /* Snapshot failure must not strand the reserved slot. */ }
     try {
-      await running.prompt(prompt, !resumingHelp);
-      if (resumingHelp && entry.promptAttempt === attempt && !entry.channelFailed) {
-        if (entry.pendingHelpReport === attempt.answeredHelp) this.setPendingHelp(entry);
+      await running.prompt(attempt.message, !resumingHelp);
+      if (!entry.channelFailed && entry.work.acceptPrompt(attempt)) {
         session.errorMessage = undefined;
         this.notify();
       }
@@ -972,7 +948,7 @@ export class SubagentManager {
         this.retainFatalChannelFailure(entry, error);
         return;
       }
-      if (entry.promptAttempt !== attempt || entry.channelFailed) return;
+      if (entry.work.promptAttempt !== attempt || entry.channelFailed) return;
       // If abort also rejects, roll back this prompt instead of restoring running.
       attempt.rejection = this.normalizeFailure(error).text;
       queueMicrotask(() => {
@@ -986,17 +962,12 @@ export class SubagentManager {
   private rollbackRejectedPrompt(entry: InternalSession, attempt: PromptAttempt | undefined): boolean {
     const { session } = entry;
     const { generation } = session;
-    if (attempt?.rejection === undefined || entry.promptAttempt !== attempt || entry.channelFailed || session.state !== "open"
+    if (attempt?.rejection === undefined || entry.work.promptAttempt !== attempt || entry.channelFailed || session.state !== "open"
       || generation.state !== "running" || !this.releaseActiveSlot(entry)) return false;
 
-    entry.promptAttempt = undefined;
-    if (attempt.answeredHelp) {
-      entry.helpReport = undefined;
-      this.setPendingHelp(entry, attempt.answeredHelp);
-      generation.state = "waiting_for_parent";
+    if (entry.work.rejectPrompt(attempt) === "help_restored") {
       session.errorMessage = undefined;
     } else {
-      generation.state = "failed";
       session.errorMessage = attempt.rejection;
     }
     return true;
@@ -1026,7 +997,7 @@ export class SubagentManager {
     }
     if (event.type === "telemetry") {
       const partial = entry.partialResult ?? this.emptyPartialResult();
-      partial.usage = this.totalHelpResumeUsage(entry, event.usage);
+      partial.usage = entry.work.totalUsage(event.usage);
       partial.model = event.model === undefined ? undefined : truncateUtf8(event.model, CAPTURED_TEXT_MAX_BYTES).text;
       entry.session.generation.usage = structuredClone(partial.usage);
       entry.session.generation.reportedModel = partial.model;
@@ -1036,35 +1007,24 @@ export class SubagentManager {
     }
     if (event.type !== "settled" || !this.releaseActiveSlot(entry)) return;
     // Settlement before acknowledgement makes the resumed run's old abort diagnostic obsolete.
-    const answeredHelp = entry.promptAttempt?.answeredHelp;
-    if (answeredHelp && entry.pendingHelpReport === answeredHelp && entry.session.generation.state === "running") {
+    if (entry.work.settledAnsweredHelp() && entry.session.generation.state === "running") {
       entry.session.errorMessage = undefined;
     }
-    entry.promptAttempt = undefined;
 
     const settledResult = structuredClone({
       ...event.result,
-      usage: this.totalHelpResumeUsage(entry, event.result.usage),
+      usage: entry.work.totalUsage(event.result.usage),
     });
-    const helpReport = entry.helpReport;
-    if (helpReport !== undefined && entry.session.generation.state !== "cancelling") {
-      entry.session.generation.usage = structuredClone(settledResult.usage);
-      entry.session.generation.reportedModel = settledResult.model === undefined
-        ? undefined
-        : truncateUtf8(settledResult.model, CAPTURED_TEXT_MAX_BYTES).text;
+    const helpReport = entry.session.generation.state !== "cancelling" ? entry.work.settleHelp(settledResult) : undefined;
+    if (helpReport !== undefined) {
       entry.partialResult = settledResult;
-      entry.helpResumeUsage = undefined;
-      this.setPendingHelp(entry, helpReport);
-      entry.session.generation.state = "waiting_for_parent";
-      entry.session.generation.result = undefined;
-      entry.session.generation.resultState = "none";
       this.emitEvent({ type: "help_waiting", report: helpReport });
       this.pump();
       this.notify();
       return;
     }
 
-    this.clearHelp(entry);
+    entry.work.clearHelp();
     entry.session.generation.result = settledResult;
     entry.session.generation.usage = structuredClone(entry.session.generation.result.usage);
     entry.session.generation.reportedModel = entry.session.generation.result.model === undefined
@@ -1117,19 +1077,6 @@ export class SubagentManager {
     };
   }
 
-  private totalHelpResumeUsage(entry: InternalSession, promptUsage: UsageStats): UsageStats {
-    const baseline = entry.helpResumeUsage;
-    if (!baseline) return structuredClone(promptUsage);
-    return {
-      input: baseline.input + promptUsage.input,
-      output: baseline.output + promptUsage.output,
-      cacheRead: baseline.cacheRead + promptUsage.cacheRead,
-      cacheWrite: baseline.cacheWrite + promptUsage.cacheWrite,
-      cost: baseline.cost + promptUsage.cost,
-      turns: baseline.turns + promptUsage.turns,
-    };
-  }
-
   private retainFatalChannelFailure(entry: InternalSession, error: SessionChannelFailureError): void {
     if (entry.session.state !== "open" || entry.channelFailed) return;
     entry.channelFailed = true;
@@ -1168,8 +1115,8 @@ export class SubagentManager {
     entry.session.failedAt = this.now();
     entry.session.errorMessage = failure.text;
     entry.queuedFollowUp = undefined;
-    this.clearHelp(entry);
-    entry.generationPrompt = undefined;
+    entry.work.clearHelp();
+    entry.work.generationPrompt = undefined;
     this.removeQueuedId(this.followUpQueue, entry.session.id);
     this.removeQueuedId(this.readyQueue, entry.session.id);
 
@@ -1225,8 +1172,8 @@ export class SubagentManager {
 
   private clearQueuedWorkForClose(entry: InternalSession): void {
     entry.queuedFollowUp = undefined;
-    this.clearHelp(entry);
-    entry.generationPrompt = undefined;
+    entry.work.clearHelp();
+    entry.work.generationPrompt = undefined;
     this.removeQueuedId(this.followUpQueue, entry.session.id);
     this.removeQueuedId(this.readyQueue, entry.session.id);
 
@@ -1326,21 +1273,6 @@ export class SubagentManager {
     entry.rejectClose?.(error);
   }
 
-  private setPendingHelp(entry: InternalSession, report?: SubagentReport): void {
-    if (entry.pendingHelpReport === report) return;
-    entry.pendingHelpReport = report;
-    entry.session.pendingHelpReportId = report?.reportId;
-    entry.session.pendingHelpQuestion = report?.message;
-  }
-
-  private clearHelp(entry: InternalSession): void {
-    entry.promptAttempt = undefined;
-    entry.helpReply = undefined;
-    entry.helpResumeUsage = undefined;
-    entry.helpReport = undefined;
-    this.setPendingHelp(entry);
-  }
-
   private releaseActiveSlot(entry: InternalSession): boolean {
     return this.activeIds.delete(entry.session.id);
   }
@@ -1371,7 +1303,7 @@ export class SubagentManager {
         this.followUpQueue.push(...queuedIds.slice(index));
         throw error;
       }
-      entry.reportIds.clear();
+      entry.work.resetReports();
       entry.session.generation = {
         number: generation.number + 1,
         state: "queued",
@@ -1381,9 +1313,9 @@ export class SubagentManager {
         createdAt,
       };
       entry.partialResult = undefined;
-      this.clearHelp(entry);
+      entry.work.clearHelp();
       entry.session.errorMessage = undefined;
-      entry.generationPrompt = entry.queuedFollowUp;
+      entry.work.generationPrompt = entry.queuedFollowUp;
       entry.generationSelection = entry.followUpSelection;
       if (entry.generationSelection) entry.generationSelection.generation = entry.session.generation.number;
       entry.followUpSelection = undefined;
@@ -1551,7 +1483,7 @@ export class SubagentManager {
 
   private addReport(entry: InternalSession, event: Extract<SessionEvent, { type: "report" }>): void {
     const reportId = normalizeReportId(event.reportId);
-    if (!entry.reportIds.add(reportId)) return;
+    if (!entry.work.acceptReportId(reportId)) return;
 
     const message = truncateUtf8(event.message, REPORT_MAX_BYTES).text;
     const report: SubagentReport = {
@@ -1563,7 +1495,7 @@ export class SubagentManager {
       timestamp: event.timestamp,
     };
     const recordBytes = reportRecordBytes(report);
-    if (event.kind === "help_request" && entry.helpReport === undefined) entry.helpReport = report;
+    entry.work.selectHelp(report);
     while (
       entry.session.reports.length >= REPORT_INBOX_MAX_ITEMS
       || entry.session.reportBytes + recordBytes > REPORT_INBOX_MAX_BYTES
@@ -1572,7 +1504,7 @@ export class SubagentManager {
       // Match exact records: even a generation/normalized-ID pair can recur after dedupe eviction.
       const index = progressIndex >= 0
         ? progressIndex
-        : entry.session.reports.findIndex((candidate) => candidate !== entry.helpReport && candidate !== entry.pendingHelpReport);
+        : entry.session.reports.findIndex((candidate) => !entry.work.protectsHelp(candidate));
       if (index < 0) break;
       const [evicted] = entry.session.reports.splice(index, 1);
       if (!evicted) break;
@@ -1623,7 +1555,7 @@ export class SubagentManager {
     const generation = entry.session.generation;
     if (generation.state === "cancelling") return "active";
     if (this.activeIds.has(entry.session.id)) return generation.state === "running" && entry.running ? "active" : undefined;
-    if (entry.helpReply !== undefined && generation.state === "waiting_for_parent") return "help_reply";
+    if (entry.work.helpReply !== undefined && generation.state === "waiting_for_parent") return "help_reply";
     if (generation.state === "queued") return "queued_generation";
     if (entry.queuedFollowUp !== undefined) return "follow_up";
     return undefined;
@@ -1634,6 +1566,7 @@ export class SubagentManager {
     return structuredClone({
       ...entry.session,
       generation,
+      ...entry.work.pendingHelpFields,
       queuedFollowUp: entry.queuedFollowUp !== undefined,
       blockedByResult: entry.queuedFollowUp !== undefined && entry.session.generation.resultState === "ready",
       cancellable: this.selectCancellation(entry) !== undefined,
