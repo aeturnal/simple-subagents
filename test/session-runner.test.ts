@@ -2460,6 +2460,75 @@ test("an accepted idle prompt resets output, stderr, usage, errors, and malforme
   assert.equal(secondSettled.result.malformedEventCount, 0);
 });
 
+test("late readiness write failure does not fail a ready child", async (t) => {
+  const child = new FakeChildProcess();
+  const { timers, dependencies } = closeTimers();
+  let readinessCallback: ((error?: Error | null) => void) | undefined;
+  t.mock.method(child.stdin, "write", (data: string, callback?: (error?: Error | null) => void) => {
+    child.stdin.writes.push(data);
+    if (child.stdin.writes.length === 1) readinessCallback = callback;
+    return true;
+  });
+  let promptPath: string | undefined;
+  const opening = new PiRpcSessionRunner({
+    ...dependencies,
+    spawnProcess(_command, args) {
+      promptPath = argumentValue([...args], "--append-system-prompt");
+      return child;
+    },
+  }).open(openOptions());
+  assert.ok(promptPath && existsSync(promptPath));
+  child.stdout.emit("data", Buffer.from('{"type":"response","id":"readiness","command":"get_state","success":true}\n'));
+  const session = await opening;
+  assert.equal(existsSync(promptPath), false);
+  assert.ok(timers.every((timer) => timer.cleared));
+  assert.ok(readinessCallback);
+  readinessCallback(new Error("late readiness write failure"));
+  const prompting = session.prompt("still usable");
+  const { id } = JSON.parse(child.stdin.writes.at(-1) ?? "") as { id: string };
+  child.stdout.emit("data", Buffer.from(`${JSON.stringify({ type: "response", id, command: "prompt", success: true })}\n`));
+  await prompting;
+  let exited = false;
+  void session.closed.then(() => { exited = true; });
+  const failed = assert.rejects(session.abort(), { name: "SessionChannelFailureError" });
+  child.stdin.emit("error", new Error("fresh stdin failure"));
+  await failed;
+  assert.equal(exited, false);
+  child.close();
+  assert.equal((await session.closed).expected, false);
+});
+
+test("a prompt acknowledged during active capture does not reset it", async () => {
+  const child = new FakeChildProcess();
+  const session = await openReadySession(child);
+  const events: import("../src/session-runner.ts").SessionEvent[] = [];
+  session.subscribe((event) => events.push(event));
+  const emit = (event: unknown) => child.stdout.emit("data", Buffer.from(`${JSON.stringify(event)}\n`));
+  const prompt = async (message: string, startsNewGeneration = true) => {
+    const accepted = session.prompt(message, startsNewGeneration);
+    const { id } = JSON.parse(child.stdin.writes.at(-1) ?? "") as { id: string };
+    emit({ type: "response", id, command: "prompt", success: true });
+    await accepted;
+  };
+  await prompt("first");
+  emit({ type: "message_end", message: { role: "assistant", content: [{ type: "text", text: "first output" }], usage: { output: 3 } } });
+  child.stderr.emit("data", Buffer.from("first stderr"));
+  const report = { type: "tool_execution_start", toolName: "subagent_report", toolCallId: "first-report", args: { kind: "progress", message: "working" } };
+  emit(report);
+  await prompt("while active");
+  emit(report);
+  emit({ type: "agent_settled" });
+  const settled = events.find((event) => event.type === "settled");
+  assert.ok(settled);
+  assert.equal(settled.result.output, "first output");
+  assert.equal(settled.result.stderr, "first stderr");
+  assert.equal(settled.result.usage.output, 3);
+  await prompt("same-generation idle reply", false);
+  emit(report);
+  assert.equal(events.filter((event) => event.type === "report").length, 1);
+  child.close();
+});
+
 test("a later authoritative assistant message clears a prior error state", async () => {
   const child = new FakeChildProcess();
   const session = await openReadySession(child);
