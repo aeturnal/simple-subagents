@@ -1478,6 +1478,30 @@ test("subagent_control cancel and subagent_send contain child transport failures
   }
 });
 
+test("control cancel reports failure when a child exits before deferred abort dispatch", async () => {
+  const { services, runner } = createServices();
+  await startJobs({ tasks: [{ task: "running work" }] }, services, {} as never);
+  const child = runner.sessions[0]!;
+  let cancellation: ReturnType<typeof controlJobs> | undefined;
+  const unsubscribe = services.manager.subscribe(([job]) => {
+    if (cancellation || !job?.generation.activity.length) return;
+    // Queue the exit callback ahead of the deferred abort.
+    child.exit({ exitCode: 1, expected: false, error: "PRIVATE_EXIT_FAILURE", stderr: "" });
+    cancellation = controlJobs({ action: "cancel", ids: [job.id] }, services);
+  });
+  child.emit({ type: "progress", text: "Model reasoning", timestamp: 1 });
+  unsubscribe();
+
+  assert.ok(cancellation);
+  const result = await cancellation;
+  assert.equal(text(result), "No jobs changed. Unable to cancel job: job-1. Check the job status and try again.");
+  assert.deepEqual(result.details.jobs, []);
+  assert.deepEqual(result.details.diagnostics, ["Unable to cancel job: job-1. Check the job status and try again."]);
+  assert.doesNotMatch(JSON.stringify(result), /PRIVATE_EXIT_FAILURE/u);
+  assert.equal(child.abortCalls, 0);
+  assert.equal(services.manager.get("job-1")?.generation.state, "failed");
+});
+
 test("controlJobs waits for close to resolve", async () => {
   const { services, runner } = createServices();
   await startJobs({ tasks: [{ task: "close after release" }] }, services, {} as never);

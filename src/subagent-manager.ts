@@ -161,6 +161,7 @@ interface SendSelection {
 interface CancellationAttempt {
   generation: number;
   promise: Promise<SubagentSessionSnapshot>;
+  dispatchPending: boolean;
   settled?: SubagentSessionSnapshot;
 }
 
@@ -520,7 +521,7 @@ export class SubagentManager {
       }
 
       const outcome = deferred<SubagentSessionSnapshot>();
-      const attempt: CancellationAttempt = { generation: generation.number, promise: outcome.promise };
+      const attempt: CancellationAttempt = { generation: generation.number, promise: outcome.promise, dispatchPending: true };
       entry.cancellation = attempt;
       generation.state = "cancelling";
       void this.abortGeneration(entry, entry.running, attempt).then(outcome.resolve, outcome.reject);
@@ -564,15 +565,24 @@ export class SubagentManager {
 
   private async abortGeneration(entry: InternalSession, running: RunningSubagentSession, attempt: CancellationAttempt): Promise<SubagentSessionSnapshot> {
     try {
-      const publishing = this.notifying;
-      this.notify();
-      // Reentrant notifications only queue publication; the prompt may not have been sent yet.
-      if (publishing) await Promise.resolve();
-      if (attempt.settled) return attempt.settled;
-      const { generation } = entry.session;
-      if (entry.cancellation === attempt && generation.number === attempt.generation && generation.state === "cancelling") {
-        await running.abort();
+      let acknowledgement: Promise<void>;
+      try {
+        const publishing = this.notifying;
+        this.notify();
+        // Reentrant notifications only queue publication; the prompt may not have been sent yet.
+        if (publishing) await Promise.resolve();
+        if (attempt.settled) return attempt.settled;
+        const { generation } = entry.session;
+        if (entry.cancellation !== attempt || generation.number !== attempt.generation || generation.state !== "cancelling") {
+          throw new Error("Child work ended before abort dispatch");
+        }
+        acknowledgement = running.abort();
+      } finally {
+        // Allow shutdown after dispatch (or skip), not after the abort response.
+        attempt.dispatchPending = false;
+        if (entry.session.state === "closing") this.startClose(entry);
       }
+      await acknowledgement;
       return attempt.settled ?? this.snapshot(entry);
     } catch (error) {
       if (error instanceof SessionChannelFailureError) {
@@ -1214,7 +1224,7 @@ export class SubagentManager {
   }
 
   private startClose(entry: InternalSession): void {
-    if (entry.closeStarted || !entry.running) return;
+    if (entry.closeStarted || !entry.running || entry.cancellation?.dispatchPending) return;
     entry.closeStarted = true;
 
     const { generation, id } = entry.session;

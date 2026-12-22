@@ -1776,6 +1776,42 @@ test("cancel from a running notification publishes cancelling and sends the prom
   assert.deepEqual(observedAtAbort, [[true, "Task 1"]]);
 });
 
+for (const settlesBeforeDispatch of [false, true]) {
+  test(`reentrant close waits until the pending abort is ${settlesBeforeDispatch ? "skipped" : "sent, not acknowledged"}`, async () => {
+    const child = new ControlledSession();
+    const manager = new SubagentManager({ runner: { open: async () => child } });
+    const commands: string[] = [];
+    let acknowledge!: () => void;
+    child.abort = () => {
+      commands.push("abort");
+      return new Promise<void>((resolve) => { acknowledge = resolve; });
+    };
+    const closeChild = child.close.bind(child);
+    child.close = () => { commands.push("shutdown"); return closeChild(); };
+
+    let cancelling: ReturnType<typeof manager.cancel> | undefined;
+    let closing: ReturnType<typeof manager.close> | undefined;
+    const unsubscribe = manager.subscribe(([job]) => {
+      if (!cancelling && job?.generation.state === "running") cancelling = manager.cancel(job.id);
+      if (!closing && job?.generation.state === "cancelling") {
+        if (settlesBeforeDispatch) child.emit({ type: "settled", result: sendResult });
+        closing = manager.close(job.id);
+        commands.push("close requested");
+      }
+    });
+
+    await manager.enqueue(requests(1), profiles, defaults);
+    unsubscribe();
+    assert.ok(cancelling && closing);
+    assert.deepEqual(commands, settlesBeforeDispatch ? ["close requested", "shutdown"] : ["close requested", "abort", "shutdown"]);
+    assert.equal((await closing).state, "closed");
+    if (!settlesBeforeDispatch) acknowledge();
+    const cancelled = await cancelling;
+    assert.equal(cancelled.generation.state, "cancelled");
+    assert.equal(cancelled.generation.resultState, settlesBeforeDispatch ? "ready" : "none");
+  });
+}
+
 for (const rejects of [false, true]) {
   test(`cancel joins a settled current generation with an abort pending (${rejects ? "rejection" : "acknowledgement"})`, async () => {
     const runner = new ControlledSessionRunner();
