@@ -508,9 +508,11 @@ export class SubagentManager {
     }
 
     const generation = entry.session.generation;
-    if (generation.state === "cancelling") {
-      return entry.cancellation?.promise ?? this.snapshot(entry);
+    const pending = entry.cancellation;
+    if (pending?.generation === generation.number && (generation.state === "cancelling" || generation.state === "cancelled")) {
+      return pending.promise;
     }
+    if (generation.state === "cancelling") return this.snapshot(entry);
 
     if (this.activeIds.has(id)) {
       if (generation.state !== "running" || !entry.running) {
@@ -562,8 +564,15 @@ export class SubagentManager {
 
   private async abortGeneration(entry: InternalSession, running: RunningSubagentSession, attempt: CancellationAttempt): Promise<SubagentSessionSnapshot> {
     try {
+      const publishing = this.notifying;
       this.notify();
-      await running.abort();
+      // Reentrant notifications only queue publication; the prompt may not have been sent yet.
+      if (publishing) await Promise.resolve();
+      if (attempt.settled) return attempt.settled;
+      const { generation } = entry.session;
+      if (entry.cancellation === attempt && generation.number === attempt.generation && generation.state === "cancelling") {
+        await running.abort();
+      }
       return attempt.settled ?? this.snapshot(entry);
     } catch (error) {
       if (error instanceof SessionChannelFailureError) {
