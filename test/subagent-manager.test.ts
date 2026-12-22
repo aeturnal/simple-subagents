@@ -2168,42 +2168,32 @@ test("cancel removes a generation queued in the scheduler without prompting it",
   assert.equal(runner.sessions[4]?.closeCalls, 0);
 });
 
-test("cancel cancels a capacity-blocked current generation before its queued follow-up", async () => {
+test("cancelling the queued generation preserves its follow-up", async () => {
   const runner = new ControlledSessionRunner();
   const manager = new SubagentManager({ runner });
 
   await manager.enqueue(requests(5), profiles, defaults);
-  await manager.send("job-5", "Follow up after the blocked generation");
+  const child = runner.sessions[0]!;
+  child.emit({ type: "settled", result: sendResult }); // Job 5 takes job 1's slot.
+  manager.discard("job-1");
+  await manager.send("job-1", "Blocked generation");
+  await manager.send("job-1", "Preserved follow-up");
+  assert.equal(manager.get("job-1")?.generation.state, "queued");
+  assert.equal(manager.get("job-1")?.cancellable, true);
 
-  const cancelled = await manager.cancel("job-5");
-  assert.equal(cancelled.generation.number, 1);
+  const cancelled = await manager.cancel("job-1");
+  assert.equal(cancelled.generation.number, 2);
   assert.equal(cancelled.generation.state, "cancelled");
   assert.equal(cancelled.queuedFollowUp, true);
   assert.equal(cancelled.cancellable, true);
-  assert.deepEqual(runner.sessions[4]?.prompts, []);
-  assert.deepEqual(runner.sessions.slice(0, 4).map((session) => session.prompts), [
-    ["Task 1"], ["Task 2"], ["Task 3"], ["Task 4"],
-  ]);
+  assert.equal(manager.get("job-1")?.generation.number, 3);
+  assert.equal(manager.get("job-1")?.generation.state, "queued");
+  assert.equal(manager.get("job-1")?.cancellable, true);
+  assert.deepEqual(child.prompts, ["Task 1"]);
 
-  const queuedFollowUp = manager.get("job-5");
-  assert.equal(queuedFollowUp?.generation.number, 2);
-  assert.equal(queuedFollowUp?.generation.state, "queued");
-  assert.equal(queuedFollowUp?.cancellable, true);
-  assert.deepEqual(runner.sessions[4]?.prompts, []);
-
-  runner.sessions[0]?.emit({
-    type: "settled",
-    result: {
-      output: "first result",
-      stderr: "",
-      usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0, turns: 1 },
-      malformedEventCount: 0,
-    },
-  });
-  await flush();
-
-  assert.deepEqual(runner.sessions[4]?.prompts, ["Follow up after the blocked generation"]);
-  assert.equal(manager.get("job-5")?.generation.state, "running");
+  runner.sessions[1]!.emit({ type: "settled", result: sendResult });
+  assert.equal(manager.get("job-1")?.generation.state, "running");
+  assert.deepEqual(child.prompts, ["Task 1", "Preserved follow-up"]);
 });
 
 test("cancel rejects an open session with no active or queued work", async () => {
@@ -3883,6 +3873,117 @@ test("help_waiting emits once only after the selected report settles and an imme
   assert.deepEqual(child.prompts, ["Task 1", "Use the stable API"]);
 });
 
+for (const outcome of ["success", "rejection", "fatal rejection"]) {
+  test(`published next help accepts an immediate reply before prior acknowledgement (${outcome})`, async () => {
+    const runner = new ControlledSessionRunner();
+    const manager = new SubagentManager({ runner, now: () => 100 });
+    await manager.enqueue(requests(4), profiles, defaults);
+    const child = runner.sessions[0]!;
+    const report = (reportId: string) => child.emit({ type: "report", kind: "help_request", reportId, message: reportId, timestamp: 101 });
+    const settle = () => child.emit({ type: "settled", result: sendResult });
+    const prompt = child.prompt.bind(child);
+    let acknowledgeA!: () => void;
+    let rejectA!: (error: Error) => void;
+    const pendingA = new Promise<void>((resolve, reject) => { acknowledgeA = resolve; rejectA = reject; });
+    void pendingA.catch(() => {});
+    let acknowledgeB!: () => void;
+    const pendingB = new Promise<void>((resolve) => { acknowledgeB = resolve; });
+    child.prompt = (message) => {
+      const accepted = prompt(message);
+      if (message === "Answer A") {
+        report("B");
+        settle();
+        return accepted.then(() => pendingA);
+      }
+      return message === "Answer B" ? accepted.then(() => pendingB) : accepted;
+    };
+    report("A");
+    settle();
+    let replyB: ReturnType<typeof manager.send> | undefined;
+    manager.subscribeEvents((event) => {
+      if (event.type === "help_waiting" && event.report.reportId === "B") {
+        replyB = manager.send("job-1", "Answer B");
+        void replyB.catch(() => {});
+      }
+    });
+    await manager.send("job-1", "Answer A");
+    assert.equal((await replyB)?.session.generation.number, 1);
+    assert.deepEqual(child.prompts, ["Task 1", "Answer A", "Answer B"]);
+
+    await manager.enqueue(requests(6).slice(4), profiles, defaults);
+    const assertAtCapacity = () => {
+      assert.equal(manager.get("job-1")?.generation.state, "running");
+      assert.deepEqual(runner.sessions.slice(4).map((session) => session.prompts), [[], []]);
+    };
+    assertAtCapacity();
+    if (outcome === "success") acknowledgeA();
+    else rejectA(outcome === "fatal rejection" ? new SessionChannelFailureError("command_timeout") : new Error("late rejection"));
+    await flush();
+    assertAtCapacity();
+    assert.equal(manager.get("job-1")?.pendingHelpReportId, "B");
+
+    acknowledgeB();
+    await flush();
+    settle();
+    if (outcome === "fatal rejection") {
+      assertAtCapacity();
+      assert.equal(manager.get("job-1")?.errorMessage, "Child Pi RPC channel failed");
+      child.exit({ exitCode: 1, expected: false, stderr: "" });
+      await flush();
+      assert.equal(manager.get("job-1")?.state, "failed");
+    } else {
+      assert.equal(manager.get("job-1")?.generation.state, "completed");
+      assert.equal(manager.get("job-1")?.pendingHelpReportId, undefined);
+    }
+    assert.deepEqual(runner.sessions.slice(4).map((session) => session.prompts), [["Task 5"], []]);
+    assert.deepEqual(child.prompts, ["Task 1", "Answer A", "Answer B"]);
+  });
+}
+
+test("a rejected run leaves its help report inbox-only", async () => {
+  const runner = new ControlledSessionRunner();
+  const manager = new SubagentManager({ runner });
+  const waiting: string[] = [];
+  manager.subscribeEvents((event) => {
+    if (event.type === "help_waiting") waiting.push(event.report.reportId);
+  });
+  await manager.enqueue(requests(1), profiles, defaults);
+  const child = runner.sessions[0]!;
+  const report = (reportId: string) => child.emit({ type: "report", kind: "help_request", reportId, message: `Question ${reportId}`, timestamp: 101 });
+  const prompt = child.prompt.bind(child);
+  let rejectReply!: (error: Error) => void;
+  const pending = new Promise<void>((_resolve, reject) => { rejectReply = reject; });
+  void pending.catch(() => {});
+  child.prompt = (message) => {
+    const accepted = prompt(message);
+    if (message === "Answer A") {
+      report("B");
+      return accepted.then(() => pending);
+    }
+    return accepted;
+  };
+
+  report("A");
+  child.emit({ type: "settled", result: sendResult });
+  await manager.send("job-1", "Answer A");
+  rejectReply(new Error("child rejected help reply"));
+  await flush();
+  assert.equal(manager.get("job-1")?.generation.state, "waiting_for_parent");
+  assert.equal(manager.get("job-1")?.pendingHelpReportId, "A");
+  assert.equal(manager.get("job-1")?.pendingHelpQuestion, "Question A");
+  assert.deepEqual(manager.readInbox("job-1").map((report) => report.message), ["Question A", "Question B"]);
+
+  const retry = await manager.send("job-1", "Retry A");
+  assert.equal(retry.disposition, "help_reply_sent");
+  assert.equal(retry.session.generation.number, 1);
+  report("B"); // The rejected run's report is still deduplicated after read.
+  report("C");
+  child.emit({ type: "settled", result: sendResult });
+  assert.deepEqual(waiting, ["A", "C"]);
+  assert.equal(manager.get("job-1")?.pendingHelpQuestion, "Question C");
+  assert.deepEqual(manager.readInbox("job-1").map((report) => report.reportId), ["C"]);
+});
+
 test("each resumed run selects one bounded help report without promoting prior inbox reports", async () => {
   const runner = new ControlledSessionRunner();
   const manager = new SubagentManager({ runner, now: () => 100 });
@@ -4451,6 +4552,69 @@ test("synchronous later help after a reply becomes the next pending question", a
   assert.equal(session?.pendingHelpReportId, "new-help");
   assert.equal(session?.pendingHelpQuestion, "A new question");
   assert.deepEqual(manager.readInbox("job-1").map((report) => report.reportId), ["old-help", "new-help"]);
+});
+
+for (const pressure of ["item", "byte"]) {
+  test(`inbox pressure evicts old reports with the active help ID (${pressure})`, async () => {
+    const runner = new ControlledSessionRunner();
+    const manager = new SubagentManager({ runner });
+    await manager.enqueue(requests(1), profiles, defaults);
+    const child = runner.sessions[0]!;
+    const message = (generation: number) => pressure === "item"
+      ? `Question ${generation}`
+      : `Question ${generation}`.padEnd(REPORT_MAX_BYTES, "x");
+    const generations = 2 + (pressure === "item" ? REPORT_INBOX_MAX_ITEMS : Math.floor(REPORT_INBOX_MAX_BYTES / REPORT_MAX_BYTES));
+    const assertBounded = () => {
+      const snapshot = manager.get("job-1")!;
+      assert.ok(snapshot.reports.length <= REPORT_INBOX_MAX_ITEMS, `item bound in generation ${snapshot.generation.number}`);
+      assert.ok(snapshot.reportBytes <= REPORT_INBOX_MAX_BYTES, `byte bound in generation ${snapshot.generation.number}`);
+      assert.equal(snapshot.reportBytes, retainedReportBytes(snapshot.reports));
+      return snapshot;
+    };
+
+    for (let generation = 1; generation <= generations; generation += 1) {
+      child.emit({ type: "report", kind: "help_request", reportId: " reused help ID ", message: message(generation), timestamp: generation });
+      assertBounded();
+      child.emit({ type: "settled", result: sendResult });
+      const waiting = assertBounded();
+      assert.equal(waiting.generation.number, generation);
+      assert.equal(waiting.pendingHelpQuestion, message(generation));
+      if (generation === generations) break;
+      await manager.send("job-1", "Parent answer");
+      child.emit({ type: "settled", result: sendResult });
+      manager.discard("job-1");
+      await manager.send("job-1", "Next generation");
+    }
+
+    const snapshot = assertBounded();
+    const reports = manager.readInbox("job-1");
+    assert.equal(snapshot.omittedReports, generations - reports.length);
+    assert.ok(!reports.some((report) => report.message === message(1)));
+    assert.ok(reports.every((report) => report.reportId === snapshot.pendingHelpReportId));
+    assert.equal(reports.at(-1)?.message, message(generations));
+    assert.equal(manager.get("job-1")?.pendingHelpQuestion, message(generations));
+  });
+}
+
+test("inbox pressure protects only the selected record if its ID ages out of dedupe", async () => {
+  const runner = new ControlledSessionRunner();
+  const manager = new SubagentManager({ runner });
+  await manager.enqueue(requests(1), profiles, defaults);
+  const child = runner.sessions[0]!;
+  const reportId = "h".repeat(REPORT_ID_MAX_BYTES);
+  child.emit({ type: "report", kind: "help_request", reportId, message: "Selected question", timestamp: 0 });
+  for (let cycle = 1; cycle <= 1 + Math.floor(REPORT_INBOX_MAX_BYTES / REPORT_MAX_BYTES); cycle += 1) {
+    for (let index = 0; index < Math.ceil(REPORT_DEDUPE_MAX_BYTES / REPORT_ID_MAX_BYTES); index += 1) {
+      child.emit({ type: "report", kind: "progress", reportId: `${index}`.padEnd(REPORT_ID_MAX_BYTES, "p"), message: "progress", timestamp: cycle });
+    }
+    child.emit({ type: "report", kind: "help_request", reportId, message: "x".repeat(REPORT_MAX_BYTES), timestamp: cycle });
+    assert.ok(manager.get("job-1")!.reportBytes <= REPORT_INBOX_MAX_BYTES);
+  }
+  child.emit({ type: "settled", result: sendResult });
+  assert.equal(manager.get("job-1")?.pendingHelpQuestion, "Selected question");
+  const reports = manager.readInbox("job-1");
+  assert.equal(reports[0]?.message, "Selected question");
+  assert.ok(reports.some((report) => report.reportId === reportId && report.timestamp > 0));
 });
 
 test("help-only inbox evicts inactive help reports within its byte limit", async () => {

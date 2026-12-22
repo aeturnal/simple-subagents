@@ -158,6 +158,8 @@ interface SendSelection {
   previous?: SubagentSessionSnapshot;
 }
 
+type CancellationTarget = "active" | "help_reply" | "queued_generation" | "follow_up";
+
 interface CancellationAttempt {
   generation: number;
   promise: Promise<SubagentSessionSnapshot>;
@@ -177,12 +179,11 @@ interface InternalSession {
   helpSelection?: SendSelection;
   sendSelections?: Set<SendSelection>;
   helpReply?: string;
-  helpReportId?: string;
-  helpQuestion?: string;
   helpReport?: SubagentReport;
-  helpSelectedGeneration?: number;
+  pendingHelpReport?: SubagentReport;
   helpResumeUsage?: UsageStats;
   generationPrompt?: string;
+  promptAttempt?: { answeredHelp?: SubagentReport };
   partialResult?: SessionResult;
   cancellation?: CancellationAttempt;
   closePromise?: Promise<SubagentSessionSnapshot>;
@@ -510,12 +511,12 @@ export class SubagentManager {
 
     const generation = entry.session.generation;
     const pending = entry.cancellation;
-    if (generation.state === "cancelling") {
-      return pending?.generation === generation.number ? pending.promise : this.snapshot(entry);
-    }
-
-    if (this.activeIds.has(id)) {
-      if (generation.state !== "running" || !entry.running) {
+    const target = this.selectCancellation(entry);
+    if (target === "active") {
+      if (generation.state === "cancelling") {
+        return pending?.generation === generation.number ? pending.promise : this.snapshot(entry);
+      }
+      if (!entry.running) {
         throw new ManagerCommandRejection({ kind: "no_cancellable_work" }, `Session ${id} has no cancellable running child`);
       }
 
@@ -531,7 +532,7 @@ export class SubagentManager {
       }
     }
 
-    if (entry.helpReply !== undefined && generation.state === "waiting_for_parent") {
+    if (target === "help_reply") {
       entry.helpReply = undefined;
       this.removeQueuedId(this.readyQueue, id);
       const cancelled = this.snapshot(entry);
@@ -539,7 +540,7 @@ export class SubagentManager {
       return cancelled;
     }
 
-    if (generation.state === "queued") {
+    if (target === "queued_generation") {
       entry.generationPrompt = undefined;
       generation.state = "cancelled";
       generation.finishedAt = this.now();
@@ -551,7 +552,7 @@ export class SubagentManager {
       return cancelled;
     }
 
-    if (entry.queuedFollowUp !== undefined) {
+    if (target === "follow_up") {
       entry.queuedFollowUp = undefined;
       this.removeQueuedId(this.followUpQueue, id);
       const cancelled = this.snapshot(entry);
@@ -559,8 +560,11 @@ export class SubagentManager {
       return cancelled;
     }
 
-    if (generation.state === "cancelled" && pending?.generation === generation.number) return pending.promise;
-    throw new ManagerCommandRejection({ kind: "no_cancellable_work" }, `Session ${id} has no cancellable work`);
+    const hasActiveSlot = this.activeIds.has(id);
+    // Joining a settled abort is not new cancellable work; a queued follow-up takes precedence.
+    if (!hasActiveSlot && generation.state === "cancelled" && pending?.generation === generation.number) return pending.promise;
+    const work = hasActiveSlot ? "running child" : "work";
+    throw new ManagerCommandRejection({ kind: "no_cancellable_work" }, `Session ${id} has no cancellable ${work}`);
   }
 
   private async abortGeneration(entry: InternalSession, running: RunningSubagentSession, attempt: CancellationAttempt): Promise<SubagentSessionSnapshot> {
@@ -930,21 +934,16 @@ export class SubagentManager {
     const resumingHelp = generation.state === "waiting_for_parent" && entry.helpReply !== undefined;
     const selection = resumingHelp ? entry.helpSelection : entry.generationSelection;
     if (selection) selection.selected = true;
-    const answeredHelpReportId = resumingHelp ? session.pendingHelpReportId : undefined;
-    const answeredHelpQuestion = resumingHelp ? session.pendingHelpQuestion : undefined;
     const prompt = entry.helpReply ?? entry.generationPrompt ?? session.request.task;
     entry.generationPrompt = undefined;
-    if (resumingHelp && entry.helpResumeUsage === undefined) {
-      entry.helpResumeUsage = structuredClone(generation.usage);
-    }
-    if (entry.helpReportId === answeredHelpReportId) {
-      entry.helpReportId = undefined;
-      entry.helpQuestion = undefined;
+    const attempt = { answeredHelp: resumingHelp ? entry.pendingHelpReport : undefined };
+    entry.promptAttempt = attempt;
+    if (resumingHelp) {
+      // Free the queue for the next answer and select help afresh for this run.
+      entry.helpReply = undefined;
       entry.helpReport = undefined;
+      entry.helpResumeUsage ??= structuredClone(generation.usage);
     }
-    // A parent reply beginning resumed execution starts a new run within this generation.
-    // Reports already in the inbox stay there; only help newly reported during this run may be selected.
-    if (resumingHelp) entry.helpSelectedGeneration = undefined;
     generation.state = "running";
     generation.startedAt ??= startedAt;
     // The runner resets prompt-local captures, but a help reply resumes this manager generation.
@@ -957,12 +956,8 @@ export class SubagentManager {
     try { this.notify(); } catch { /* Snapshot failure must not strand the reserved slot. */ }
     try {
       await running.prompt(prompt, !resumingHelp);
-      if (resumingHelp) {
-        entry.helpReply = undefined;
-        if (session.pendingHelpReportId === answeredHelpReportId) {
-          session.pendingHelpReportId = undefined;
-          session.pendingHelpQuestion = undefined;
-        }
+      if (resumingHelp && entry.promptAttempt === attempt && !entry.channelFailed) {
+        if (entry.pendingHelpReport === attempt.answeredHelp) this.setPendingHelp(entry);
         session.errorMessage = undefined;
         this.notify();
       }
@@ -972,13 +967,12 @@ export class SubagentManager {
         return;
       }
       queueMicrotask(() => {
-        if (session.state !== "open" || session.generation !== generation || generation.state !== "running" || !this.releaseActiveSlot(entry)) return;
+        if (entry.promptAttempt !== attempt || entry.channelFailed || session.state !== "open"
+          || generation.state !== "running" || !this.releaseActiveSlot(entry)) return;
+        entry.promptAttempt = undefined;
         if (resumingHelp) {
-          entry.helpReply = undefined;
-          if (session.pendingHelpReportId === answeredHelpReportId && entry.helpReportId === undefined) {
-            entry.helpReportId = answeredHelpReportId;
-            entry.helpQuestion = answeredHelpQuestion;
-          }
+          entry.helpReport = undefined;
+          this.setPendingHelp(entry, attempt.answeredHelp);
           generation.state = "waiting_for_parent";
           session.errorMessage = undefined;
         } else {
@@ -1024,35 +1018,32 @@ export class SubagentManager {
       return;
     }
     if (event.type !== "settled" || !this.releaseActiveSlot(entry)) return;
+    entry.promptAttempt = undefined;
 
     const settledResult = structuredClone({
       ...event.result,
       usage: this.totalHelpResumeUsage(entry, event.result.usage),
     });
-    if (entry.helpReportId !== undefined && entry.session.generation.state !== "cancelling") {
+    const helpReport = entry.helpReport;
+    if (helpReport !== undefined && entry.session.generation.state !== "cancelling") {
       entry.session.generation.usage = structuredClone(settledResult.usage);
       entry.session.generation.reportedModel = settledResult.model === undefined
         ? undefined
         : truncateUtf8(settledResult.model, CAPTURED_TEXT_MAX_BYTES).text;
       entry.partialResult = settledResult;
       entry.helpResumeUsage = undefined;
-      entry.session.pendingHelpReportId = entry.helpReportId;
-      entry.session.pendingHelpQuestion = entry.helpQuestion;
+      this.setPendingHelp(entry, helpReport);
       entry.session.generation.state = "waiting_for_parent";
       entry.session.generation.result = undefined;
       entry.session.generation.resultState = "none";
-      const helpReport = entry.helpReport;
-      if (helpReport !== undefined) this.emitEvent({ type: "help_waiting", report: helpReport });
+      this.emitEvent({ type: "help_waiting", report: helpReport });
       this.pump();
       this.notify();
       return;
     }
 
-    entry.helpReportId = undefined;
-    entry.helpQuestion = undefined;
-    entry.helpReport = undefined;
+    this.clearHelp(entry);
     entry.session.generation.result = settledResult;
-    entry.helpResumeUsage = undefined;
     entry.session.generation.usage = structuredClone(entry.session.generation.result.usage);
     entry.session.generation.reportedModel = entry.session.generation.result.model === undefined
       ? undefined
@@ -1313,15 +1304,19 @@ export class SubagentManager {
     entry.rejectClose?.(error);
   }
 
+  private setPendingHelp(entry: InternalSession, report?: SubagentReport): void {
+    if (entry.pendingHelpReport === report) return;
+    entry.pendingHelpReport = report;
+    entry.session.pendingHelpReportId = report?.reportId;
+    entry.session.pendingHelpQuestion = report?.message;
+  }
+
   private clearHelp(entry: InternalSession): void {
+    entry.promptAttempt = undefined;
     entry.helpReply = undefined;
-    entry.helpReportId = undefined;
     entry.helpResumeUsage = undefined;
-    entry.helpQuestion = undefined;
     entry.helpReport = undefined;
-    entry.helpSelectedGeneration = undefined;
-    entry.session.pendingHelpReportId = undefined;
-    entry.session.pendingHelpQuestion = undefined;
+    this.setPendingHelp(entry);
   }
 
   private releaseActiveSlot(entry: InternalSession): boolean {
@@ -1364,8 +1359,7 @@ export class SubagentManager {
         createdAt,
       };
       entry.partialResult = undefined;
-      entry.helpResumeUsage = undefined;
-      entry.helpSelectedGeneration = undefined;
+      this.clearHelp(entry);
       entry.session.errorMessage = undefined;
       entry.generationPrompt = entry.queuedFollowUp;
       entry.generationSelection = entry.followUpSelection;
@@ -1547,25 +1541,16 @@ export class SubagentManager {
       timestamp: event.timestamp,
     };
     const recordBytes = reportRecordBytes(report);
-    if (
-      event.kind === "help_request"
-      && entry.helpSelectedGeneration !== entry.session.generation.number
-      && entry.helpReportId === undefined
-    ) {
-      entry.helpSelectedGeneration = entry.session.generation.number;
-      entry.helpReportId = report.reportId;
-      entry.helpQuestion = report.message;
-      entry.helpReport = report;
-    }
-    const protectedHelpIds = new Set([entry.helpReportId, entry.session.pendingHelpReportId]);
+    if (event.kind === "help_request" && entry.helpReport === undefined) entry.helpReport = report;
     while (
       entry.session.reports.length >= REPORT_INBOX_MAX_ITEMS
       || entry.session.reportBytes + recordBytes > REPORT_INBOX_MAX_BYTES
     ) {
       const progressIndex = entry.session.reports.findIndex((candidate) => candidate.kind === "progress");
+      // Match exact records: even a generation/normalized-ID pair can recur after dedupe eviction.
       const index = progressIndex >= 0
         ? progressIndex
-        : entry.session.reports.findIndex((candidate) => !protectedHelpIds.has(candidate.reportId));
+        : entry.session.reports.findIndex((candidate) => candidate !== entry.helpReport && candidate !== entry.pendingHelpReport);
       if (index < 0) break;
       const [evicted] = entry.session.reports.splice(index, 1);
       if (!evicted) break;
@@ -1611,14 +1596,15 @@ export class SubagentManager {
     this.flushTombstonePrune();
   }
 
-  private cancellable(entry: InternalSession): boolean {
-    if (entry.session.state !== "opening" && entry.session.state !== "open") return false;
+  private selectCancellation(entry: InternalSession): CancellationTarget | undefined {
+    if (entry.session.state !== "opening" && entry.session.state !== "open") return undefined;
     const generation = entry.session.generation;
-    if (generation.state === "cancelling") return true;
-    if (this.activeIds.has(entry.session.id)) return generation.state === "running" && entry.running !== undefined;
-    if (entry.helpReply !== undefined && generation.state === "waiting_for_parent") return true;
-    if (entry.queuedFollowUp !== undefined) return true;
-    return generation.state === "queued";
+    if (generation.state === "cancelling") return "active";
+    if (this.activeIds.has(entry.session.id)) return generation.state === "running" && entry.running ? "active" : undefined;
+    if (entry.helpReply !== undefined && generation.state === "waiting_for_parent") return "help_reply";
+    if (generation.state === "queued") return "queued_generation";
+    if (entry.queuedFollowUp !== undefined) return "follow_up";
+    return undefined;
   }
 
   private snapshot(entry: InternalSession): SubagentSessionSnapshot {
@@ -1628,7 +1614,7 @@ export class SubagentManager {
       generation,
       queuedFollowUp: entry.queuedFollowUp !== undefined,
       blockedByResult: entry.queuedFollowUp !== undefined && entry.session.generation.resultState === "ready",
-      cancellable: this.cancellable(entry),
+      cancellable: this.selectCancellation(entry) !== undefined,
     });
   }
 }
