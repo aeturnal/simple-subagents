@@ -1901,6 +1901,18 @@ test("subagent_send validates its public boundary and delivers private messages 
   assert.doesNotMatch(send.renderResult(queued, { expanded: true }, { fg: (_color: string, value: string) => value }).render(160).join("\n"), /PRIVATE_QUEUED_MESSAGE/u);
 });
 
+test("subagent_send renders its outcome without reading status", async () => {
+  const { services, runner } = createServices();
+  await startJobs({ tasks: Array.from({ length: 5 }, (_, i) => ({ task: `task-${i}` })) }, services, {} as never);
+  settle(runner, 0);
+  services.manager.discard("job-1");
+  services.manager.get = () => { throw new Error("status read"); };
+  const result = await sendJob({ id: "job-1", message: "follow up" }, services);
+  assert.equal(text(result), "Queued follow-up for job: job-1.");
+  assert.deepEqual(result.details.jobs, [{ id: "job-1", state: "queued", sessionState: "open", generationNumber: 2, workState: "queued", resultState: "none", task: "task-0", launchModel: "parent/model", launchThinkingLevel: "high", launchThinkingSource: "parent" }]);
+  assertPublicJobDetails(result.details);
+});
+
 test("subagent_send reports a capacity-blocked follow-up as queued rather than started", async () => {
   const pi = new FakePi();
   const { services, runner } = createServices();

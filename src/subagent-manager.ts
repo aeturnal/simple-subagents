@@ -152,6 +152,12 @@ const redactLaunchProfileValues = (text: string, profile: AgentProfile): string 
   return longestFirst.reduce((safe, value) => safe.split(value).join("[private profile data]"), text);
 };
 
+interface SendSelection {
+  generation: number;
+  selected: boolean;
+  previous?: SubagentSessionSnapshot;
+}
+
 interface InternalSession {
   session: SubagentSession;
   launchProfile?: AgentProfile;
@@ -159,6 +165,10 @@ interface InternalSession {
   childPotentiallyLive: boolean;
   running?: RunningSubagentSession;
   queuedFollowUp?: string;
+  followUpSelection?: SendSelection;
+  generationSelection?: SendSelection;
+  helpSelection?: SendSelection;
+  sendSelections?: Set<SendSelection>;
   helpReply?: string;
   helpReportId?: string;
   helpQuestion?: string;
@@ -185,6 +195,9 @@ export interface SubagentSessionSnapshot extends Omit<SubagentSession, "generati
   blockedByResult: boolean;
   cancellable: boolean;
 }
+
+export type SendDisposition = "follow_up_started" | "follow_up_queued" | "redirected" | "help_reply_sent" | "help_reply_queued";
+export type SendOutcome = { disposition: SendDisposition; session: SubagentSessionSnapshot };
 
 export type SubagentManagerEvent =
   | { type: "report_added"; report: SubagentReport }
@@ -707,7 +720,7 @@ export class SubagentManager {
     });
   }
 
-  async send(id: string, message: string, delivery: "follow_up" | "redirect" = "follow_up"): Promise<void> {
+  async send(id: string, message: string, delivery: "follow_up" | "redirect" = "follow_up"): Promise<SendOutcome> {
     if (isReservedChildShutdownMessage(message)) throw new ManagerCommandRejection({ kind: "reserved_shutdown" }, RESERVED_CHILD_SHUTDOWN_MESSAGE);
     const entry = this.sessions.get(id);
     if (!entry) throw new ManagerCommandRejection({ kind: "unknown_session", id }, `Unknown subagent session: ${id}`);
@@ -719,22 +732,34 @@ export class SubagentManager {
       if (entry.helpReply !== undefined) {
         throw new ManagerCommandRejection({ kind: "queued_help_reply" }, `Session ${id} already has a queued help reply`);
       }
-      entry.helpReply = message;
-      this.readyQueue.push(id);
-      this.pump();
-      this.notify();
-      return;
+      const selection = this.trackSend(entry);
+      entry.helpSelection = selection;
+      try {
+        entry.helpReply = message;
+        this.readyQueue.push(id);
+        this.pump();
+        this.notify();
+        return { disposition: selection.selected ? "help_reply_sent" : "help_reply_queued", session: this.sendSnapshot(entry, selection) };
+      } finally {
+        this.untrackSend(entry, selection);
+      }
     }
 
     if (delivery === "follow_up") {
       if (entry.queuedFollowUp !== undefined) {
         throw new ManagerCommandRejection({ kind: "queued_follow_up" }, `Session ${id} already has a queued follow-up`);
       }
-      entry.queuedFollowUp = message;
-      this.followUpQueue.push(id);
-      this.pump();
-      this.notify();
-      return;
+      const selection = this.trackSend(entry);
+      entry.followUpSelection = selection;
+      try {
+        entry.queuedFollowUp = message;
+        this.followUpQueue.push(id);
+        this.pump();
+        this.notify();
+        return { disposition: selection.selected ? "follow_up_started" : "follow_up_queued", session: this.sendSnapshot(entry, selection) };
+      } finally {
+        this.untrackSend(entry, selection);
+      }
     }
 
     if (delivery !== "redirect") throw new ManagerCommandRejection({ kind: "invalid_delivery" }, `Unknown delivery: ${delivery}`);
@@ -742,12 +767,34 @@ export class SubagentManager {
       throw new ManagerCommandRejection({ kind: "redirect_not_running" }, `Session ${id} is not running; use follow_up instead`);
     }
     if (!entry.running) throw new ManagerCommandRejection({ kind: "redirect_no_child" }, `Session ${id} has no running child`);
+    const selection = this.trackSend(entry);
     try {
       await entry.running.steer(message);
+      return { disposition: "redirected", session: this.sendSnapshot(entry, selection) };
     } catch (error) {
       if (error instanceof SessionChannelFailureError) this.retainFatalChannelFailure(entry, error);
       throw error;
+    } finally {
+      this.untrackSend(entry, selection);
     }
+  }
+
+  private trackSend(entry: InternalSession): SendSelection {
+    const selection: SendSelection = { generation: entry.session.generation.number, selected: false };
+    (entry.sendSelections ??= new Set()).add(selection);
+    return selection;
+  }
+
+  private untrackSend(entry: InternalSession, selection: SendSelection): void {
+    entry.sendSelections?.delete(selection);
+    if (entry.sendSelections?.size === 0) entry.sendSelections = undefined;
+    if (entry.followUpSelection === selection) entry.followUpSelection = undefined;
+    if (entry.generationSelection === selection) entry.generationSelection = undefined;
+    if (entry.helpSelection === selection) entry.helpSelection = undefined;
+  }
+
+  private sendSnapshot(entry: InternalSession, selection: SendSelection): SubagentSessionSnapshot {
+    return entry.session.generation.number === selection.generation ? this.snapshot(entry) : selection.previous!;
   }
 
   private async open(entry: InternalSession, defaults: LaunchDefaults & { cwd: string }): Promise<void> {
@@ -833,6 +880,8 @@ export class SubagentManager {
 
     const generation = session.generation;
     const resumingHelp = generation.state === "waiting_for_parent" && entry.helpReply !== undefined;
+    const selection = resumingHelp ? entry.helpSelection : entry.generationSelection;
+    if (selection) selection.selected = true;
     const answeredHelpReportId = resumingHelp ? session.pendingHelpReportId : undefined;
     const answeredHelpQuestion = resumingHelp ? session.pendingHelpQuestion : undefined;
     const prompt = entry.helpReply ?? entry.generationPrompt ?? session.request.task;
@@ -1251,6 +1300,9 @@ export class SubagentManager {
         this.followUpQueue.push(...queuedIds.slice(index));
         throw error;
       }
+      for (const selection of entry.sendSelections ?? []) {
+        if (selection.generation === generation.number) selection.previous = this.snapshot(entry);
+      }
       entry.reportIds.clear();
       entry.session.generation = {
         number: generation.number + 1,
@@ -1265,6 +1317,9 @@ export class SubagentManager {
       entry.helpSelectedGeneration = undefined;
       entry.session.errorMessage = undefined;
       entry.generationPrompt = entry.queuedFollowUp;
+      entry.generationSelection = entry.followUpSelection;
+      if (entry.generationSelection) entry.generationSelection.generation = entry.session.generation.number;
+      entry.followUpSelection = undefined;
       entry.queuedFollowUp = undefined;
       this.readyQueue.push(id);
     }

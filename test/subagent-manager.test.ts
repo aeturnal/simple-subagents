@@ -307,6 +307,121 @@ test("open session assigns job-compatible increasing IDs and resolves launch opt
 
 const flush = (): Promise<void> => new Promise((resolve) => setImmediate(resolve));
 
+const sendResult = { output: "done", stderr: "", usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0, turns: 1 }, malformedEventCount: 0 };
+
+test("send outcomes distinguish follow-up barriers, allocation and selection", async () => {
+  const runner = new ControlledSessionRunner();
+  const manager = new SubagentManager({ runner });
+  await manager.enqueue(requests(1), profiles, defaults);
+  const blocked = await manager.send("job-1", "behind active");
+  assert.equal(blocked.disposition, "follow_up_queued");
+  assert.equal(blocked.session.generation.number, 1);
+  assert.equal(blocked.session.queuedFollowUp, true);
+  runner.sessions[0]!.emit({ type: "settled", result: sendResult });
+  manager.discard("job-1");
+  runner.sessions[0]!.emit({ type: "settled", result: sendResult });
+  manager.discard("job-1");
+  const started = await manager.send("job-1", "immediate");
+  assert.deepEqual([started.disposition, started.session.generation.number, started.session.generation.state], ["follow_up_started", 3, "running"]);
+  await manager.enqueue(requests(1), profiles, defaults);
+  runner.sessions[1]!.emit({ type: "settled", result: sendResult });
+  const ready = await manager.send("job-2", "behind result");
+  assert.equal(ready.disposition, "follow_up_queued");
+  assert.equal(ready.session.generation.number, 1);
+  assert.equal(ready.session.queuedFollowUp, true);
+});
+
+test("equal prompt texts do not share send selection", async () => {
+  const runner = new ControlledSessionRunner();
+  const manager = new SubagentManager({ runner });
+  await manager.enqueue(requests(5), profiles, defaults);
+  for (const i of [0, 1]) { runner.sessions[i]!.emit({ type: "settled", result: sendResult }); manager.discard(`job-${i + 1}`); }
+  const first = await manager.send("job-1", "");
+  const second = await manager.send("job-2", "");
+  assert.deepEqual([first.disposition, first.session.id, first.session.generation.number, first.session.generation.state], ["follow_up_started", "job-1", 2, "running"]);
+  assert.deepEqual([second.disposition, second.session.id, second.session.generation.number, second.session.generation.state], ["follow_up_queued", "job-2", 2, "queued"]);
+  assert.deepEqual(runner.sessions[0]!.prompts, ["Task 1", ""]);
+  assert.deepEqual(runner.sessions[1]!.prompts, ["Task 2"]);
+});
+
+test("queued follow-up survives queue removal in the send outcome", async () => {
+  const runner = new ControlledSessionRunner();
+  const manager = new SubagentManager({ runner });
+  await manager.enqueue(requests(5), profiles, defaults);
+  runner.sessions[0]!.emit({ type: "settled", result: sendResult });
+  manager.discard("job-1");
+  let closed = false;
+  const unsubscribe = manager.subscribe((sessions) => {
+    const job = sessions.find((item) => item.id === "job-1");
+    if (!closed && job?.generation.number === 2 && job.generation.state === "queued") { closed = true; void manager.close("job-1"); }
+  });
+  const outcome = await manager.send("job-1", "removed");
+  unsubscribe();
+  assert.equal(outcome.disposition, "follow_up_queued");
+  assert.equal(outcome.session.generation.number, 2);
+  assert.ok(["closing", "closed"].includes(outcome.session.state));
+  assert.deepEqual(runner.sessions[0]!.prompts, ["Task 1"]);
+});
+
+test("late steer acknowledgement retains the steered generation", async () => {
+  const runner = new ControlledSessionRunner();
+  const manager = new SubagentManager({ runner });
+  await manager.enqueue(requests(1), profiles, defaults);
+  let acknowledge!: () => void;
+  runner.sessions[0]!.steer = () => new Promise<void>((resolve) => { acknowledge = resolve; });
+  const redirect = manager.send("job-1", "steer", "redirect");
+  await manager.send("job-1", "next");
+  runner.sessions[0]!.emit({ type: "settled", result: sendResult });
+  manager.discard("job-1");
+  acknowledge();
+  const outcome = await redirect;
+  assert.equal(outcome.disposition, "redirected");
+  assert.equal(outcome.session.generation.number, 1);
+  assert.equal(manager.get("job-1")!.generation.number, 2);
+});
+
+test("help reply outcome records selection even on synchronous settlement or new help", async () => {
+  for (const newHelp of [false, true]) for (const delivery of ["follow_up", "redirect"] as const) {
+    const runner = new SynchronousHelpReplyRunner(newHelp);
+    const manager = new SubagentManager({ runner });
+    await manager.enqueue(requests(1), profiles, defaults);
+    runner.sessions[0]!.emit({ type: "report", reportId: "help", kind: "help_request", message: "question", timestamp: 1 });
+    runner.sessions[0]!.emit({ type: "settled", result: sendResult });
+    const outcome = await manager.send("job-1", "Parent answer", delivery);
+    assert.equal(outcome.disposition, "help_reply_sent");
+    assert.equal(outcome.session.generation.number, 1);
+  }
+});
+
+test("capacity-blocked help reply and reentrant help reply report queued", async () => {
+  const runner = new ControlledSessionRunner();
+  const manager = new SubagentManager({ runner });
+  await manager.enqueue(requests(5), profiles, defaults);
+  runner.sessions[0]!.emit({ type: "report", reportId: "help", kind: "help_request", message: "question", timestamp: 1 });
+  runner.sessions[0]!.emit({ type: "settled", result: sendResult });
+  const outcome = await manager.send("job-1", "answer");
+  assert.deepEqual([outcome.disposition, outcome.session.generation.number, outcome.session.generation.state], ["help_reply_queued", 1, "waiting_for_parent"]);
+
+  const runner2 = new ControlledSessionRunner();
+  const manager2 = new SubagentManager({ runner: runner2 });
+  await manager2.enqueue(requests(2), profiles, defaults);
+  runner2.sessions[0]!.emit({ type: "report", reportId: "help", kind: "help_request", message: "question", timestamp: 1 });
+  runner2.sessions[0]!.emit({ type: "settled", result: sendResult });
+  let reply: ReturnType<typeof manager2.send> | undefined;
+  const unsubscribe = manager2.subscribe((sessions) => {
+    if (!reply && sessions.find((s) => s.id === "job-2")?.generation.number === 2) reply = manager2.send("job-1", "answer");
+  });
+  runner2.sessions[1]!.emit({ type: "settled", result: sendResult });
+  manager2.discard("job-2");
+  await manager2.send("job-2", "next");
+  unsubscribe();
+  assert.ok(reply);
+  const reentrant = await reply;
+  assert.equal(reentrant.disposition, "help_reply_queued");
+  assert.equal(reentrant.session.generation.number, 1);
+  assert.deepEqual(runner2.sessions[0]!.prompts, ["Task 1", "answer"]);
+});
+
 class WaitClock {
   now = 0;
   private nextId = 1;

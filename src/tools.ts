@@ -7,6 +7,7 @@ import {
   ManagerCommandRejection,
   SubagentManager,
   type SubagentSessionSnapshot,
+  type SendDisposition,
   type WaitResult,
   type WaitUntil,
   type WaitWorkStatus,
@@ -491,44 +492,22 @@ export async function sendJob(input: SendInput, services: ToolServices): Promise
   }
 
   const delivery = input.delivery ?? "follow_up";
-  const before = services.manager.get(input.id);
-  const pendingHelpReportId = before?.pendingHelpReportId;
+  let outcome;
   try {
-    await services.manager.send(input.id, input.message, delivery);
+    outcome = await services.manager.send(input.id, input.message, delivery);
   } catch (error) {
     const diagnostic = expectedSendDiagnostic(delivery, input.id, error) ?? SEND_DELIVERY_FAILURE_DIAGNOSTIC;
     return response(diagnostic, [], [diagnostic], "send");
   }
-
-  const session = services.manager.get(input.id);
-  if (!session) throw new Error(`Unknown subagent session: ${input.id}`);
-  const helpReplyQueued = before?.generation.state === "waiting_for_parent"
-    && session.generation.state === "waiting_for_parent"
-    && session.pendingHelpReportId === pendingHelpReportId;
-  const content = formatSendContent(
-    before?.generation.state === "waiting_for_parent",
-    helpReplyQueued,
-    delivery,
-    session.queuedFollowUp || session.generation.state === "queued",
-    input.id,
-  );
-  return response(content, [session], [], "send");
+  return response(formatSendContent(outcome.disposition, input.id), [outcome.session], [], "send");
 }
 
-const formatSendContent = (
-  wasWaitingForParent: boolean,
-  helpReplyQueued: boolean,
-  delivery: SendInput["delivery"],
-  followUpQueued: boolean,
-  id: string,
-): string => {
+const formatSendContent = (disposition: SendDisposition, id: string): string => {
   const displayId = boundedPreview(id);
-  if (wasWaitingForParent) {
-    if (helpReplyQueued) return `Queued help reply to job: ${displayId}.`;
-    return `Sent help reply to job: ${displayId}.`;
-  }
-  if (delivery === "redirect") return `Redirected running job: ${displayId}.`;
-  if (followUpQueued) return `Queued follow-up for job: ${displayId}.`;
+  if (disposition === "help_reply_queued") return `Queued help reply to job: ${displayId}.`;
+  if (disposition === "help_reply_sent") return `Sent help reply to job: ${displayId}.`;
+  if (disposition === "redirected") return `Redirected running job: ${displayId}.`;
+  if (disposition === "follow_up_queued") return `Queued follow-up for job: ${displayId}.`;
   return `Started follow-up for job: ${displayId}.`;
 };
 
