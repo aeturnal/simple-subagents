@@ -1069,9 +1069,11 @@ test("collected metadata stays terminal-safe and bounded through tool content an
   const runner = new ControlledSessionRunner();
   const { services } = createServices(runner);
   await startJobs({ tasks: [{ task: "seed" }] }, services, {} as never);
-  const entries = (services.manager as unknown as { sessions: Map<string, { session: SubagentSession }> }).sessions;
+  const { generation, ...metadata } = unsafeSession;
+  runner.sessions[0]!.emit({ type: "settled", result: generation.result! });
+  const entries = (services.manager as unknown as { sessions: Map<string, { session: typeof metadata }> }).sessions;
   const entry = entries.get("job-1")!;
-  entry.session = unsafeSession;
+  entry.session = metadata;
   entries.delete("job-1");
   entries.set(unsafeSession.id, entry);
   const pi = new FakePi();

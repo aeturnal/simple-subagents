@@ -24,6 +24,7 @@ import {
   TASK_MAX_BYTES,
   type AgentProfile,
   type JobRequest,
+  type SubagentGeneration,
   type SubagentSession,
   type UsageStats,
 } from "../src/types.ts";
@@ -1281,9 +1282,9 @@ test("collect classifies preview preparation failure before releasing the ready 
   });
   await flush();
 
-  type InternalEntry = { session: { generation: { result: { output: string } } } };
+  type InternalEntry = { work: { current(): Readonly<SubagentGeneration> } };
   const entry = (manager as unknown as { sessions: Map<string, InternalEntry> }).sessions.get("job-1")!;
-  const result = entry.session.generation.result;
+  const result = entry.work.current().result!;
   Object.defineProperty(result, "output", { configurable: true, enumerable: true, get: () => {
     if (failPreview) throw new Error("preview failure");
     return "still ready";
@@ -1295,7 +1296,7 @@ test("collect classifies preview preparation failure before releasing the ready 
   assert.equal(result.output, "still ready");
 });
 
-test("collect clears its private capture before an idle child exits unexpectedly", async () => {
+test("collect keeps only a safe preview when an idle child exits unexpectedly", async () => {
   const runner = new ControlledSessionRunner();
   const manager = capturingManager({ runner });
   const releasedOutput = `${"safe preview ".repeat(100)}PRIVATE_RELEASED_FULL_TAIL`;
@@ -1315,9 +1316,6 @@ test("collect clears its private capture before an idle child exits unexpectedly
   await flush();
 
   assert.equal(collectCaptured(manager, "job-1")?.output, releasedOutput);
-  type InternalEntry = { partialResult?: unknown };
-  const entry = (manager as unknown as { sessions: Map<string, InternalEntry> }).sessions.get("job-1");
-  assert.equal(entry?.partialResult, undefined);
 
   runner.sessions[0]?.exit({ exitCode: 1, expected: false, error: "child lost after collect", stderr: "" });
   await flush();
@@ -1330,7 +1328,7 @@ test("collect clears its private capture before an idle child exits unexpectedly
   assert.throws(() => manager.collect("job-1"), rejectionKind("no_ready_result"));
 });
 
-test("discard clears its private capture before an idle child exits unexpectedly", async () => {
+test("discard keeps no result content when an idle child exits unexpectedly", async () => {
   const runner = new ControlledSessionRunner();
   const manager = new SubagentManager({ runner });
 
@@ -1349,9 +1347,6 @@ test("discard clears its private capture before an idle child exits unexpectedly
   await flush();
 
   manager.discard("job-1");
-  type InternalEntry = { partialResult?: unknown };
-  const entry = (manager as unknown as { sessions: Map<string, InternalEntry> }).sessions.get("job-1");
-  assert.equal(entry?.partialResult, undefined);
 
   runner.sessions[0]?.exit({ exitCode: 1, expected: false, error: "child lost after discard", stderr: "" });
   await flush();
@@ -2759,11 +2754,9 @@ test("explicit close clears a ready generation private capture", async () => {
   await flush();
 
   const closed = await manager.close("job-1");
-  type InternalEntry = { partialResult?: unknown };
-  const entry = (manager as unknown as { sessions: Map<string, InternalEntry> }).sessions.get("job-1");
-
   assert.equal(closed.state, "closed");
-  assert.equal(entry?.partialResult, undefined);
+  assert.equal(closed.generation.resultState, "discarded");
+  assert.throws(() => manager.collect("job-1"), rejectionKind("no_ready_result"));
   assert.doesNotMatch(JSON.stringify(closed), /PRIVATE_CLOSED_(?:OUTPUT|STDERR|ERROR)/u);
 });
 
@@ -3056,23 +3049,22 @@ test("repeated shutdown calls share one mixed-state close without starting queue
   const manager = new SubagentManager({ runner });
   const opening = manager.enqueue(requests(8), profiles, defaults);
   const children = Array.from({ length: 5 }, (_, index) => runner.resolveOpen(index));
+  let rejectPrompt!: (error: Error) => void;
+  children[3]!.prompt = () => new Promise<void>((_, reject) => { rejectPrompt = reject; });
   await flush();
 
-  const internals = manager as unknown as {
-    sessions: Map<string, { session: SubagentSession }>;
-    activeIds: Set<string>;
-  };
-  const waiting = internals.sessions.get("job-2");
-  const idle = internals.sessions.get("job-3");
-  const failedWork = internals.sessions.get("job-4");
-  assert.ok(waiting && idle && failedWork);
-  waiting.session.generation.state = "waiting_for_parent";
-  idle.session.generation.state = "completed";
-  idle.session.generation.resultState = "ready";
-  failedWork.session.generation.state = "failed";
-  internals.activeIds.delete("job-2");
-  internals.activeIds.delete("job-3");
-  internals.activeIds.delete("job-4");
+  // Hold dispatch while setting up mixed work states, including an opened, queued child.
+  const internals = manager as unknown as { pumping: boolean };
+  internals.pumping = true;
+  children[1]!.emit({ type: "report", reportId: "help", kind: "help_request", message: "Question?", timestamp: 1 });
+  children[1]!.emit({ type: "settled", result: sendResult });
+  children[2]!.emit({ type: "settled", result: sendResult });
+  rejectPrompt(new Error("fresh prompt rejected"));
+  await flush();
+  internals.pumping = false;
+  assert.deepEqual(manager.list().slice(0, 5).map(({ generation }) => generation.state), [
+    "running", "waiting_for_parent", "completed", "failed", "queued",
+  ]);
 
   const first = manager.shutdown();
   const second = manager.shutdown();
@@ -3504,6 +3496,90 @@ test("unexpected close while idle preserves its ready result and records failure
   assert.equal(manager.get("job-1")?.generation.resultState, "ready");
   assert.equal(manager.get("job-1")?.errorMessage, "child lost while idle");
   assert.equal(collectCaptured(manager, "job-1")?.output, "ready result");
+});
+
+test("unexpected exit preserves released results and makes only missing results ready", async (t) => {
+  const cases = [
+    { before: "ready", after: "ready", work: "completed" },
+    { before: "collected", after: "collected", work: "completed" },
+    { before: "discarded", after: "discarded", work: "completed" },
+    { before: "none", after: "ready", work: "failed", priorWork: "cancelled" },
+    { before: "none", after: "ready", work: "failed", priorWork: "failed" },
+    { before: "none", after: "ready", work: "failed", priorWork: "waiting_for_parent" },
+  ] as const;
+  for (const { before, after, work, ...scenario } of cases) {
+    const priorWork = "priorWork" in scenario ? scenario.priorWork : undefined;
+    await t.test(priorWork ?? before, async () => {
+      const runner = new ControlledSessionRunner({ deferOpens: true });
+      const manager = capturingManager({ runner });
+      const failures: unknown[] = [];
+      const help: string[] = [];
+      manager.subscribeEvents((event) => {
+        if (event.type === "session_failed") failures.push(event);
+        if (event.type === "help_waiting") help.push(event.report.reportId);
+      });
+      const index = priorWork === "cancelled" ? 4 : 0;
+      const id = `job-${index + 1}`;
+      const opening = manager.enqueue(requests(index + 1), profiles, defaults);
+      for (let blocker = 0; blocker < index; blocker += 1) runner.resolveOpen(blocker);
+      const child = runner.resolveOpen(index);
+      let rejectPrompt!: (error: Error) => void;
+      if (priorWork === "failed") child.prompt = () => new Promise<void>((_, reject) => { rejectPrompt = reject; });
+      await opening;
+      const retained = { ...sendResult, output: "original output", stderr: "original stderr" };
+      const partial = "captured partial";
+      const candidate = { type: "report", reportId: "question", kind: "help_request", message: "Question?", timestamp: 1 } as const;
+      if (priorWork === "cancelled") {
+        await manager.cancel(id);
+      } else if (priorWork === "failed") {
+        child.emit({ type: "output", text: partial });
+        child.emit(candidate);
+        rejectPrompt(new Error("fresh prompt rejected"));
+        await flush();
+      } else {
+        if (priorWork === "waiting_for_parent") child.emit(candidate);
+        child.emit({ type: "settled", result: retained });
+        if (before === "collected") assert.deepEqual(collectCaptured(manager, id), retained);
+        if (before === "discarded") manager.discard(id);
+      }
+      const original = manager.get(id)!;
+      assert.equal(original.generation.state, priorWork ?? "completed");
+      assert.equal(original.generation.resultState, before);
+      assert.equal(original.pendingHelpReportId, priorWork === "waiting_for_parent" ? "question" : undefined);
+
+      const oversized = "x".repeat(CAPTURED_TEXT_MAX_BYTES + 1);
+      child.exit({ exitCode: 1, expected: false, error: oversized, stderr: oversized });
+      await flush();
+      child.exit({ exitCode: 2, expected: false, stderr: "late exit" });
+      child.failClosed(new Error("late closed rejection"));
+      child.emit({ ...candidate, reportId: "late question" });
+      child.emit({ type: "settled", result: sendResult });
+      await flush();
+
+      const failed = manager.get(id)!;
+      assert.equal(failed.state, "failed");
+      assert.equal(failed.generation.state, work);
+      assert.equal(failed.generation.resultState, after);
+      assert.equal(failed.pendingHelpReportId, undefined);
+      assert.equal(failed.pendingHelpQuestion, undefined);
+      assert.deepEqual(failed.reports, original.reports);
+      assert.deepEqual(help, priorWork === "waiting_for_parent" ? ["question"] : []);
+      assert.deepEqual(failures, [{ type: "session_failed", sessionId: id, generation: 1, reason: "unexpected_child_exit", partialResultReady: after === "ready" }]);
+      if (before === "ready") {
+        assert.deepEqual(collectCaptured(manager, id), retained);
+      } else if (before === "none") {
+        const result = collectCaptured(manager, id)!;
+        assert.equal(result.output, priorWork === "cancelled" ? "" : priorWork === "failed" ? partial : retained.output);
+        assert.equal(Buffer.byteLength(result.stderr), CAPTURED_TEXT_MAX_BYTES);
+        assert.equal(Buffer.byteLength(result.errorMessage!), CAPTURED_TEXT_MAX_BYTES);
+        assert.deepEqual(result.stderrTruncation, { originalBytes: CAPTURED_TEXT_MAX_BYTES + 1, keptBytes: CAPTURED_TEXT_MAX_BYTES });
+        assert.deepEqual(result.errorTruncation, result.stderrTruncation);
+      } else {
+        assert.equal(failed.generation.resultPreview, before === "collected" ? retained.output : undefined);
+        assert.throws(() => manager.collect(id), rejectionKind("no_ready_result"));
+      }
+    });
+  }
 });
 
 test("child failure from a rejected closed promise releases capacity without an unhandled rejection", async () => {
@@ -5548,10 +5624,9 @@ test("command validation exposes structured reasons without changing guard prece
   assert.equal((await manager.send("job-1", "already queued")).disposition, "help_reply_queued");
   await assert.rejects(manager.send("job-1", "x"), check({ kind: "queued_help_reply" }));
   await manager.cancel("job-1");
-  entry.session.generation.state = "completed";
-  await assert.rejects(manager.send("job-1", "x", "redirect"), check({ kind: "redirect_not_running" }));
-  entry.queuedFollowUp = undefined;
-  await assert.rejects(manager.cancel("job-1"), check({ kind: "no_cancellable_work" }));
+  runner.sessions[1]!.emit({ type: "settled", result: sendResult });
+  await assert.rejects(manager.send("job-2", "x", "redirect"), check({ kind: "redirect_not_running" }));
+  await assert.rejects(manager.cancel("job-2"), check({ kind: "no_cancellable_work" }));
   entry.session.state = "failed";
   for (const [action, run] of [["send", () => manager.send("job-1", "x")], ["cancel", () => manager.cancel("job-1")], ["close", () => manager.close("job-1")]] as const) {
     await assert.rejects(run, check({ kind: "session_state", id: "job-1", state: "failed", action }));
