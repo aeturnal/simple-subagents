@@ -1296,12 +1296,12 @@ export class SubagentManager {
       let createdAt: number;
       try {
         createdAt = this.now();
+        for (const selection of entry.sendSelections ?? []) {
+          if (selection.generation === generation.number) selection.previous = this.snapshot(entry);
+        }
       } catch (error) {
         this.followUpQueue.push(...queuedIds.slice(index));
         throw error;
-      }
-      for (const selection of entry.sendSelections ?? []) {
-        if (selection.generation === generation.number) selection.previous = this.snapshot(entry);
       }
       entry.reportIds.clear();
       entry.session.generation = {

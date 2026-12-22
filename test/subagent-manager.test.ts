@@ -377,6 +377,8 @@ test("late steer acknowledgement retains the steered generation", async () => {
   const outcome = await redirect;
   assert.equal(outcome.disposition, "redirected");
   assert.equal(outcome.session.generation.number, 1);
+  assert.equal(outcome.session.generation.state, "completed");
+  assert.equal(outcome.session.generation.resultState, "discarded");
   assert.equal(manager.get("job-1")!.generation.number, 2);
 });
 
@@ -1130,6 +1132,47 @@ test("follow-up allocation failure preserves the queue for a later scheduler ret
   assert.deepEqual(runner.sessions[0]?.prompts, ["Task 1", "Follow up"]);
   runner.sessions[0]!.emit({ type: "settled", result: { output: "second", stderr: "", usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0, turns: 1 }, malformedEventCount: 0 } });
   assert.match(manager.collect("job-1").content, /second/u);
+});
+
+test("follow-up snapshot failure preserves current and later queued work for retry", async () => {
+  const runner = new ControlledSessionRunner();
+  const manager = new SubagentManager({ runner });
+  await manager.enqueue(requests(3), profiles, defaults);
+  let acknowledge!: () => void;
+  runner.sessions[0]!.steer = () => new Promise<void>((resolve) => { acknowledge = resolve; });
+  const redirect = manager.send("job-1", "steer", "redirect");
+  await manager.send("job-1", "first follow-up");
+  await manager.send("job-2", "second follow-up");
+  for (const child of runner.sessions) child.emit({ type: "settled", result: sendResult });
+
+  const internal = manager as unknown as {
+    pumping: boolean;
+    snapshot: (entry: { session: { id: string } }) => ReturnType<SubagentManager["get"]>;
+  };
+  internal.pumping = true;
+  manager.discard("job-1");
+  manager.discard("job-2");
+  internal.pumping = false;
+  const snapshot = internal.snapshot;
+  let failed = false;
+  internal.snapshot = function (entry) {
+    if (!failed && entry.session.id === "job-1") {
+      failed = true;
+      throw new Error("one-shot snapshot failure");
+    }
+    return snapshot.call(manager, entry);
+  };
+  assert.match(manager.collect("job-3").content, /done/u);
+  assert.equal(failed, true);
+  await flush();
+  internal.snapshot = snapshot;
+
+  assert.deepEqual(runner.sessions[0]!.prompts, ["Task 1", "first follow-up"]);
+  assert.deepEqual(runner.sessions[1]!.prompts, ["Task 2", "second follow-up"]);
+  assert.equal(manager.get("job-1")!.generation.number, 2);
+  assert.equal(manager.get("job-2")!.generation.number, 2);
+  acknowledge();
+  assert.equal((await redirect).session.generation.number, 1);
 });
 
 test("dispatch clock failure leaves allocated follow-up queued for retry", async () => {
