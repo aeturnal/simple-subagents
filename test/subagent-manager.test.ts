@@ -1201,6 +1201,50 @@ test("replacing a follow-up during allocation keeps the replacement behind earli
   assert.deepEqual(manager.list().map(({ generation }) => generation.number), [2, 2]);
 });
 
+test("a result released from a prompt notification does not strand its follow-up", async () => {
+  const runner = new ControlledSessionRunner();
+  const manager = new SubagentManager({ runner });
+  await manager.enqueue(requests(2), profiles, defaults);
+  for (const child of runner.sessions) child.emit({ type: "settled", result: sendResult });
+  await manager.send("job-1", "Unblocked during dispatch");
+  manager.discard("job-2");
+  let released = false;
+  const unsubscribe = manager.subscribe(([, second]) => {
+    if (released || second?.generation.number !== 2 || second.generation.state !== "running") return;
+    manager.discard("job-1");
+    released = true;
+  });
+
+  await manager.send("job-2", "Dispatch now");
+  unsubscribe();
+  assert.equal(released, true);
+  assert.deepEqual(runner.sessions[0]!.prompts, ["Task 1", "Unblocked during dispatch"]);
+});
+
+test("a follow-up unblocked during allocation keeps its earlier FIFO position", async () => {
+  const runner = new ControlledSessionRunner();
+  let releaseOlder = false;
+  const manager = new SubagentManager({ runner, now: () => {
+    if (releaseOlder) {
+      releaseOlder = false;
+      manager.discard("job-1");
+    }
+    return 100;
+  } });
+  await manager.enqueue(requests(2), profiles, defaults);
+  const dispatched: string[] = [];
+  for (const child of runner.sessions) {
+    child.emit({ type: "settled", result: sendResult });
+    child.prompt = async (message) => { dispatched.push(message); };
+  }
+  await manager.send("job-1", "Older");
+  await manager.send("job-2", "Newer");
+
+  releaseOlder = true;
+  manager.discard("job-2");
+  assert.deepEqual(dispatched, ["Older", "Newer"]);
+});
+
 test("follow-up snapshot failure preserves current and later queued work for retry", async () => {
   const runner = new ControlledSessionRunner();
   const manager = new SubagentManager({ runner });
@@ -1264,6 +1308,30 @@ test("dispatch clock failure leaves allocated follow-up queued for retry", async
   assert.deepEqual(runner.sessions[0]?.prompts, ["Task 1", "Original follow-up prompt"]);
   runner.sessions[0]!.emit({ type: "settled", result: { output: "second", stderr: "", usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0, turns: 1 }, malformedEventCount: 0 } });
   assert.match(manager.collect("job-1").content, /second/u);
+});
+
+test("a dispatch clock cancellation cannot revive a queued generation or strand its successor", async () => {
+  const runner = new ControlledSessionRunner();
+  let readsUntilCancel = 0;
+  let cancelled: ReturnType<SubagentManager["cancel"]> | undefined;
+  const manager = new SubagentManager({ runner, now: () => {
+    if (readsUntilCancel > 0 && --readsUntilCancel === 0) cancelled = manager.cancel("job-5");
+    return 100;
+  } });
+  await manager.enqueue(requests(6), profiles, defaults);
+  await manager.send("job-5", "Replacement generation");
+
+  readsUntilCancel = 2; // Settlement time, then the queued head's dispatch time.
+  runner.sessions[0]!.emit({ type: "settled", result: sendResult });
+  const outcome = await cancelled;
+  assert.deepEqual([outcome?.generation.number, outcome?.generation.state], [1, "cancelled"]);
+  assert.deepEqual(runner.sessions[4]!.prompts, []);
+  assert.deepEqual(runner.sessions[5]!.prompts, ["Task 6"]);
+  assert.equal(manager.get("job-5")?.generation.number, 2);
+  assert.equal(manager.get("job-5")?.generation.state, "queued");
+
+  runner.sessions[1]!.emit({ type: "settled", result: sendResult });
+  assert.deepEqual(runner.sessions[4]!.prompts, ["Replacement generation"]);
 });
 
 test("pre-prompt snapshot failure does not strand follow-up dispatch", async () => {
@@ -1672,6 +1740,57 @@ test("cancel aborts running work once, retains its slot, and keeps the session o
   assert.equal(collectCaptured(manager, "job-1")?.output, "partial result");
   assert.deepEqual(fifth.prompts, ["Task 5"]);
 });
+
+for (const resuming of [false, true]) for (const first of ["prompt rejection", "abort acknowledgement"] as const) {
+  test(`cancel reconciles an idle abort and a rejected ${resuming ? "help reply" : "fresh prompt"} (${first} first)`, async () => {
+    const runner = new ControlledSessionRunner({ deferOpens: true });
+    const manager = new SubagentManager({ runner });
+    const opening = manager.enqueue(requests(5), profiles, defaults);
+    const child = runner.resolveOpen(0);
+    const prompt = child.prompt.bind(child);
+    let rejectPrompt!: (error: Error) => void;
+    child.prompt = (message) => {
+      if (resuming && message === "Task 1") return prompt(message);
+      return new Promise<void>((_, reject) => { rejectPrompt = reject; });
+    };
+    let acknowledgeAbort!: () => void;
+    child.abort = (onAcknowledged?: () => void) => new Promise<void>((resolve) => {
+      acknowledgeAbort = () => { onAcknowledged?.(); resolve(); };
+    });
+    const others = [1, 2, 3, 4].map((index) => runner.resolveOpen(index));
+    await opening;
+    if (resuming) {
+      child.emit({ type: "report", reportId: "A", kind: "help_request", message: "Question A", timestamp: 1 });
+      child.emit({ type: "settled", result: sendResult });
+      // The fifth job gets the slot when help settles; free one before resuming.
+      others[0]!.emit({ type: "settled", result: sendResult });
+      await manager.send("job-1", "Answer A");
+      await manager.send("job-2", "Next queued work");
+      manager.discard("job-2");
+    }
+    const queued = resuming ? others[0]! : others[3]!;
+    const queuedPrompts = resuming ? ["Task 2"] : [];
+    const cancellation = manager.cancel("job-1");
+    const error = new Error("Child rejected prompt");
+
+    if (first === "prompt rejection") rejectPrompt(error);
+    else acknowledgeAbort();
+    await flush();
+    assert.equal(manager.get("job-1")?.generation.state, "cancelling");
+    assert.deepEqual(queued.prompts, queuedPrompts);
+
+    if (first === "prompt rejection") acknowledgeAbort();
+    else rejectPrompt(error);
+    assert.equal((await cancellation).generation.state, "cancelling");
+    await flush();
+    const job = manager.get("job-1")!;
+    assert.equal(job.generation.state, resuming ? "waiting_for_parent" : "failed");
+    assert.equal(job.generation.resultState, "none");
+    assert.equal(job.pendingHelpQuestion, resuming ? "Question A" : undefined);
+    assert.equal(job.errorMessage, resuming ? undefined : error.message);
+    assert.deepEqual(queued.prompts, [...queuedPrompts, resuming ? "Next queued work" : "Task 5"]);
+  });
+}
 
 for (const response of ["acknowledgement", "rejection", "synchronous throw"] as const) {
   const name = "cancel joins from the cancelling notification";

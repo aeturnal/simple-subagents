@@ -154,6 +154,7 @@ type CancellationTarget = "active" | "help_reply" | "queued_generation" | "follo
 
 interface CancellationAttempt {
   generation: number;
+  prompt?: PromptAttempt;
   promise: Promise<SubagentSessionSnapshot>;
   dispatchPending: boolean;
   settled?: SubagentSessionSnapshot;
@@ -266,12 +267,14 @@ export class SubagentManager {
   private readonly subscribers = new Set<(sessions: readonly SubagentSessionSnapshot[]) => void>();
   private readonly eventSubscribers = new Set<(event: SubagentManagerEvent) => void>();
   private readonly tombstoneProtections = new Map<string, number>();
-  private readonly readyQueue: string[] = [];
+  private readonly readyQueue = new Map<string, symbol>();
   private readonly followUpQueue = new Map<string, symbol>();
   private readonly activeIds = new Set<string>();
+  private readonly acknowledgedAborts = new WeakSet<PromptAttempt>();
   private nextId = 1;
   private nextReadyId = 1;
   private pumping = false;
+  private pumpRequested = false;
   private closeAllPromise?: Promise<void>;
   private shutdownPromise?: Promise<void>;
   private closingAll = false;
@@ -497,7 +500,9 @@ export class SubagentManager {
       }
 
       const outcome = deferred<SubagentSessionSnapshot>();
-      const attempt: CancellationAttempt = { generation: generation.number, promise: outcome.promise, dispatchPending: true };
+      const attempt: CancellationAttempt = {
+        generation: generation.number, prompt: entry.work.promptAttempt, promise: outcome.promise, dispatchPending: true,
+      };
       entry.cancellation = attempt;
       entry.work.startCancellation();
       void this.abortGeneration(entry, entry.running, attempt).then(outcome.resolve, outcome.reject);
@@ -510,7 +515,7 @@ export class SubagentManager {
 
     if (target === "help_reply") {
       entry.work.cancelHelpReply();
-      this.removeQueuedId(this.readyQueue, id);
+      this.readyQueue.delete(id);
       const cancelled = this.snapshot(entry);
       this.notify();
       return cancelled;
@@ -518,7 +523,7 @@ export class SubagentManager {
 
     if (target === "queued_generation") {
       entry.work.cancelQueued(() => this.now());
-      this.removeQueuedId(this.readyQueue, id);
+      this.readyQueue.delete(id);
       // Pumping may advance the preserved follow-up to a new current generation, so return the cancelled one.
       const cancelled = this.snapshot(entry);
       this.pump();
@@ -564,7 +569,13 @@ export class SubagentManager {
         if (entry.session.state === "closing") this.startClose(entry);
       }
       await acknowledgement;
-      return acknowledged ?? attempt.settled ?? this.snapshot(entry);
+      const outcome = acknowledged ?? attempt.settled ?? this.snapshot(entry);
+      const { prompt } = attempt;
+      if (prompt && entry.work.promptAttempt === prompt) {
+        this.acknowledgedAborts.add(prompt);
+        if (prompt.rejection !== undefined) this.scheduleRejectedPromptRollback(entry, prompt);
+      }
+      return outcome;
     } catch (error) {
       if (error instanceof SessionChannelFailureError) {
         // A fatal channel failure leaves command acceptance unknown until child exit confirms it.
@@ -753,7 +764,7 @@ export class SubagentManager {
       entry.helpSelection = selection;
       try {
         entry.work.queueHelpReply(message);
-        this.readyQueue.push(id);
+        this.readyQueue.set(id, Symbol());
         this.pump();
         this.notify();
         return { disposition: selection.selected ? "help_reply_sent" : "help_reply_queued", session: this.sendSnapshot(entry, selection) };
@@ -866,25 +877,39 @@ export class SubagentManager {
   }
 
   private pump(): void {
-    if (this.pumping || this.closingAll) return;
+    if (this.closingAll) return;
+    this.pumpRequested = true;
+    if (this.pumping) return;
     this.pumping = true;
     try {
-      this.moveOpenedSessionsToReadyQueue();
-      this.scheduleEligibleFollowUps();
-      while (this.activeIds.size < 4) {
-        const id = this.readyQueue[0];
-        if (!id) return;
-        const entry = this.sessions.get(id);
-        if (!entry || entry.session.state === "failed") {
-          this.readyQueue.shift();
-          continue;
-        }
-        if (entry.session.state !== "open" || !entry.running) return;
+      while (this.pumpRequested && !this.closingAll) {
+        this.pumpRequested = false;
+        this.moveOpenedSessionsToReadyQueue();
+        this.scheduleEligibleFollowUps();
+        while (!this.pumpRequested && !this.closingAll && this.activeIds.size < 4) {
+          const head = this.readyQueue.entries().next().value;
+          if (!head) break;
+          const [id, selection] = head;
+          const entry = this.sessions.get(id);
+          if (!entry || entry.session.state === "failed") {
+            this.readyQueue.delete(id);
+            continue;
+          }
+          if (entry.session.state !== "open" || !entry.running) break;
 
-        const startedAt = entry.work.current().startedAt ?? this.now();
-        this.readyQueue.shift();
-        this.activeIds.add(id);
-        void this.promptGeneration(entry, startedAt);
+          const generation = entry.work.current();
+          const { state } = generation;
+          if (state !== "queued" && !(state === "waiting_for_parent" && entry.work.hasQueuedHelpReply)) {
+            this.readyQueue.delete(id);
+            continue;
+          }
+          const startedAt = generation.startedAt ?? this.now();
+          if (this.pumpRequested || this.closingAll || this.readyQueue.get(id) !== selection
+            || entry.session.state !== "open" || entry.work.current() !== generation || generation.state !== state) continue;
+          this.readyQueue.delete(id);
+          this.activeIds.add(id);
+          void this.promptGeneration(entry, startedAt);
+        }
       }
     } finally {
       this.pumping = false;
@@ -912,20 +937,26 @@ export class SubagentManager {
         return;
       }
       if (entry.work.promptAttempt !== attempt || entry.channelFailed) return;
-      // If abort also rejects, roll back this prompt instead of restoring running.
       attempt.rejection = this.normalizeFailure(error).text;
-      queueMicrotask(() => {
-        if (!this.rollbackRejectedPrompt(entry, attempt)) return;
-        this.pump();
-        this.notify();
-      });
+      this.scheduleRejectedPromptRollback(entry, attempt);
     }
+  }
+
+  private scheduleRejectedPromptRollback(entry: InternalSession, attempt: PromptAttempt): void {
+    queueMicrotask(() => {
+      if (!this.rollbackRejectedPrompt(entry, attempt)) return;
+      this.pump();
+      this.notify();
+    });
   }
 
   private rollbackRejectedPrompt(entry: InternalSession, attempt: PromptAttempt | undefined): boolean {
     const { session, work } = entry;
-    if (attempt?.rejection === undefined || work.promptAttempt !== attempt || entry.channelFailed || session.state !== "open"
-      || work.current().state !== "running" || !this.releaseActiveSlot(entry)) return false;
+    if (attempt?.rejection === undefined || work.promptAttempt !== attempt || entry.channelFailed || session.state !== "open") return false;
+    const { state } = work.current();
+    // A successful abort alone keeps its slot. A rejected prompt will never settle it.
+    if (state !== "running" && !(state === "cancelling" && this.acknowledgedAborts.has(attempt))) return false;
+    if (!this.releaseActiveSlot(entry)) return false;
 
     if (entry.work.rejectPrompt(attempt) === "help_restored") {
       session.errorMessage = undefined;
@@ -1036,7 +1067,7 @@ export class SubagentManager {
     entry.session.failedAt = this.now();
     entry.session.errorMessage = failure.text;
     this.followUpQueue.delete(entry.session.id);
-    this.removeQueuedId(this.readyQueue, entry.session.id);
+    this.readyQueue.delete(entry.session.id);
     entry.work.failUnexpectedExit(failure, exit, () => this.now());
 
     this.emitSessionFailed(entry);
@@ -1061,7 +1092,7 @@ export class SubagentManager {
 
   private clearQueuedWorkForClose(entry: InternalSession): void {
     this.followUpQueue.delete(entry.session.id);
-    this.removeQueuedId(this.readyQueue, entry.session.id);
+    this.readyQueue.delete(entry.session.id);
     entry.work.beginClose();
   }
 
@@ -1139,17 +1170,20 @@ export class SubagentManager {
       if (!work.canPromoteFollowUp) continue;
       const { number } = work.current();
       const createdAt = this.now();
+      // Reentry can unblock an older submission skipped earlier in this pass.
+      if (this.pumpRequested || this.closingAll) return;
       if (this.followUpQueue.get(id) !== submission) continue;
       for (const selection of entry.sendSelections ?? []) {
         if (selection.generation === number) selection.previous = this.snapshot(entry);
       }
+      if (this.pumpRequested || this.closingAll) return;
       if (this.followUpQueue.get(id) !== submission || !work.promoteFollowUp(() => createdAt)) continue;
       this.followUpQueue.delete(id);
       entry.session.errorMessage = undefined;
       entry.generationSelection = entry.followUpSelection;
       if (entry.generationSelection) entry.generationSelection.generation = work.current().number;
       entry.followUpSelection = undefined;
-      this.readyQueue.push(id);
+      this.readyQueue.set(id, Symbol());
     }
   }
 
@@ -1159,14 +1193,8 @@ export class SubagentManager {
       if (entry?.session.state === "opening") return;
       this.nextReadyId += 1;
       if (entry?.session.state === "open" && entry.work.current().state === "queued") {
-        this.readyQueue.push(entry.session.id);
+        this.readyQueue.set(entry.session.id, Symbol());
       }
-    }
-  }
-
-  private removeQueuedId(queue: string[], id: string): void {
-    for (let index = queue.length - 1; index >= 0; index -= 1) {
-      if (queue[index] === id) queue.splice(index, 1);
     }
   }
 
