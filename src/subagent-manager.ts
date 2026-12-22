@@ -160,6 +160,11 @@ interface SendSelection {
 
 type CancellationTarget = "active" | "help_reply" | "queued_generation" | "follow_up";
 
+interface PromptAttempt {
+  answeredHelp?: SubagentReport;
+  rejection?: string;
+}
+
 interface CancellationAttempt {
   generation: number;
   promise: Promise<SubagentSessionSnapshot>;
@@ -183,7 +188,7 @@ interface InternalSession {
   pendingHelpReport?: SubagentReport;
   helpResumeUsage?: UsageStats;
   generationPrompt?: string;
-  promptAttempt?: { answeredHelp?: SubagentReport };
+  promptAttempt?: PromptAttempt;
   partialResult?: SessionResult;
   cancellation?: CancellationAttempt;
   closePromise?: Promise<SubagentSessionSnapshot>;
@@ -599,10 +604,11 @@ export class SubagentManager {
         // Let a concurrent child exit take precedence over rollback.
         await Promise.resolve();
         const { session } = entry;
-        if (entry.cancellation === attempt && session.state === "open"
+        if (entry.cancellation === attempt && session.state === "open" && !entry.channelFailed
           && session.generation.number === attempt.generation && session.generation.state === "cancelling") {
           session.generation.state = "running";
-          session.errorMessage = this.normalizeFailure(error).text;
+          if (this.rollbackRejectedPrompt(entry, entry.promptAttempt)) this.pump();
+          else session.errorMessage = this.normalizeFailure(error).text;
           this.notify();
         }
       }
@@ -936,7 +942,7 @@ export class SubagentManager {
     if (selection) selection.selected = true;
     const prompt = entry.helpReply ?? entry.generationPrompt ?? session.request.task;
     entry.generationPrompt = undefined;
-    const attempt = { answeredHelp: resumingHelp ? entry.pendingHelpReport : undefined };
+    const attempt: PromptAttempt = { answeredHelp: resumingHelp ? entry.pendingHelpReport : undefined };
     entry.promptAttempt = attempt;
     if (resumingHelp) {
       // Free the queue for the next answer and select help afresh for this run.
@@ -966,23 +972,34 @@ export class SubagentManager {
         this.retainFatalChannelFailure(entry, error);
         return;
       }
+      if (entry.promptAttempt !== attempt || entry.channelFailed) return;
+      // If abort also rejects, roll back this prompt instead of restoring running.
+      attempt.rejection = this.normalizeFailure(error).text;
       queueMicrotask(() => {
-        if (entry.promptAttempt !== attempt || entry.channelFailed || session.state !== "open"
-          || generation.state !== "running" || !this.releaseActiveSlot(entry)) return;
-        entry.promptAttempt = undefined;
-        if (resumingHelp) {
-          entry.helpReport = undefined;
-          this.setPendingHelp(entry, attempt.answeredHelp);
-          generation.state = "waiting_for_parent";
-          session.errorMessage = undefined;
-        } else {
-          generation.state = "failed";
-          session.errorMessage = this.normalizeFailure(error).text;
-        }
+        if (!this.rollbackRejectedPrompt(entry, attempt)) return;
         this.pump();
         this.notify();
       });
     }
+  }
+
+  private rollbackRejectedPrompt(entry: InternalSession, attempt: PromptAttempt | undefined): boolean {
+    const { session } = entry;
+    const { generation } = session;
+    if (attempt?.rejection === undefined || entry.promptAttempt !== attempt || entry.channelFailed || session.state !== "open"
+      || generation.state !== "running" || !this.releaseActiveSlot(entry)) return false;
+
+    entry.promptAttempt = undefined;
+    if (attempt.answeredHelp) {
+      entry.helpReport = undefined;
+      this.setPendingHelp(entry, attempt.answeredHelp);
+      generation.state = "waiting_for_parent";
+      session.errorMessage = undefined;
+    } else {
+      generation.state = "failed";
+      session.errorMessage = attempt.rejection;
+    }
+    return true;
   }
 
   private handleEvent(entry: InternalSession, event: SessionEvent): void {
@@ -1018,6 +1035,11 @@ export class SubagentManager {
       return;
     }
     if (event.type !== "settled" || !this.releaseActiveSlot(entry)) return;
+    // Settlement before acknowledgement makes the resumed run's old abort diagnostic obsolete.
+    const answeredHelp = entry.promptAttempt?.answeredHelp;
+    if (answeredHelp && entry.pendingHelpReport === answeredHelp && entry.session.generation.state === "running") {
+      entry.session.errorMessage = undefined;
+    }
     entry.promptAttempt = undefined;
 
     const settledResult = structuredClone({

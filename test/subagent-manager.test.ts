@@ -2099,6 +2099,70 @@ test("cancel rolls back running work when the child rejects abort with a safe di
   await enqueued;
 });
 
+for (const fatal of [undefined, "abort", "prompt"] as const) {
+  test(`prompt rejection while cancelling reconciles the active help reply (${fatal ? `fatal ${fatal}` : "both ordinary"})`, async () => {
+    const runner = new ControlledSessionRunner();
+    const manager = new SubagentManager({ runner });
+    await manager.enqueue(requests(4), profiles, defaults);
+    const child = runner.sessions[0]!;
+    const prompt = child.prompt.bind(child);
+    let rejectPrompt!: (error: Error) => void;
+    const pendingPrompt = new Promise<void>((_resolve, reject) => { rejectPrompt = reject; });
+    void pendingPrompt.catch(() => {});
+    child.prompt = (message) => {
+      const accepted = prompt(message);
+      return message === "Answer A" ? accepted.then(() => pendingPrompt) : accepted;
+    };
+    let rejectAbort!: (error: Error) => void;
+    child.abort = () => {
+      child.abortCalls += 1;
+      return new Promise<void>((_resolve, reject) => { rejectAbort = reject; });
+    };
+    const report = (reportId: string) => child.emit({ type: "report", kind: "help_request", reportId, message: `Question ${reportId}`, timestamp: 101 });
+    report("A");
+    child.emit({ type: "settled", result: sendResult });
+    await manager.send("job-1", "Answer A");
+    await manager.enqueue(requests(6).slice(4), profiles, defaults);
+    const queuedPrompts = () => runner.sessions.slice(4).map((session) => session.prompts);
+    const abortError = fatal === "abort" ? new SessionChannelFailureError("command_timeout") : new Error("Child rejected abort");
+    const cancelled = assert.rejects(manager.cancel("job-1"), (error: unknown) => error === abortError);
+    const joined = assert.rejects(manager.cancel("job-1"), (error: unknown) => error === abortError);
+    report("B");
+    rejectPrompt(fatal === "prompt" ? new SessionChannelFailureError("command_timeout") : new Error("Child rejected reply"));
+    await flush();
+    assert.equal(manager.get("job-1")?.generation.state, "cancelling");
+    assert.deepEqual(queuedPrompts(), [[], []]);
+    assert.equal(child.abortCalls, 1);
+
+    rejectAbort(abortError);
+    await Promise.all([cancelled, joined]);
+    if (fatal) {
+      assert.equal(manager.get("job-1")?.generation.state, "cancelling");
+      assert.equal(manager.get("job-1")?.errorMessage, "Child Pi RPC channel failed");
+      child.emit({ type: "settled", result: sendResult });
+      assert.deepEqual(queuedPrompts(), [[], []]);
+      child.exit({ exitCode: 1, expected: false, stderr: "" });
+      await flush();
+      assert.deepEqual(queuedPrompts(), [["Task 5"], []]);
+      return;
+    }
+
+    assert.equal(manager.get("job-1")?.generation.state, "waiting_for_parent");
+    assert.equal(manager.get("job-1")?.pendingHelpQuestion, "Question A");
+    assert.deepEqual(queuedPrompts(), [["Task 5"], []]);
+    assert.deepEqual(manager.readInbox("job-1").map((report) => report.reportId), ["A", "B"]);
+    const retry = await manager.send("job-1", "Retry A");
+    assert.equal(retry.disposition, "help_reply_queued");
+    assert.equal(retry.session.generation.number, 1);
+    runner.sessions[1]!.emit({ type: "settled", result: sendResult }); // Job 6 is first in the queue.
+    runner.sessions[2]!.emit({ type: "settled", result: sendResult });
+    assert.deepEqual(child.prompts, ["Task 1", "Answer A", "Retry A"]);
+    report("C");
+    child.emit({ type: "settled", result: sendResult });
+    assert.equal(manager.get("job-1")?.pendingHelpQuestion, "Question C");
+  });
+}
+
 test("cancel removes a queued follow-up while preserving the ready current result", async () => {
   const runner = new ControlledSessionRunner();
   const manager = capturingManager({ runner });
@@ -4522,6 +4586,30 @@ test("synchronous settled help reply clears only the answered pending help", asy
   assert.equal(session?.generation.resultState, "ready");
   assert.equal(session?.pendingHelpReportId, undefined);
   assert.equal(session?.pendingHelpQuestion, undefined);
+});
+
+test("resumed settlement before prompt acknowledgement clears an obsolete abort diagnostic", async () => {
+  const runner = new ControlledSessionRunner();
+  const manager = new SubagentManager({ runner });
+  await manager.enqueue(requests(1), profiles, defaults);
+  const child = runner.sessions[0]!;
+  const prompt = child.prompt.bind(child);
+  let acknowledge!: () => void;
+  const pending = new Promise<void>((resolve) => { acknowledge = resolve; });
+  child.prompt = (message) => prompt(message).then(() => pending);
+  child.abort = async () => { throw new Error("Child rejected abort"); };
+  child.emit({ type: "report", kind: "help_request", reportId: "A", message: "Question A", timestamp: 101 });
+  child.emit({ type: "settled", result: sendResult });
+  await manager.send("job-1", "Answer A");
+  await assert.rejects(manager.cancel("job-1"), /Child rejected abort/);
+  assert.equal(manager.get("job-1")?.errorMessage, "Child rejected abort");
+
+  child.emit({ type: "settled", result: sendResult });
+  assert.equal(manager.get("job-1")?.generation.state, "completed");
+  assert.equal(manager.get("job-1")?.errorMessage, undefined);
+  acknowledge();
+  await flush();
+  assert.equal(manager.get("job-1")?.errorMessage, undefined);
 });
 
 test("synchronous later help after a reply becomes the next pending question", async () => {
