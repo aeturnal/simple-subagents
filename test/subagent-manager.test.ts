@@ -1414,41 +1414,42 @@ test("pending prompt rejection yields to an unexpected close before scheduling i
   assert.deepEqual(runner.sessions[0]?.prompts, ["Task 1"]);
 });
 
-test("silent RPC prompt timeout keeps the fifth generation queued until the child actually exits", async () => {
-  class RpcChild extends EventEmitter {
-    readonly stdout = new EventEmitter();
-    readonly stderr = new EventEmitter();
-    readonly writes: string[] = [];
-    readonly stdin: EventEmitter & { write(data: string, callback?: (error?: Error | null) => void): boolean };
-
-    constructor(readonly pid: number, private readonly silentPrompt: boolean) {
-      super();
-      this.stdin = Object.assign(new EventEmitter(), {
-        write: (data: string): boolean => {
-          this.writes.push(data);
-          const command = JSON.parse(data) as { id: string; type: string; message?: string };
-          if (command.type === "get_state" || (command.type === "prompt" && !this.silentPrompt)) {
-            queueMicrotask(() => this.stdout.emit("data", Buffer.from(`${JSON.stringify({
-              id: command.id,
-              type: "response",
-              command: command.type,
-              success: true,
-            })}\n`)));
-          }
-          return true;
-        },
-      });
-    }
-
-    kill(_signal: NodeJS.Signals): boolean {
+class RpcChild extends EventEmitter {
+  readonly stdout = new EventEmitter();
+  readonly stderr = new EventEmitter();
+  readonly writes: string[] = [];
+  readonly stdin = Object.assign(new EventEmitter(), {
+    write: (data: string): boolean => {
+      this.writes.push(data);
+      const command = JSON.parse(data) as { id: string; type: string };
+      if (command.type === "get_state" || (command.type === "prompt" && !this.silentPrompt)) {
+        queueMicrotask(() => this.emitRecords({
+          id: command.id,
+          type: "response",
+          command: command.type,
+          success: true,
+        }));
+      }
       return true;
-    }
+    },
+  });
 
-    close(code: number | null, signal?: NodeJS.Signals): void {
-      this.emit("close", code, signal);
-    }
+  constructor(readonly pid: number, private readonly silentPrompt: boolean) { super(); }
+
+  emitRecords(...records: object[]): void {
+    this.stdout.emit("data", Buffer.from(records.map((record) => `${JSON.stringify(record)}\n`).join("")));
   }
 
+  kill(_signal: NodeJS.Signals): boolean {
+    return true;
+  }
+
+  close(code: number | null, signal?: NodeJS.Signals): void {
+    this.emit("close", code, signal);
+  }
+}
+
+test("silent RPC prompt timeout keeps the fifth generation queued until the child actually exits", async () => {
   const children = Array.from({ length: 5 }, (_, index) => new RpcChild(index + 1, index === 0));
   const timers: Array<{ callback: () => void; delay: number; cleared: boolean }> = [];
   const treeSignals: Array<{ target: number; signal: NodeJS.Signals }> = [];
@@ -1523,6 +1524,34 @@ test("silent RPC prompt timeout keeps the fifth generation queued until the chil
   await flush();
   assert.ok(timers.every((timer) => timer.cleared));
 });
+
+for (const [first, expectedState, expectedResult] of [
+  ["abort acknowledgement", "cancelling", "none"],
+  ["settlement", "cancelled", "ready"],
+] as const) {
+  test(`cancel reports the outcome when ${first} comes first in one RPC stdout chunk`, async (t) => {
+    const child = new RpcChild(1, false);
+    const runner = new PiRpcSessionRunner({ spawnProcess: () => child });
+    const manager = new SubagentManager({ runner });
+    t.after(() => child.close(0));
+    await manager.enqueue(requests(1), new Map([[profile.name, { ...profile, systemPrompt: "" }]]), defaults);
+
+    const cancellation = manager.cancel("job-1");
+    const joined = manager.cancel("job-1");
+    const commands = child.writes.map((write) => JSON.parse(write) as { id: string; type: string });
+    assert.deepEqual(commands.map(({ type }) => type), ["get_state", "prompt", "abort"]);
+    const acknowledgement = { type: "response", id: commands[2]!.id, command: "abort", success: true };
+    const settlement = { type: "agent_settled" };
+    child.emitRecords(...(first === "settlement" ? [settlement, acknowledgement] : [acknowledgement, settlement]));
+
+    const [outcome, repeated] = await Promise.all([cancellation, joined]);
+    assert.deepEqual([outcome.generation.number, outcome.generation.state, outcome.generation.resultState], [1, expectedState, expectedResult]);
+    assert.deepEqual(repeated, outcome);
+    const live = manager.get("job-1")!.generation;
+    assert.deepEqual([live.state, live.resultState], ["cancelled", "ready"]);
+    assert.equal(child.writes.length, 3);
+  });
+}
 
 test("prompt rejections keep eight opened sessions at capacity", async () => {
   const runner = new PromptFailingRunner(Array.from({ length: 8 }, (_, index) => index));
@@ -1855,6 +1884,33 @@ for (const rejects of [false, true]) {
     assert.equal(child.abortCalls, 1);
   });
 }
+
+test("cancel removes the queued follow-up after settlement even while the old abort is pending", async () => {
+  const runner = new ControlledSessionRunner();
+  const manager = new SubagentManager({ runner });
+  await manager.enqueue(requests(1), profiles, defaults);
+  await manager.send("job-1", "follow-up");
+  const child = runner.sessions[0]!;
+  let acknowledge!: () => void;
+  child.abort = () => {
+    child.abortCalls += 1;
+    return new Promise<void>((resolve) => { acknowledge = resolve; });
+  };
+
+  const first = manager.cancel("job-1");
+  const joined = manager.cancel("job-1");
+  child.emit({ type: "settled", result: sendResult });
+  const removed = await Promise.race([manager.cancel("job-1"), flush()]);
+  manager.discard("job-1");
+  acknowledge();
+  const [original, repeated] = await Promise.all([first, joined]);
+
+  assert.deepEqual(child.prompts, ["Task 1"]);
+  assert.equal(child.abortCalls, 1);
+  assert.equal(removed?.queuedFollowUp, false);
+  assert.deepEqual(repeated, original);
+  assert.equal(original.queuedFollowUp, true);
+});
 
 test("cancel rejects a closing session with cancelling work without a second abort or state change", async () => {
   const runner = new ControlledSessionRunner();

@@ -510,10 +510,9 @@ export class SubagentManager {
 
     const generation = entry.session.generation;
     const pending = entry.cancellation;
-    if (pending?.generation === generation.number && (generation.state === "cancelling" || generation.state === "cancelled")) {
-      return pending.promise;
+    if (generation.state === "cancelling") {
+      return pending?.generation === generation.number ? pending.promise : this.snapshot(entry);
     }
-    if (generation.state === "cancelling") return this.snapshot(entry);
 
     if (this.activeIds.has(id)) {
       if (generation.state !== "running" || !entry.running) {
@@ -560,12 +559,14 @@ export class SubagentManager {
       return cancelled;
     }
 
+    if (generation.state === "cancelled" && pending?.generation === generation.number) return pending.promise;
     throw new ManagerCommandRejection({ kind: "no_cancellable_work" }, `Session ${id} has no cancellable work`);
   }
 
   private async abortGeneration(entry: InternalSession, running: RunningSubagentSession, attempt: CancellationAttempt): Promise<SubagentSessionSnapshot> {
     try {
       let acknowledgement: Promise<void>;
+      let acknowledged: SubagentSessionSnapshot | undefined;
       try {
         const publishing = this.notifying;
         this.notify();
@@ -576,14 +577,16 @@ export class SubagentManager {
         if (entry.cancellation !== attempt || generation.number !== attempt.generation || generation.state !== "cancelling") {
           throw new Error("Child work ended before abort dispatch");
         }
-        acknowledgement = running.abort();
+        acknowledgement = running.abort(() => {
+          acknowledged = attempt.settled ?? this.snapshot(entry);
+        });
       } finally {
         // Allow shutdown after dispatch (or skip), not after the abort response.
         attempt.dispatchPending = false;
         if (entry.session.state === "closing") this.startClose(entry);
       }
       await acknowledgement;
-      return attempt.settled ?? this.snapshot(entry);
+      return acknowledged ?? attempt.settled ?? this.snapshot(entry);
     } catch (error) {
       if (error instanceof SessionChannelFailureError) {
         // A fatal channel failure leaves command acceptance unknown until child exit confirms it.

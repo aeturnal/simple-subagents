@@ -739,15 +739,40 @@ test("abort sends its command and resolves only after its successful response wi
   assert.deepEqual(child.exits, []);
 });
 
+for (const failureMode of ["throws", "rejects"] as const) {
+  test(`abort acknowledgement observer ${failureMode} without interrupting stdout parsing`, async (t) => {
+    const child = new FakeChildProcess();
+    const session = await openReadySession(child);
+    t.after(() => child.close());
+    const events: string[] = [];
+    session.subscribe(({ type }) => events.push(type));
+    const failure = new Error("could not observe acknowledgement");
+    const aborting = session.abort(failureMode === "throws"
+      ? () => { throw failure; }
+      : () => Promise.reject(failure));
+    const rejected = assert.rejects(aborting, (error: unknown) => error === failure);
+    const command = JSON.parse(child.stdin.writes[1] ?? "") as { id: string };
+    const records = [
+      { id: command.id, type: "response", command: "abort", success: true },
+      { type: "message_update", assistantMessageEvent: { type: "thinking_start" } },
+    ];
+    child.stdout.emit("data", Buffer.from(records.map((record) => `${JSON.stringify(record)}\n`).join("")));
+
+    await rejected;
+    assert.deepEqual(events, ["progress"]);
+  });
+}
+
 test("rejected prompt, steer, and abort discard child rejection details and leave the child process open", async () => {
   const child = new FakeChildProcess();
   const session = await openReadySession(child);
   const privateDetail = "PRIVATE_CHILD_REJECTION\u001b[2J\u001b]8;;https://secret.example\u0007hidden\u001b]8;;\u0007";
 
+  let abortObserved = false;
   for (const [index, command, operation] of [
     [1, "prompt", session.prompt("Stop reviewing the previous change")],
     [2, "steer", session.steer("Stop reviewing the previous change")],
-    [3, "abort", session.abort()],
+    [3, "abort", session.abort(() => { abortObserved = true; })],
   ] as const) {
     void operation.catch(() => {});
     const request = JSON.parse(child.stdin.writes[index] ?? "") as { id: string };
@@ -766,6 +791,7 @@ test("rejected prompt, steer, and abort discard child rejection details and leav
     });
   }
 
+  assert.equal(abortObserved, false);
   assert.deepEqual(child.signals, []);
   assert.deepEqual(child.exits, []);
 });

@@ -207,7 +207,8 @@ export type SessionEvent =
 export interface RunningSubagentSession {
   prompt(message: string, startsNewGeneration?: boolean): Promise<void>;
   steer(message: string): Promise<void>;
-  abort(): Promise<void>;
+  /** Invokes onAcknowledged synchronously when a successful abort response is handled. */
+  abort(onAcknowledged?: () => void): Promise<void>;
   close(): Promise<void>;
   subscribe(listener: (event: SessionEvent) => void): () => void;
   readonly closed: Promise<SessionExit>;
@@ -805,17 +806,18 @@ export class PiRpcSessionRunner implements SessionRunner {
     setStdinFailureHandler(onStdinFailure);
     child.on("close", onClose);
     child.on("error", onError);
-    const send = (command: ChildCommand, message?: string, startsNewGeneration?: boolean): Promise<void> =>
-      channelFailure
-        ? Promise.reject(channelFailure)
-        : this.sendCommand(child, command, onStdinFailure, failChannel, message, startsNewGeneration);
+    const send = (
+      command: ChildCommand, message?: string, startsNewGeneration?: boolean, onAcknowledged?: () => void,
+    ): Promise<void> => channelFailure
+      ? Promise.reject(channelFailure)
+      : this.sendCommand(child, command, onStdinFailure, failChannel, message, startsNewGeneration, onAcknowledged);
     const rejectReservedMessage = (): Promise<void> => Promise.reject(new Error(RESERVED_CHILD_SHUTDOWN_MESSAGE));
     return {
       prompt: (message, startsNewGeneration = true) =>
         isReservedChildShutdownMessage(message) ? rejectReservedMessage() : send("prompt", message, startsNewGeneration),
       steer: (message) =>
         isReservedChildShutdownMessage(message) ? rejectReservedMessage() : send("steer", message),
-      abort: () => send("abort"),
+      abort: (onAcknowledged) => send("abort", undefined, undefined, onAcknowledged),
       close,
       subscribe: (listener) => {
         const subscribers = this.subscribers.get(child);
@@ -1045,6 +1047,7 @@ export class PiRpcSessionRunner implements SessionRunner {
     onChannelFailure: (error: SessionChannelFailureError) => void,
     message?: string,
     startsNewGeneration?: boolean,
+    onAcknowledged?: () => void,
   ): Promise<void> {
     const id = `${command}-${++nextCommandId}`;
     const pendingCommands = this.pendingCommands.get(child);
@@ -1055,7 +1058,14 @@ export class PiRpcSessionRunner implements SessionRunner {
         if (!commands.has(id)) return;
         onChannelFailure(new SessionChannelFailureError("command_timeout"));
       }, SESSION_READINESS_TIMEOUT_MS);
-      commands.set(id, { command, startsNewGeneration, timer, resolve, reject });
+      const accept = () => {
+        try {
+          resolve(onAcknowledged?.());
+        } catch (error) {
+          reject(error);
+        }
+      };
+      commands.set(id, { command, startsNewGeneration, timer, resolve: accept, reject });
       this.writeSessionInput(
         child,
         `${JSON.stringify({ id, type: command, ...(message === undefined ? {} : { message }) })}\n`,
