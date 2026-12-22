@@ -2460,6 +2460,49 @@ test("an accepted idle prompt resets output, stderr, usage, errors, and malforme
   assert.equal(secondSettled.result.malformedEventCount, 0);
 });
 
+test("retained session handle exposes exit diagnostics but ignores late input", async () => {
+  const child = new FakeChildProcess();
+  const { timers, dependencies } = closeTimers();
+  const session = await openReadySession(child, dependencies);
+  const events: unknown[] = [];
+  const unsubscribe = session.subscribe((event) => events.push(event));
+  const pending = assert.rejects(session.abort(), /e{20}/u);
+  const commandTimer = activeCloseTimer(timers);
+  child.stderr.emit("data", Buffer.from("s".repeat(60_000)));
+  child.emit("error", new Error("e".repeat(60_000)));
+  child.stdout.emit("data", Buffer.from('{"type":"agent_settled"}'));
+  child.close(2);
+  await pending;
+  assert.deepEqual(await session.closed, {
+    exitCode: 2, expected: false,
+    error: "e".repeat(51_200), errorTruncation: { originalBytes: 60_000, keptBytes: 51_200 },
+    stderr: "s".repeat(51_200), stderrTruncation: { originalBytes: 60_000, keptBytes: 51_200 },
+  });
+  assertSessionListenerCounts(child, 0);
+  assert.ok(timers.every((timer) => timer.cleared));
+  commandTimer.callback();
+  child.stdout.emit("data", Buffer.from("\n"));
+  child.stderr.emit("data", Buffer.from("late stderr"));
+  unsubscribe();
+  assert.deepEqual(events, []);
+  assert.deepEqual(child.signals, []);
+});
+
+test("readiness preserves a partial record across CRLF and blank lines", async () => {
+  const child = new FakeChildProcess();
+  const opening = new PiRpcSessionRunner({ spawnProcess: () => child }).open(openOptions());
+  child.stdout.emit("data", Buffer.from('{"type":"response","id":"readiness","command":"get_state","success":true}\r\n\r\n{"type":"message_'));
+  const session = await opening;
+  const seen: string[] = [];
+  session.subscribe((event) => seen.push(event.type));
+  const accepted = session.prompt("next").then(() => { seen.push("acknowledged"); });
+  const { id } = JSON.parse(child.stdin.writes.at(-1) ?? "") as { id: string };
+  child.stdout.emit("data", Buffer.from(`end","message":{"role":"assistant","content":[{"type":"text","text":"first"}]}}\r\n${JSON.stringify({ type: "response", id, command: "prompt", success: true })}\r\n`));
+  await accepted;
+  assert.deepEqual(seen, ["telemetry", "output", "acknowledged"]);
+  child.close();
+});
+
 test("late readiness write failure does not fail a ready child", async (t) => {
   const child = new FakeChildProcess();
   const { timers, dependencies } = closeTimers();
