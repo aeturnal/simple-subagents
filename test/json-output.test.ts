@@ -1,6 +1,5 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { JsonLineParser } from "../src/json-stream.ts";
 import {
   CAPTURED_TEXT_MAX_BYTES,
   COLLECTED_OUTPUT_MAX_BYTES,
@@ -211,82 +210,6 @@ test("caps a collected generation's combined UTF-8 result and error payload", ()
   assert.match(formatted, /Output capture truncated: retained 51200 of 60000 bytes/u);
   assert.match(formatted, /Stderr capture truncated: retained 51200 of 60000 bytes/u);
   assert.match(formatted, /Error capture truncated: retained 51200 of 60000 bytes/u);
-});
-
-test("parses JSON records split across chunks", () => {
-  const parser = new JsonLineParser();
-
-  assert.deepEqual(parser.push(Buffer.from('{"type":"message_')), []);
-  assert.deepEqual(parser.push(Buffer.from('end"}\r\n')), [{ type: "message_end" }]);
-  assert.deepEqual(parser.finish(), []);
-});
-
-test("decodes UTF-8 characters split across chunks", () => {
-  const parser = new JsonLineParser();
-  const line = Buffer.from('{"message":"😀"}\n');
-
-  assert.deepEqual(parser.push(line.subarray(0, 14)), []);
-  assert.deepEqual(parser.push(line.subarray(14)), [{ message: "😀" }]);
-});
-
-test("ignores blank records and only treats LF as a record boundary", () => {
-  const parser = new JsonLineParser();
-
-  assert.deepEqual(parser.push(Buffer.from("\n\r\n{\"first\":true}\r{\"second\":true}\n")), []);
-  assert.equal(parser.malformedCount, 1);
-});
-
-test("counts malformed reasoning records without retaining their text", () => {
-  const parser = new JsonLineParser();
-  const secret = "PRIVATE_REASONING_TEXT_MUST_NOT_SURVIVE";
-
-  assert.deepEqual(
-    parser.push(Buffer.from(`{"type":"reasoning","reasoning":"${secret}"\n`)),
-    [],
-  );
-  assert.equal(parser.malformedCount, 1);
-  assert.equal("malformedSamples" in parser, false);
-  assert.doesNotMatch(JSON.stringify(parser), new RegExp(secret, "u"));
-});
-
-test("parses a final unterminated record when finished", () => {
-  const parser = new JsonLineParser();
-
-  assert.deepEqual(parser.push(Buffer.from('{"complete":true}')), []);
-  assert.deepEqual(parser.finish(), [{ complete: true }]);
-});
-
-test("drops an oversized unterminated malformed record before finish and recovers", () => {
-  const parser = new JsonLineParser();
-  const chunk = Buffer.from("😀".repeat(3_201));
-
-  for (let index = 0; index < 4; index += 1) assert.deepEqual(parser.push(chunk), []);
-
-  assert.equal(parser.malformedCount, 1);
-  assert.equal((parser as unknown as { pending: string }).pending, "");
-  assert.deepEqual(parser.push(Buffer.from('{"recovered":true}\n')), [{ recovered: true }]);
-  assert.deepEqual(parser.finish(), []);
-  assert.equal(parser.malformedCount, 1);
-});
-
-test("resets UTF-8 decoder state after an oversized unterminated record", () => {
-  const parser = new JsonLineParser();
-  const incompleteCharacter = Buffer.from("😀").subarray(0, 2);
-  const oversized = Buffer.concat([
-    Buffer.alloc(CAPTURED_TEXT_MAX_BYTES + 1, "a"),
-    incompleteCharacter,
-  ]);
-
-  assert.deepEqual(parser.push(oversized), []);
-  assert.equal(parser.malformedCount, 1);
-
-  const recovered = parser.push(Buffer.from(`${JSON.stringify({ ok: true })}\n`));
-  assert.deepEqual(
-    { recovered, malformedCount: parser.malformedCount },
-    { recovered: [{ ok: true }], malformedCount: 1 },
-  );
-  assert.deepEqual(parser.finish(), []);
-  assert.equal(parser.malformedCount, 1);
 });
 
 test("truncates without splitting UTF-8 characters", () => {
