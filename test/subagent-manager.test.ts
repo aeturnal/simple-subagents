@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
 import test from "node:test";
 import { projectJobStatus } from "../src/job-status.js";
-import { SubagentManager } from "../src/subagent-manager.js";
+import { CollectionError, ManagerCommandRejection, SubagentManager } from "../src/subagent-manager.js";
 import { CAPTURED_TEXT_MAX_BYTES, formatCollectedResult, truncateUtf8 } from "../src/output.js";
 import { ControlledSession, ControlledSessionRunner } from "./helpers/controlled-session.ts";
 import {
@@ -34,6 +34,9 @@ const profile: AgentProfile = {
   systemPrompt: "Review carefully.",
   source: "user",
 };
+
+const rejectionKind = (kind: string) => (error: unknown): boolean =>
+  error instanceof ManagerCommandRejection && error.reason.kind === kind;
 
 const capturedResults = new WeakMap<SubagentManager, SubagentSession>();
 const capturingManager = (options: ConstructorParameters<typeof SubagentManager>[0]): SubagentManager => {
@@ -241,7 +244,7 @@ test("send rejects reserved immediate and queued follow-ups without mutating wor
   assert.ok(child);
 
   const queuedBefore = manager.get("job-1");
-  await assert.rejects(manager.send("job-1", "/simple-subagent-shutdown"), /reserved for internal use/u);
+  await assert.rejects(manager.send("job-1", "/simple-subagent-shutdown"), rejectionKind("reserved_shutdown"));
   assert.deepEqual(manager.get("job-1"), queuedBefore);
   assert.deepEqual(child.prompts, ["Task 1"]);
 
@@ -249,7 +252,7 @@ test("send rejects reserved immediate and queued follow-ups without mutating wor
   await flush();
   manager.discard("job-1");
   const immediateBefore = manager.get("job-1");
-  await assert.rejects(manager.send("job-1", "\t/simple-subagent-shutdown ignored"), /reserved for internal use/u);
+  await assert.rejects(manager.send("job-1", "\t/simple-subagent-shutdown ignored"), rejectionKind("reserved_shutdown"));
   assert.deepEqual(manager.get("job-1"), immediateBefore);
   assert.deepEqual(child.prompts, ["Task 1"]);
 });
@@ -262,7 +265,7 @@ test("send rejects reserved redirects and waiting help replies without transport
   assert.ok(child);
 
   const runningBefore = manager.get("job-1");
-  await assert.rejects(manager.send("job-1", "/simple-subagent-shutdown redirect", "redirect"), /reserved for internal use/u);
+  await assert.rejects(manager.send("job-1", "/simple-subagent-shutdown redirect", "redirect"), rejectionKind("reserved_shutdown"));
   assert.deepEqual(manager.get("job-1"), runningBefore);
   assert.deepEqual(child.steers, []);
 
@@ -270,7 +273,7 @@ test("send rejects reserved redirects and waiting help replies without transport
   child.emit({ type: "settled", result: { output: "paused", stderr: "", usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0, turns: 1 }, malformedEventCount: 0 } });
   await flush();
   const waitingBefore = manager.get("job-1");
-  await assert.rejects(manager.send("job-1", "\n/simple-subagent-shutdown help"), /reserved for internal use/u);
+  await assert.rejects(manager.send("job-1", "\n/simple-subagent-shutdown help"), rejectionKind("reserved_shutdown"));
   assert.deepEqual(manager.get("job-1"), waitingBefore);
   assert.deepEqual(child.prompts, ["Task 1"]);
 });
@@ -696,7 +699,7 @@ test("collect releases a queued follow-up and notifies", async () => {
   unsubscribe();
   assert.equal(manager.get("job-1")?.generation.number, 2);
   assert.deepEqual(runner.sessions[0]?.prompts, ["Task 1", "Follow up"]);
-  assert.throws(() => manager.collect("job-1"), /ready result/i);
+  assert.throws(() => manager.collect("job-1"), rejectionKind("no_ready_result"));
 });
 
 test("safe generation snapshots retain cloned live and final telemetry without payload text", async () => {
@@ -878,8 +881,8 @@ test("collect returns the full ready result before releasing it and starts its q
   assert.equal(runner.sessions[0]?.abortCalls, 0);
   assert.equal(runner.sessions[0]?.closeCalls, 0);
 
-  assert.throws(() => manager.collect("job-1"), /ready result/i);
-  assert.throws(() => manager.discard("job-1"), /ready result/i);
+  assert.throws(() => manager.collect("job-1"), rejectionKind("no_ready_result"));
+  assert.throws(() => manager.discard("job-1"), rejectionKind("no_ready_result"));
 });
 
 test("collected snapshots retain a bounded terminal-safe output preview without full results", async () => {
@@ -943,7 +946,7 @@ test("collect preparation failure keeps the result ready and blocks follow-up un
   let notifications = 0;
   const unsubscribe = manager.subscribe(() => { notifications += 1; });
   const beforeCollect = notifications;
-  assert.throws(() => manager.collect("job-1"), { reason: "preparation_failed" });
+  assert.throws(() => manager.collect("job-1"), (error: unknown) => error instanceof CollectionError && error.reason === "preparation_failed");
   assert.equal(manager.get("job-1")?.generation.resultState, "ready");
   assert.equal(notifications, beforeCollect);
   assert.equal(manager.get("job-1")?.generation.number, 1);
@@ -965,7 +968,7 @@ test("collect rejects a stale selection without releasing replacement work", asy
   await manager.enqueue(requests(1), profiles, defaults);
   await manager.send("job-1", "Follow up");
   runner.sessions[0]!.emit({ type: "settled", result: { output: "original", stderr: "", usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0, turns: 1 }, malformedEventCount: 0 } });
-  assert.throws(() => manager.collect("job-1"), { reason: "release_failed" });
+  assert.throws(() => manager.collect("job-1"), (error: unknown) => error instanceof CollectionError && error.reason === "release_failed");
   assert.equal(manager.get("job-1")?.generation.number, 2);
   assert.equal(manager.get("job-1")?.generation.resultState, "ready");
 });
@@ -985,7 +988,7 @@ test("collect returns prepared content when a post-commit scheduling effect thro
   const collected = manager.collect("job-1");
   assert.match(collected.content, /committed result/u);
   assert.equal(collected.facts.generationNumber, 1);
-  assert.throws(() => manager.collect("job-1"), /ready result/i);
+  assert.throws(() => manager.collect("job-1"), rejectionKind("no_ready_result"));
   assert.equal(manager.get("job-1")?.queuedFollowUp, true);
   await flush();
   assert.equal(manager.get("job-1")?.generation.number, 2);
@@ -1106,7 +1109,7 @@ test("collect classifies preview preparation failure before releasing the ready 
     return "still ready";
   } });
 
-  assert.throws(() => manager.collect("job-1"), { reason: "release_failed" });
+  assert.throws(() => manager.collect("job-1"), (error: unknown) => error instanceof CollectionError && error.reason === "release_failed");
   failPreview = false;
   assert.equal(manager.get("job-1")?.generation.resultState, "ready");
   assert.equal(result.output, "still ready");
@@ -1144,7 +1147,7 @@ test("collect clears its private capture before an idle child exits unexpectedly
   assert.equal(failed?.generation.resultState, "collected");
   assert.ok(failed?.generation.resultPreview?.startsWith("safe preview "));
   assert.doesNotMatch(JSON.stringify(failed), /PRIVATE_RELEASED_(?:FULL_TAIL|STDERR|ERROR)/u);
-  assert.throws(() => manager.collect("job-1"), /ready result/i);
+  assert.throws(() => manager.collect("job-1"), rejectionKind("no_ready_result"));
 });
 
 test("discard clears its private capture before an idle child exits unexpectedly", async () => {
@@ -1177,7 +1180,7 @@ test("discard clears its private capture before an idle child exits unexpectedly
   assert.equal(failed?.state, "failed");
   assert.equal(failed?.generation.resultState, "discarded");
   assert.doesNotMatch(JSON.stringify(failed), /PRIVATE_DISCARDED_(?:OUTPUT|STDERR|ERROR)/u);
-  assert.throws(() => manager.collect("job-1"), /ready result/i);
+  assert.throws(() => manager.collect("job-1"), rejectionKind("no_ready_result"));
 });
 
 test("discard releases a ready result without exposing it or closing its session", async () => {
@@ -1212,8 +1215,8 @@ test("discard releases a ready result without exposing it or closing its session
   assert.equal(runner.sessions[0]?.abortCalls, 0);
   assert.equal(runner.sessions[0]?.closeCalls, 0);
 
-  assert.throws(() => manager.collect("job-1"), /ready result/i);
-  assert.throws(() => manager.discard("job-1"), /ready result/i);
+  assert.throws(() => manager.collect("job-1"), rejectionKind("no_ready_result"));
+  assert.throws(() => manager.discard("job-1"), rejectionKind("no_ready_result"));
 });
 
 test("pending prompt rejection yields to an unexpected close before scheduling its queued follow-up", async () => {
@@ -1438,7 +1441,7 @@ test("cancel rejects a closing session with cancelling work without a second abo
   assert.equal(manager.get("job-1")?.state, "closing");
   assert.equal(manager.get("job-1")?.generation.state, "cancelling");
   assert.equal(manager.get("job-1")?.cancellable, false);
-  await assert.rejects(manager.cancel("job-1"), /closing/i);
+  await assert.rejects(manager.cancel("job-1"), rejectionKind("session_state"));
   assert.equal(child.abortCalls, 1);
   assert.equal(manager.get("job-1")?.state, "closing");
   assert.equal(manager.get("job-1")?.generation.state, "cancelling");
@@ -1707,7 +1710,7 @@ test("cancel rejects an open session with no active or queued work", async () =>
   await flush();
 
   assert.equal(manager.get("job-1")?.cancellable, false);
-  await assert.rejects(manager.cancel("job-1"), /no cancellable work/i);
+  await assert.rejects(manager.cancel("job-1"), rejectionKind("no_cancellable_work"));
   assert.equal(manager.get("job-1")?.generation.resultState, "ready");
   assert.equal(runner.sessions[0]?.abortCalls, 0);
   assert.equal(runner.sessions[0]?.closeCalls, 0);
@@ -1934,7 +1937,7 @@ test("redirect rejects queued and completed work with follow_up guidance", async
   for (let index = 0; index < 5; index += 1) runner.resolveOpen(index);
   await enqueued;
 
-  await assert.rejects(manager.send("job-5", "Change course", "redirect"), /follow_up/i);
+  await assert.rejects(manager.send("job-5", "Change course", "redirect"), rejectionKind("redirect_not_running"));
   runner.sessions[0]?.emit({
     type: "settled",
     result: {
@@ -1946,7 +1949,7 @@ test("redirect rejects queued and completed work with follow_up guidance", async
   });
   await flush();
 
-  await assert.rejects(manager.send("job-1", "Change course", "redirect"), /follow_up/i);
+  await assert.rejects(manager.send("job-1", "Change course", "redirect"), rejectionKind("redirect_not_running"));
   assert.deepEqual(runner.sessions[0]?.steers, []);
   assert.deepEqual(runner.sessions[4]?.steers, []);
 });
@@ -1992,7 +1995,7 @@ test("sequential closes retain only the newest bounded tombstones without reusin
   assert.equal(manager.get("job-3"), undefined);
   assert.equal(manager.get("job-4")?.state, "closed");
   assert.equal(manager.get(`job-${total}`)?.state, "closed");
-  await assert.rejects(manager.close("job-1"), /Unknown subagent session: job-1/u);
+  await assert.rejects(manager.close("job-1"), rejectionKind("unknown_session"));
 
   const retained = await manager.close(`job-${total}`);
   assert.equal(retained.id, `job-${total}`);
@@ -2218,7 +2221,7 @@ test("explicit close of an idle session releases its ready result and open slot"
   assert.equal(closed.state, "closed");
   assert.equal(closed.generation.resultState, "discarded");
   assert.equal("resultPreview" in closed.generation, false);
-  assert.throws(() => manager.collect("job-1"), /ready result/i);
+  assert.throws(() => manager.collect("job-1"), rejectionKind("no_ready_result"));
   assert.equal(runner.sessions[0]?.abortCalls, 0);
   assert.equal(runner.sessions[0]?.closeCalls, 1);
   await manager.enqueue(requests(8), profiles, defaults);
@@ -2246,7 +2249,7 @@ test("closing state rejects sends and closes a child obtained by a deferred open
   const closing = manager.close("job-1");
 
   assert.equal(manager.get("job-1")?.state, "closing");
-  await assert.rejects(manager.send("job-1", "Continue"), /closing/i);
+  await assert.rejects(manager.send("job-1", "Continue"), rejectionKind("session_state"));
   const child = runner.resolveOpen(0);
   const [[created], closed] = await Promise.all([enqueued, closing]);
 
@@ -2733,7 +2736,7 @@ test("send rejects closing, closed, and failed sessions", async () => {
   assert.ok(entry);
   for (const state of ["closing", "closed", "failed"] as const) {
     entry.session.state = state;
-    await assert.rejects(manager.send("job-1", "Continue"), new RegExp(state));
+    await assert.rejects(manager.send("job-1", "Continue"), (error: unknown) => error instanceof ManagerCommandRejection && error.reason.kind === "session_state" && error.reason.state === state);
   }
 });
 
@@ -3284,7 +3287,7 @@ test("waiting for parent begins after a help request settles and releases its ac
   assert.equal(session?.pendingHelpReportId, "need-guidance");
   assert.equal(session?.pendingHelpQuestion, "Which API should I use?");
   assert.deepEqual(runner.sessions[4]?.prompts, ["Task 5"]);
-  assert.throws(() => manager.collect("job-1"), /ready result/i);
+  assert.throws(() => manager.collect("job-1"), rejectionKind("no_ready_result"));
 });
 
 test("help_waiting emits once only after the selected report settles and an immediate reply resumes that generation", async () => {
@@ -4055,7 +4058,7 @@ test("unexpected close from help waiting fails work and clears answerable help",
   assert.equal(session?.generation.state, "failed");
   assert.equal(session?.pendingHelpReportId, undefined);
   assert.equal(session?.pendingHelpQuestion, undefined);
-  await assert.rejects(manager.send("job-1", "Parent answer"), /failed/i);
+  await assert.rejects(manager.send("job-1", "Parent answer"), rejectionKind("session_state"));
 });
 
 test("waitFor validates empty, duplicate, and unknown IDs before creating wait resources", async () => {
@@ -4077,9 +4080,9 @@ test("waitFor validates empty, duplicate, and unknown IDs before creating wait r
     return subscribe(listener);
   };
 
-  await assert.rejects(manager.waitFor({ ids: [], until: "all", timeoutMs: 1_000 }), /at least one session ID/i);
-  await assert.rejects(manager.waitFor({ ids: ["job-1", "job-1"], until: "all", timeoutMs: 1_000 }), /Duplicate session ID: job-1/);
-  await assert.rejects(manager.waitFor({ ids: ["missing"], until: "all", timeoutMs: 1_000 }), /Unknown subagent session: missing/);
+  await assert.rejects(manager.waitFor({ ids: [], until: "all", timeoutMs: 1_000 }), rejectionKind("invalid_wait"));
+  await assert.rejects(manager.waitFor({ ids: ["job-1", "job-1"], until: "all", timeoutMs: 1_000 }), rejectionKind("duplicate_wait_id"));
+  await assert.rejects(manager.waitFor({ ids: ["missing"], until: "all", timeoutMs: 1_000 }), rejectionKind("unknown_session"));
   assert.deepEqual(timerDelays, []);
   assert.equal(subscribeCalls, 0);
 });
@@ -4672,4 +4675,56 @@ test("snapshot APIs return independent structured clones", async () => {
   assert.equal(manager.get(created.id)?.profile.name, "reviewer");
   assert.equal(manager.get(created.id)?.generation.state, "running");
   assert.equal(observedTasks.at(-1), "Task 1");
+});
+
+
+test("command validation exposes structured reasons without changing guard precedence", async () => {
+  const runner = new ControlledSessionRunner();
+  const manager = new SubagentManager({ runner });
+  await manager.enqueue(requests(1), profiles, defaults);
+  const check = (reason: object) => (error: unknown) => {
+    assert.ok(error instanceof ManagerCommandRejection);
+    assert.deepEqual(error.reason, reason);
+    return true;
+  };
+  let waitSubscriptions = 0;
+  const subscribe = manager.subscribe.bind(manager);
+  manager.subscribe = (listener) => { waitSubscriptions += 1; return subscribe(listener); };
+  const asyncCases: Array<[() => Promise<unknown>, object]> = [
+    [() => manager.send("missing", "x"), { kind: "unknown_session", id: "missing" }],
+    [() => manager.cancel("missing"), { kind: "unknown_session", id: "missing" }],
+    [() => manager.close("missing"), { kind: "unknown_session", id: "missing" }],
+    [() => manager.send("missing", "/simple-subagent-shutdown"), { kind: "reserved_shutdown" }],
+    [() => manager.send("job-1", "x", "bad" as never), { kind: "invalid_delivery" }],
+    [() => manager.waitFor({ ids: [], until: "all", timeoutMs: 100 }), { kind: "invalid_wait" }],
+    [() => manager.waitFor({ ids: ["missing"], until: "all", timeoutMs: 100 }), { kind: "unknown_session", id: "missing" }],
+    [() => manager.waitFor({ ids: ["job-1", "job-1"], until: "all", timeoutMs: 100 }), { kind: "duplicate_wait_id", id: "job-1" }],
+  ];
+  for (const [run, reason] of asyncCases) await assert.rejects(run, check(reason));
+  assert.equal(waitSubscriptions, 0);
+  for (const action of ["collect", "discard"] as const) {
+    assert.throws(() => manager[action]("missing"), check({ kind: "unknown_session", id: "missing" }));
+    assert.throws(() => manager[action]("job-1"), check({ kind: "no_ready_result", id: "job-1", generation: 1, action }));
+  }
+  await manager.send("job-1", "queued");
+  await assert.rejects(manager.send("job-1", "again"), check({ kind: "queued_follow_up" }));
+  const entry = (manager as any).sessions.get("job-1");
+  const running = entry.running;
+  entry.running = undefined;
+  await assert.rejects(manager.send("job-1", "x", "redirect"), check({ kind: "redirect_no_child" }));
+  await assert.rejects(manager.cancel("job-1"), check({ kind: "no_cancellable_work" }));
+  entry.running = running;
+  runner.sessions[0]!.emit({ type: "report", reportId: "help", kind: "help_request", message: "help", timestamp: 1 });
+  runner.sessions[0]!.emit({ type: "settled", result: { output: "", stderr: "", usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0, turns: 0 }, malformedEventCount: 0 } });
+  entry.helpReply = "already queued";
+  await assert.rejects(manager.send("job-1", "x"), check({ kind: "queued_help_reply" }));
+  entry.helpReply = undefined;
+  entry.session.generation.state = "completed";
+  await assert.rejects(manager.send("job-1", "x", "redirect"), check({ kind: "redirect_not_running" }));
+  entry.queuedFollowUp = undefined;
+  await assert.rejects(manager.cancel("job-1"), check({ kind: "no_cancellable_work" }));
+  entry.session.state = "failed";
+  for (const [action, run] of [["send", () => manager.send("job-1", "x")], ["cancel", () => manager.cancel("job-1")], ["close", () => manager.close("job-1")]] as const) {
+    await assert.rejects(run, check({ kind: "session_state", id: "job-1", state: "failed", action }));
+  }
 });

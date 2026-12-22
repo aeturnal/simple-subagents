@@ -4,7 +4,7 @@ import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-a
 import { Text, type Component } from "@earendil-works/pi-tui";
 import { Type, type Static } from "typebox";
 import {
-  CollectionError,
+  ManagerCommandRejection,
   SubagentManager,
   type SubagentSessionSnapshot,
   type WaitResult,
@@ -428,12 +428,12 @@ const waitSummary = (jobs: readonly WaitWorkStatus[]): string =>
   jobs.map((job) => `${boundedPreview(job.id)} (${waitFacts(job)})`).join(", ");
 
 const expectedWaitDiagnostic = (error: unknown): string | undefined => {
-  if (!(error instanceof Error)) return undefined;
-  const duplicate = /^Duplicate session ID: (.+)$/u.exec(error.message);
-  if (duplicate) return `Duplicate job ID: ${boundedPreview(duplicate[1] ?? "")}`;
-  const unknown = /^Unknown subagent session: (.+)$/u.exec(error.message);
-  if (unknown) return unknownJobDiagnostic(unknown[1] ?? "");
-  return undefined;
+  if (!(error instanceof ManagerCommandRejection)) return undefined;
+  switch (error.reason.kind) {
+    case "duplicate_wait_id": return `Duplicate job ID: ${boundedPreview(error.reason.id)}`;
+    case "unknown_session": return unknownJobDiagnostic(error.reason.id);
+    default: return undefined;
+  }
 };
 
 export async function waitJobs(
@@ -468,23 +468,17 @@ const formatWaitContent = (outcome: WaitResult["outcome"], timeoutMs: number, jo
 };
 
 const expectedSendDiagnostic = (delivery: SendInput["delivery"], id: string, error: unknown): string | undefined => {
-  if (!(error instanceof Error)) return undefined;
-  if (/^Unknown subagent session: .+$/u.test(error.message)) return unknownJobDiagnostic(id);
-  const unavailable = /^Session .+ is (opening|closing|closed|failed) and cannot receive messages$/u.exec(error.message);
-  if (unavailable) return `Cannot send to job: ${boundedPreview(id)} is ${unavailable[1]} and cannot receive messages.`;
-  if (/^Session .+ already has a queued help reply$/u.test(error.message)) {
-    return `Cannot send help reply to job: ${boundedPreview(id)} already has a queued help reply.`;
+  if (!(error instanceof ManagerCommandRejection)) return undefined;
+  switch (error.reason.kind) {
+    case "unknown_session": return unknownJobDiagnostic(id);
+    case "session_state": return error.reason.action === "send" ? `Cannot send to job: ${boundedPreview(id)} is ${error.reason.state} and cannot receive messages.` : undefined;
+    case "reserved_shutdown": return RESERVED_CHILD_SHUTDOWN_MESSAGE;
+    case "queued_help_reply": return `Cannot send help reply to job: ${boundedPreview(id)} already has a queued help reply.`;
+    case "queued_follow_up": return `Cannot send follow-up to job: ${boundedPreview(id)} already has a queued follow-up.`;
+    case "redirect_not_running": return delivery === "redirect" ? `Cannot redirect job: ${boundedPreview(id)} is not running; use follow_up instead.` : undefined;
+    case "redirect_no_child": return delivery === "redirect" ? `Cannot redirect job: ${boundedPreview(id)} has no running child.` : undefined;
+    default: return undefined;
   }
-  if (/^Session .+ already has a queued follow-up$/u.test(error.message)) {
-    return `Cannot send follow-up to job: ${boundedPreview(id)} already has a queued follow-up.`;
-  }
-  if (delivery === "redirect" && /^Session .+ is not running; use follow_up instead$/u.test(error.message)) {
-    return `Cannot redirect job: ${boundedPreview(id)} is not running; use follow_up instead.`;
-  }
-  if (delivery === "redirect" && /^Session .+ has no running child$/u.test(error.message)) {
-    return `Cannot redirect job: ${boundedPreview(id)} has no running child.`;
-  }
-  return undefined;
 };
 
 export async function sendJob(input: SendInput, services: ToolServices): Promise<ToolResponse & { details: ToolDetails }> {
@@ -539,15 +533,14 @@ const formatSendContent = (
 };
 
 const expectedControlDiagnostic = (action: ControlInput["action"], id: string, error: unknown): string | undefined => {
-  if (action === "close") return `Unable to close job: ${boundedPreview(id)}. Check the job status and try again.`;
-  if (!(error instanceof Error)) return undefined;
-  if (action === "cancel" && /^Session .+ (?:has no cancellable work|has no cancellable running child)$/u.test(error.message)) {
-    return `Cannot cancel job: ${boundedPreview(id)} has no cancellable work.`;
+  if (!(error instanceof ManagerCommandRejection)) return undefined;
+  switch (error.reason.kind) {
+    case "unknown_session": return unknownJobDiagnostic(id);
+    case "no_cancellable_work": return action === "cancel" ? `Cannot cancel job: ${boundedPreview(id)} has no cancellable work.` : undefined;
+    case "no_ready_result": return (action === "collect" || action === "discard") && error.reason.action === action
+      ? `Cannot ${action} job: ${boundedPreview(id)} has no ready result.` : undefined;
+    default: return undefined;
   }
-  if ((action === "collect" || action === "discard") && /^Session .+ generation \d+ has no ready result to (?:collect|discard)$/u.test(error.message)) {
-    return `Cannot ${action} job: ${boundedPreview(id)} has no ready result.`;
-  }
-  return undefined;
 };
 
 export async function controlJobs(input: ControlInput, services: ToolServices): Promise<ToolResponse & { details: ToolDetails }> {
@@ -557,11 +550,6 @@ export async function controlJobs(input: ControlInput, services: ToolServices): 
   const collectedJobs: PublicJobDetail[] = [];
 
   for (const id of input.ids) {
-    if (input.action !== "collect" && !services.manager.get(id)) {
-      diagnostics.push(unknownJobDiagnostic(id));
-      continue;
-    }
-
     try {
       if (input.action === "cancel") sessions.push(await services.manager.cancel(id));
       else if (input.action === "discard") sessions.push(services.manager.discard(id));
@@ -572,16 +560,8 @@ export async function controlJobs(input: ControlInput, services: ToolServices): 
         collectedJobs.push(factsToPublicJobDetail(collected.facts, "collected"));
       }
     } catch (error) {
-      if (input.action === "collect") {
-        diagnostics.push(error instanceof CollectionError && error.reason === "unknown_session"
-          ? unknownJobDiagnostic(id)
-          : error instanceof CollectionError && error.reason === "no_ready_result"
-            ? `Cannot collect job: ${boundedPreview(id)} has no ready result.`
-            : `Unable to collect job: ${boundedPreview(id)}. Check the job status and try again.`);
-      } else {
-        diagnostics.push(expectedControlDiagnostic(input.action, id, error)
-          ?? `Unable to ${input.action} job: ${boundedPreview(id)}. Check the job status and try again.`);
-      }
+      diagnostics.push(expectedControlDiagnostic(input.action, id, error)
+        ?? `Unable to ${input.action} job: ${boundedPreview(id)}. Check the job status and try again.`);
     }
   }
 

@@ -33,6 +33,7 @@ import {
   type SubagentSession,
   type UsageStats,
   type WorkState,
+  type SessionState,
 } from "./types.js";
 
 const MAX_OPEN_SESSIONS = 8;
@@ -229,8 +230,18 @@ export interface ReadInboxLimits {
   maxMessageBytes?: number;
 }
 
+export type ManagerRejectionReason =
+  | { kind: "unknown_session" | "duplicate_wait_id"; id: string }
+  | { kind: "session_state"; id: string; state: SessionState; action: "send" | "cancel" | "close" }
+  | { kind: "no_ready_result"; id: string; generation: number; action: "collect" | "discard" }
+  | { kind: "queued_follow_up" | "queued_help_reply" | "redirect_not_running" | "redirect_no_child" | "no_cancellable_work" | "reserved_shutdown" | "invalid_delivery" | "invalid_wait" };
+
+export class ManagerCommandRejection extends Error {
+  constructor(readonly reason: ManagerRejectionReason, message: string) { super(message); }
+}
+
 export class CollectionError extends Error {
-  constructor(readonly reason: "unknown_session" | "no_ready_result" | "preparation_failed" | "release_failed", message: string) {
+  constructor(readonly reason: "preparation_failed" | "release_failed", message: string) {
     super(message);
   }
 }
@@ -404,14 +415,14 @@ export class SubagentManager {
 
   close(id: string): Promise<SubagentSessionSnapshot> {
     const entry = this.sessions.get(id);
-    if (!entry) return Promise.reject(new Error(`Unknown subagent session: ${id}`));
+    if (!entry) return Promise.reject(new ManagerCommandRejection({ kind: "unknown_session", id }, `Unknown subagent session: ${id}`));
     if (entry.session.state === "closed") {
       const closed = this.snapshot(entry);
       this.requestTombstonePrune();
       return Promise.resolve(closed);
     }
     if (entry.closePromise) return entry.closePromise;
-    if (entry.session.state === "failed") return Promise.reject(new Error(`Session ${id} is failed and cannot be closed`));
+    if (entry.session.state === "failed") return Promise.reject(new ManagerCommandRejection({ kind: "session_state", id, state: entry.session.state, action: "close" }, `Session ${id} is failed and cannot be closed`));
 
     entry.closePromise = new Promise<SubagentSessionSnapshot>((resolve, reject) => {
       entry.resolveClose = resolve;
@@ -471,10 +482,10 @@ export class SubagentManager {
 
   async cancel(id: string): Promise<SubagentSessionSnapshot> {
     const entry = this.sessions.get(id);
-    if (!entry) throw new Error(`Unknown subagent session: ${id}`);
+    if (!entry) throw new ManagerCommandRejection({ kind: "unknown_session", id }, `Unknown subagent session: ${id}`);
 
     if (entry.session.state === "closing" || entry.session.state === "closed" || entry.session.state === "failed") {
-      throw new Error(`Session ${id} is ${entry.session.state} and cannot be cancelled`);
+      throw new ManagerCommandRejection({ kind: "session_state", id, state: entry.session.state, action: "cancel" }, `Session ${id} is ${entry.session.state} and cannot be cancelled`);
     }
 
     const generation = entry.session.generation;
@@ -485,7 +496,7 @@ export class SubagentManager {
 
     if (this.activeIds.has(id)) {
       if (generation.state !== "running" || !entry.running) {
-        throw new Error(`Session ${id} has no cancellable running child`);
+        throw new ManagerCommandRejection({ kind: "no_cancellable_work" }, `Session ${id} has no cancellable running child`);
       }
 
       generation.state = "cancelling";
@@ -539,16 +550,16 @@ export class SubagentManager {
       return this.snapshot(entry);
     }
 
-    throw new Error(`Session ${id} has no cancellable work`);
+    throw new ManagerCommandRejection({ kind: "no_cancellable_work" }, `Session ${id} has no cancellable work`);
   }
 
   collect(id: string): PreparedCollection {
     const entry = this.sessions.get(id);
-    if (!entry) throw new CollectionError("unknown_session", `Unknown subagent session: ${id}`);
+    if (!entry) throw new ManagerCommandRejection({ kind: "unknown_session", id }, `Unknown subagent session: ${id}`);
     const generation = entry.session.generation;
     const result = generation.result;
     if (generation.resultState !== "ready" || !result) {
-      throw new CollectionError("no_ready_result", `Session ${id} generation ${generation.number} has no ready result to collect`);
+      throw new ManagerCommandRejection({ kind: "no_ready_result", id, generation: generation.number, action: "collect" }, `Session ${id} generation ${generation.number} has no ready result to collect`);
     }
     let content: string;
     try {
@@ -614,13 +625,13 @@ export class SubagentManager {
   }
 
   async waitFor(options: WaitForOptions): Promise<WaitResult> {
-    if (options.ids.length === 0) throw new Error("Wait requires at least one session ID");
+    if (options.ids.length === 0) throw new ManagerCommandRejection({ kind: "invalid_wait" }, "Wait requires at least one session ID");
 
     const seen = new Set<string>();
     for (const id of options.ids) {
-      if (seen.has(id)) throw new Error(`Duplicate session ID: ${id}`);
+      if (seen.has(id)) throw new ManagerCommandRejection({ kind: "duplicate_wait_id", id }, `Duplicate session ID: ${id}`);
       seen.add(id);
-      this.requireSession(id);
+      if (!this.sessions.has(id)) throw new ManagerCommandRejection({ kind: "unknown_session", id }, `Unknown subagent session: ${id}`);
     }
 
     const releaseTombstones = this.protectTombstones(options.ids);
@@ -697,16 +708,16 @@ export class SubagentManager {
   }
 
   async send(id: string, message: string, delivery: "follow_up" | "redirect" = "follow_up"): Promise<void> {
-    if (isReservedChildShutdownMessage(message)) throw new Error(RESERVED_CHILD_SHUTDOWN_MESSAGE);
+    if (isReservedChildShutdownMessage(message)) throw new ManagerCommandRejection({ kind: "reserved_shutdown" }, RESERVED_CHILD_SHUTDOWN_MESSAGE);
     const entry = this.sessions.get(id);
-    if (!entry) throw new Error(`Unknown subagent session: ${id}`);
+    if (!entry) throw new ManagerCommandRejection({ kind: "unknown_session", id }, `Unknown subagent session: ${id}`);
     if (entry.session.state !== "open") {
-      throw new Error(`Session ${id} is ${entry.session.state} and cannot receive messages`);
+      throw new ManagerCommandRejection({ kind: "session_state", id, state: entry.session.state, action: "send" }, `Session ${id} is ${entry.session.state} and cannot receive messages`);
     }
 
     if (entry.session.generation.state === "waiting_for_parent" && (delivery === "follow_up" || delivery === "redirect")) {
       if (entry.helpReply !== undefined) {
-        throw new Error(`Session ${id} already has a queued help reply`);
+        throw new ManagerCommandRejection({ kind: "queued_help_reply" }, `Session ${id} already has a queued help reply`);
       }
       entry.helpReply = message;
       this.readyQueue.push(id);
@@ -717,7 +728,7 @@ export class SubagentManager {
 
     if (delivery === "follow_up") {
       if (entry.queuedFollowUp !== undefined) {
-        throw new Error(`Session ${id} already has a queued follow-up`);
+        throw new ManagerCommandRejection({ kind: "queued_follow_up" }, `Session ${id} already has a queued follow-up`);
       }
       entry.queuedFollowUp = message;
       this.followUpQueue.push(id);
@@ -726,11 +737,11 @@ export class SubagentManager {
       return;
     }
 
-    if (delivery !== "redirect") throw new Error(`Unknown delivery: ${delivery}`);
+    if (delivery !== "redirect") throw new ManagerCommandRejection({ kind: "invalid_delivery" }, `Unknown delivery: ${delivery}`);
     if (entry.session.generation.state !== "running" || !this.activeIds.has(id)) {
-      throw new Error(`Session ${id} is not running; use follow_up instead`);
+      throw new ManagerCommandRejection({ kind: "redirect_not_running" }, `Session ${id} is not running; use follow_up instead`);
     }
-    if (!entry.running) throw new Error(`Session ${id} has no running child`);
+    if (!entry.running) throw new ManagerCommandRejection({ kind: "redirect_no_child" }, `Session ${id} has no running child`);
     try {
       await entry.running.steer(message);
     } catch (error) {
@@ -1402,10 +1413,10 @@ export class SubagentManager {
 
   private requireReadyResult(id: string, action: "collect" | "discard"): InternalSession {
     const entry = this.sessions.get(id);
-    if (!entry) throw new Error(`Unknown subagent session: ${id}`);
+    if (!entry) throw new ManagerCommandRejection({ kind: "unknown_session", id }, `Unknown subagent session: ${id}`);
     const generation = entry.session.generation;
     if (generation.resultState !== "ready" || !generation.result) {
-      throw new Error(`Session ${id} generation ${generation.number} has no ready result to ${action}`);
+      throw new ManagerCommandRejection({ kind: "no_ready_result", id, generation: generation.number, action }, `Session ${id} generation ${generation.number} has no ready result to ${action}`);
     }
     return entry;
   }

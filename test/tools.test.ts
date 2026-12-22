@@ -28,7 +28,7 @@ import {
   type ExtensionDependencies,
 } from "../src/index.js";
 import { SubagentManager, type SubagentSessionSnapshot } from "../src/subagent-manager.js";
-import { PiRpcSessionRunner, type SessionResult } from "../src/session-runner.js";
+import { PiRpcSessionRunner, SessionChannelFailureError, type SessionResult } from "../src/session-runner.js";
 import { ControlledSession, ControlledSessionRunner } from "./helpers/controlled-session.ts";
 import { COLLECTED_OUTPUT_MAX_BYTES, formatCollectedResult } from "../src/output.ts";
 import {
@@ -3278,4 +3278,51 @@ const fakeContext = ({ hasUI, confirmResult = true, mode }: { hasUI: boolean; co
     },
     setWidget: (name: string, widget: unknown) => { pi.widgetRegistrations.push([name, widget]); },
   },
+});
+
+
+test("redirect transport errors cannot spoof manager validation", async () => {
+  const { services, runner } = createServices();
+  await startJobs({ tasks: [{ task: "one" }] }, services, {} as never);
+  runner.sessions[0]!.steer = async () => { throw new Error("Unknown subagent session: job-1"); };
+  const result = await sendJob({ id: "job-1", message: "PRIVATE_PAYLOAD", delivery: "redirect" }, services);
+  assert.equal(text(result), "Unable to send message. Check the job status and try again.");
+  assert.doesNotMatch(JSON.stringify(result), /PRIVATE_PAYLOAD|Unknown job/u);
+});
+
+test("fatal redirect channel failure has a fixed safe diagnostic", async () => {
+  const { services, runner } = createServices();
+  await startJobs({ tasks: [{ task: "one" }] }, services, {} as never);
+  runner.sessions[0]!.steer = async () => { throw Object.assign(new SessionChannelFailureError("stdin_failure"), { cause: "PRIVATE_CAUSE" }); };
+  const result = await sendJob({ id: "job-1", message: "PRIVATE_PAYLOAD", delivery: "redirect" }, services);
+  assert.equal(text(result), "Unable to send message. Check the job status and try again.");
+  assert.doesNotMatch(JSON.stringify(result), /PRIVATE_CAUSE|PRIVATE_PAYLOAD/u);
+});
+
+test("cancel batch validates each job when its turn comes", async () => {
+  const { services } = createServices();
+  const activeIds = (services.manager as unknown as { activeIds: Set<string> }).activeIds;
+  for (const id of ["occupied-1", "occupied-2", "occupied-3"]) activeIds.add(id);
+  await startJobs({ tasks: [{ task: "one" }, { task: "two" }, { task: "three" }] }, services, {} as never);
+  assert.equal(services.manager.get("job-2")?.generation.state, "queued");
+  let entered = false;
+  const unsubscribe = services.manager.subscribe((sessions) => {
+    if (!entered && sessions.find((s) => s.id === "job-1")?.generation.state === "cancelling") {
+      entered = true;
+      void services.manager.close("job-2");
+    }
+  });
+  const result = await controlJobs({ action: "cancel", ids: ["job-1", "job-2", "job-3"] }, services);
+  unsubscribe();
+  assert.deepEqual(result.details.jobs.map((job) => job.id), ["job-1", "job-3"]);
+  assert.deepEqual(result.details.diagnostics, ["Unable to cancel job: job-2. Check the job status and try again."]);
+});
+
+test("control does not preflight reads and continues after an unknown ID", async () => {
+  const { services } = createServices();
+  await startJobs({ tasks: [{ task: "one" }, { task: "two" }] }, services, {} as never);
+  services.manager.get = () => { throw new Error("unexpected preflight"); };
+  const result = await controlJobs({ action: "cancel", ids: ["job-1", "missing", "job-2"] }, services);
+  assert.deepEqual(result.details.jobs.map((job) => job.id), ["job-1", "job-2"]);
+  assert.deepEqual(result.details.diagnostics, ["Unknown job: missing"]);
 });
