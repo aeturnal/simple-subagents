@@ -1209,6 +1209,53 @@ const activeCloseTimer = (timers: Array<{ callback: () => void; delay: number; c
   return timer;
 };
 
+test("a synchronous command deadline rejects before writing", async () => {
+  const child = new FakeChildProcess();
+  const { dependencies } = closeTimers();
+  let armed = false;
+  const session = await openReadySession(child, {
+    ...dependencies,
+    setTimer(callback, delay) {
+      if (armed && delay === 10_000) callback();
+      return dependencies?.setTimer?.(callback, delay);
+    },
+  });
+  armed = true;
+  const pending = session.abort();
+  void pending.catch(() => {});
+  assert.equal(child.stdin.writes.length, 1);
+  await assert.rejects(pending, { name: "SessionChannelFailureError" });
+  child.close();
+});
+
+test("nested stdout acknowledgements follow the rest of the current chunk", async (t) => {
+  const child = new FakeChildProcess();
+  const session = await openReadySession(child);
+  const events: string[] = [];
+  session.subscribe((event) => { if (event.type === "settled") events.push(event.result.output); });
+  const emit = (...records: unknown[]) => child.stdout.emit("data", Buffer.from(records.map((record) => `${JSON.stringify(record)}\n`).join("")));
+  const response = (data: string) => {
+    const { id, type } = JSON.parse(data) as { id: string; type: string };
+    return { type: "response", id, command: type, success: true };
+  };
+  t.mock.method(child.stdin, "write", (data: string) => {
+    child.stdin.writes.push(data);
+    const ack = response(data);
+    if (ack.command === "prompt") emit(ack);
+    return true;
+  });
+  await session.prompt("first");
+  let next: Promise<void> | undefined;
+  const abort = session.abort(() => { next = session.prompt("second"); });
+  emit(response(child.stdin.writes.at(-1) ?? ""), { type: "agent_settled" });
+  await abort;
+  assert.ok(next);
+  await next;
+  emit({ type: "message_end", message: { role: "assistant", content: [{ type: "text", text: "second output" }] } }, { type: "agent_settled" });
+  assert.deepEqual(events, ["", "second output"]);
+  child.close();
+});
+
 test("abort timeout during close does not cancel explicit escalation", async () => {
   const child = new FakeChildProcess();
   const { timers, dependencies } = closeTimers();

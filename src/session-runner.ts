@@ -379,6 +379,8 @@ class RpcChildLifetime {
   private readinessTimer: unknown;
   private opening?: { resolve: (session: RunningSubagentSession) => void; reject: (error: Error) => void };
   private stdoutParser?: StdoutParserState = { decoder: new StringDecoder("utf8"), buffer: "", wireBytes: 0, discardUntilLineFeed: false };
+  private readonly stdoutQueue: Buffer[] = [];
+  private drainingStdout = false;
   private stderrDecoder?: StringDecoder = new StringDecoder("utf8");
   private stderrCapture: StderrCapture = { text: "", originalBytes: 0 };
   private readonly pendingCommands = new Map<string, PendingCommand>();
@@ -461,7 +463,21 @@ class RpcChildLifetime {
 
   private readonly onStdout = (data: Buffer): void => {
     if (!this.stdoutParser) return;
-    for (const record of this.parseStdout(this.stdoutParser, data)) {
+    this.stdoutQueue.push(data);
+    if (this.drainingStdout) return;
+    this.drainingStdout = true;
+    try {
+      let chunk: Buffer | undefined;
+      while (this.stdoutParser && (chunk = this.stdoutQueue.shift())) {
+        this.reduceStdout(this.parseStdout(this.stdoutParser, chunk));
+      }
+    } finally {
+      this.drainingStdout = false;
+    }
+  };
+
+  private reduceStdout(records: ParsedStdoutRecord[]): void {
+    for (const record of records) {
       if (this.released) break;
       if (record.malformed) {
         this.incrementMalformedEventCount();
@@ -484,7 +500,7 @@ class RpcChildLifetime {
       this.handleCommandResponse(value);
       if (!this.released) this.reduceEvent(value);
     }
-  };
+  }
 
   private readonly onStderr = (data: Buffer): void => {
     if (this.stderrDecoder) this.appendStderr(this.stderrDecoder.write(data), data.byteLength);
@@ -503,11 +519,8 @@ class RpcChildLifetime {
   private releaseResources(error: Error): void {
     if (this.released) return;
     this.released = true;
-    this.clearReadiness();
-    this.rejectPendingCommands(error);
-    this.child?.stdout.removeListener("data", this.onStdout);
-    this.child?.stderr.removeListener("data", this.onStderr);
     this.stdoutParser = undefined;
+    this.stdoutQueue.length = 0;
     this.stderrDecoder = undefined;
     this.stderrCapture = { text: "", originalBytes: 0 };
     this.processError = undefined;
@@ -517,13 +530,17 @@ class RpcChildLifetime {
     this.activeReasoning = false;
     this.reportedToolCallIds.clear();
     this.subscribers.clear();
+    this.clearReadiness();
+    this.rejectPendingCommands(error);
+    this.child?.stdout.removeListener("data", this.onStdout);
+    this.child?.stderr.removeListener("data", this.onStderr);
   }
 
   private rejectPendingCommands(error: Error): void {
     const pending = [...this.pendingCommands.values()];
     this.pendingCommands.clear();
     for (const command of pending) {
-      this.dependencies.clearTimer(command.timer);
+      if (command.timer !== undefined) this.dependencies.clearTimer(command.timer);
       command.reject(error);
     }
   }
@@ -929,10 +946,6 @@ class RpcChildLifetime {
     const pendingCommands = this.pendingCommands;
     const commands = pendingCommands;
     return new Promise<void>((resolve, reject) => {
-      const timer = this.dependencies.setTimer(() => {
-        if (!commands.has(id)) return;
-        onChannelFailure(new SessionChannelFailureError("command_timeout"));
-      }, SESSION_READINESS_TIMEOUT_MS);
       const accept = () => {
         try {
           resolve(onAcknowledged?.());
@@ -940,7 +953,17 @@ class RpcChildLifetime {
           reject(error);
         }
       };
-      commands.set(id, { command, startsNewGeneration, timer, resolve: accept, reject });
+      const pending: PendingCommand = { command, startsNewGeneration, timer: undefined, resolve: accept, reject };
+      commands.set(id, pending);
+      const timer = this.dependencies.setTimer(() => {
+        if (!commands.has(id)) return;
+        onChannelFailure(new SessionChannelFailureError("command_timeout"));
+      }, SESSION_READINESS_TIMEOUT_MS);
+      if (!commands.has(id)) {
+        this.dependencies.clearTimer(timer);
+        return;
+      }
+      pending.timer = timer;
       this.writeSessionInput(
         child,
         `${JSON.stringify({ id, type: command, ...(message === undefined ? {} : { message }) })}\n`,
@@ -1010,7 +1033,7 @@ class RpcChildLifetime {
     const pending = pendingCommands.get(response.id);
     if (!pending || pending.command !== response.command) return;
     pendingCommands.delete(response.id);
-    this.dependencies.clearTimer(pending.timer);
+    if (pending.timer !== undefined) this.dependencies.clearTimer(pending.timer);
     if (response.success) {
       if (pending.command === "prompt") {
         this.beginPrompt(pending.startsNewGeneration !== false);
