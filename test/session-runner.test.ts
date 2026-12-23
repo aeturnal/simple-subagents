@@ -8,6 +8,7 @@ import test from "node:test";
 import { resolveLaunchOptions } from "../src/launch-options.ts";
 import { getChildLaunchToolAllowlist } from "../src/profile-capabilities.ts";
 import { PiRpcSessionRunner, type SessionOpenOptions } from "../src/session-runner.ts";
+import { SubagentManager } from "../src/subagent-manager.ts";
 import {
   REPORT_DEDUPE_MAX_BYTES,
   REPORT_DEDUPE_MAX_ITEMS,
@@ -600,6 +601,66 @@ const openReadySession = async (
   })}\n`));
   return opening;
 };
+
+test("a queued redirect cancelled before delivery appears only if Pi delivers it in a later generation", async (t) => {
+  const child = new FakeChildProcess();
+  t.after(() => child.close());
+  const emit = (...records: unknown[]) => child.stdout.emit("data", Buffer.from(records.map((record) => `${JSON.stringify(record)}\n`).join("")));
+  const ack = (index: number, command: string, data?: { disposition: string }) => {
+    const sent = JSON.parse(child.stdin.writes[index]!);
+    assert.equal(sent.type, command);
+    return { type: "response", id: sent.id, command, success: true, data };
+  };
+  const user = (text: string) => {
+    const message = { role: "user", content: [{ type: "text", text }], timestamp: 1 };
+    return [{ type: "message_start", message }, { type: "message_end", message }];
+  };
+  const manager = new SubagentManager({ runner: new PiRpcSessionRunner({ spawnProcess: () => child }) });
+  const reviewer = profile();
+  const opening = manager.enqueue([{ agent: reviewer.name, task: "Initial task", writeAccess: false }], new Map([[reviewer.name, reviewer]]), { cwd: "/workspace" });
+  emit(ack(0, "get_state"));
+  await opening;
+  emit(ack(1, "prompt"), { type: "agent_start" }, { type: "turn_start" }, ...user("Initial task"));
+  const redirects = () => manager.getTranscript("job-1")!.entries.filter((entry) => entry.type === "parent" && entry.label === "Redirect");
+  const redirect = manager.send("job-1", "Focus here", "redirect");
+  emit({ type: "queue_update", steering: ["Focus here"], followUp: [] }, ack(2, "steer", { disposition: "queued" }));
+  assert.equal((await redirect).disposition, "redirected");
+  assert.deepEqual(redirects(), []);
+  const cancelling = manager.cancel("job-1");
+  emit({ type: "agent_settled", aborted: true }, ack(3, "abort"));
+  assert.equal((await cancelling).generation.state, "cancelled");
+  assert.deepEqual(redirects(), []);
+
+  manager.discard("job-1");
+  await manager.send("job-1", "Focus here");
+  // Pi emits the new prompt's user message before draining the retained steer queue.
+  emit(ack(4, "prompt"), { type: "agent_start" }, { type: "turn_start" }, { type: "queue_update", steering: [], followUp: [] }, ...user("Focus here"));
+  assert.deepEqual(redirects(), []);
+  emit(...user("Focus here"));
+  assert.deepEqual(redirects().map(({ text, generation }) => [text, generation]), [["Focus here", 2]]);
+});
+
+test("redirect delivery can precede its RPC response without projecting other user text", async (t) => {
+  const child = new FakeChildProcess();
+  const session = await openReadySession(child);
+  t.after(() => child.close());
+  const events: unknown[] = [];
+  session.subscribe((event) => events.push(event));
+  const emit = (...records: unknown[]) => child.stdout.emit("data", Buffer.from(records.map((record) => `${JSON.stringify(record)}\n`).join("")));
+  const user = (text: string) => ({ role: "user", content: [{ type: "text", text }], timestamp: 1 });
+  const prompt = session.prompt("Initial task");
+  const promptCommand = JSON.parse(child.stdin.writes[1]!);
+  emit({ type: "response", id: promptCommand.id, command: "prompt", success: true }, { type: "message_start", message: user("Initial task") });
+  await prompt;
+  const steering = session.steer("Redirect");
+  void steering.catch(() => {});
+  const steerCommand = JSON.parse(child.stdin.writes[2]!);
+  emit({ type: "message_start", message: user("Unmatched private user text") }, { type: "message_start", message: user("Redirect") });
+  assert.deepEqual(events, [{ type: "transcript_redirect", text: "Redirect" }]);
+  emit({ type: "response", id: steerCommand.id, command: "steer", success: true }, { type: "message_end", message: user("Redirect") });
+  await steering;
+  assert.equal(events.length, 1);
+});
 
 test("streams bounded transcript snapshots by assistant message", async (t) => {
   const child = new FakeChildProcess();

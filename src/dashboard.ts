@@ -489,6 +489,7 @@ export function registerSubagentsUi(pi: ExtensionAPI, manager: SubagentManager):
       };
       activeDashboard = opening;
       try {
+        // Inline custom components leave Pi's footer and widgets below the dashboard.
         await ctx.ui.custom<void>((tui, theme, _keybindings, done) => {
           doneCustom = done;
           component = new SubagentsDashboard({
@@ -504,7 +505,7 @@ export function registerSubagentsUi(pi: ExtensionAPI, manager: SubagentManager):
             if (!closed) component?.setSessions(sessions);
           });
           return component;
-        });
+        }, { overlay: true, overlayOptions: { anchor: "bottom-left", width: "100%", maxHeight: "100%" } });
       } finally {
         opening.close();
       }

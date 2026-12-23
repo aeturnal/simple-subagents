@@ -319,7 +319,7 @@ const flush = (): Promise<void> => new Promise((resolve) => setImmediate(resolve
 
 const sendResult = { output: "done", stderr: "", usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0, turns: 1 }, malformedEventCount: 0 };
 
-test("records acknowledged parent inputs before early child output", async () => {
+test("orders acknowledged prompts and confirmed redirects around child output", async () => {
   const child = new ControlledSession();
   let accept!: () => void;
   child.prompt = () => new Promise<void>((resolve) => { accept = resolve; });
@@ -339,11 +339,12 @@ test("records acknowledged parent inputs before early child output", async () =>
   child.steer = () => new Promise<void>((resolve) => { acceptSteer = resolve; });
   const accepted = manager.send("job-1", "accepted redirect", "redirect");
   child.emit({ type: "transcript_tool", name: "read", state: "started", timestamp: 4 });
+  child.emit({ type: "transcript_redirect", text: "accepted redirect" });
   child.emit({ type: "settled", result: sendResult });
   acceptSteer(); await accepted;
   const entries = manager.getTranscript("job-1")!.entries;
-  assert.deepEqual(entries.map((e) => e.text), ["Task 1", "early updated", "accepted redirect", "read"]);
-  assert.equal(entries[2]!.generation, 1);
+  assert.deepEqual(entries.map((e) => e.text), ["Task 1", "early updated", "read", "accepted redirect"]);
+  assert.equal(entries[3]!.generation, 1);
 });
 
 test("retains transcript across generations and help runs", async () => {
@@ -457,6 +458,7 @@ test("evicted streaming answer never moves past later redirects", async () => {
   child.emit({ type: "transcript_answer", message: 42, text: "partial", timestamp: 10 });
   const original = manager.getTranscript("job-1")!.entries.find((e) => e.type === "answer")!;
   await manager.send("job-1", "redirect", "redirect");
+  child.emit({ type: "transcript_redirect", text: "redirect" });
   for (let i = 0; i < 127; i++) child.emit({ type: "transcript_tool", name: "read", state: "started", timestamp: 20 + i });
   assert.ok(!manager.getTranscript("job-1")!.entries.some((e) => e.id === original.id));
   child.emit({ type: "transcript_answer", message: 42, text: "partial more", timestamp: 999 });
@@ -531,10 +533,11 @@ test("transcript timestamp clock failure does not prevent help dispatch", async 
   assert.deepEqual(child.prompts, ["Task 1", "reply"]);
   assert.equal(manager.get("job-1")!.generation.state, "running");
   assert.equal(manager.getTranscript("job-1")!.entries.find((e) => e.type === "parent" && e.label === "Help reply")!.timestamp, 100);
-  failClock = true;
   const redirect = await manager.send("job-1", "redirect", "redirect");
   assert.equal(redirect.disposition, "redirected");
   assert.deepEqual(child.steers, ["redirect"]);
+  failClock = true;
+  child.emit({ type: "transcript_redirect", text: "redirect" });
   assert.equal(manager.getTranscript("job-1")!.entries.find((e) => e.type === "parent" && e.label === "Redirect")!.timestamp, 100);
 });
 

@@ -41,6 +41,7 @@ const SESSION_STDIN_FAILURE_MESSAGE = "Child Pi RPC stdin failed";
 const SESSION_CHANNEL_FAILURE_MESSAGE = "Child Pi RPC channel failed";
 /** Includes room for a 50 KiB assistant message, bounded diagnostic metadata, and its JSONL envelope. */
 const RPC_WIRE_RECORD_MAX_BYTES = 128 * 1024;
+const PENDING_STEER_MAX_ITEMS = 128;
 const SAFE_TOOL_NAMES = new Set(["read", "grep", "find", "ls", "bash", "edit", "write", "subagent_report"]);
 const CHILD_REPORTING_GUIDANCE = [
   "Child reporting protocol:",
@@ -52,6 +53,8 @@ let nextCommandId = 0;
 
 const hashedReportId = (reportId: string): string =>
   `sha256:${createHash("sha256").update(reportId).digest("hex")}`;
+
+const steerFingerprint = (text: string): string => createHash("sha256").update(text, "utf16le").digest("hex");
 
 export const normalizeReportId = (reportId: string): string => {
   if (Buffer.byteLength(reportId, "utf8") > REPORT_ID_MAX_BYTES) return hashedReportId(reportId);
@@ -201,6 +204,7 @@ export type SessionEvent =
   | { type: "output"; text: string; truncation?: TextTruncation }
   | { type: "progress"; text: string; timestamp: number }
   | { type: "transcript_answer"; message: number; text: string; timestamp: number }
+  | { type: "transcript_redirect"; text: string }
   | { type: "transcript_tool"; name: string; state: "started" | "finished" | "failed"; timestamp: number }
   | { type: "telemetry"; usage: UsageStats; model?: string }
   | { type: "report"; reportId: string; kind: ReportKind; message: string; timestamp: number }
@@ -386,6 +390,8 @@ class RpcChildLifetime {
   private stderrDecoder?: StringDecoder = new StringDecoder("utf8");
   private stderrCapture: StderrCapture = { text: "", originalBytes: 0 };
   private readonly pendingCommands = new Map<string, PendingCommand>();
+  private readonly pendingSteers = new Map<string, string>();
+  private promptUser?: { id: string; started: boolean };
   private readonly subscribers = new Set<(event: SessionEvent) => void>();
   private outputCapture?: AssistantOutputCapture;
   private assistantMessage = 0;
@@ -536,6 +542,8 @@ class RpcChildLifetime {
     this.generationCapture = undefined;
     this.activeReasoning = false;
     this.reportedToolCallIds.clear();
+    this.pendingSteers.clear();
+    this.promptUser = undefined;
     this.subscribers.clear();
     this.clearReadiness();
     this.rejectPendingCommands(error);
@@ -773,6 +781,27 @@ class RpcChildLifetime {
     this.emit({ type: "settled", result });
   }
 
+  private observeUserMessage(message: Record<string, unknown>): void {
+    const prompt = this.promptUser;
+    if (!prompt) return;
+    // Pi emits the explicit prompt before draining its steer queue, even if the texts are identical.
+    if (!prompt.started) {
+      prompt.started = true;
+      return;
+    }
+    if (!this.pendingSteers.size || !Array.isArray(message.content) || message.content.length !== 1) return;
+    const content = asRecord(message.content[0]);
+    if (content?.type !== "text" || typeof content.text !== "string") return;
+    // Pi's user message has no command id; only project an exact match to a submitted steer.
+    const fingerprint = steerFingerprint(content.text);
+    for (const [id, expected] of this.pendingSteers) {
+      if (expected !== fingerprint) continue;
+      this.pendingSteers.delete(id);
+      this.emit({ type: "transcript_redirect", text: content.text });
+      return;
+    }
+  }
+
   private reduceEvent(value: unknown): void {
     if (value === null || typeof value !== "object" || Array.isArray(value)) return;
     const event = value as Record<string, unknown>;
@@ -780,12 +809,15 @@ class RpcChildLifetime {
     if (!capture) return;
 
     if (event.type === "agent_settled") {
+      this.promptUser = undefined;
+      // RPC abort does not clear Pi's steer queue; a later prompt may receive it.
       this.settleGeneration();
       return;
     }
 
     if (event.type === "message_start") {
       const message = asRecord(event.message);
+      if (message?.role === "user") this.observeUserMessage(message);
       if (message?.role === "assistant") {
         if (this.assistantMessageOpen) {
           this.assistantMessage += 1;
@@ -1008,6 +1040,12 @@ class RpcChildLifetime {
         return;
       }
       pending.timer = timer;
+      if (command === "prompt") this.promptUser = { id, started: false };
+      if (command === "steer" && message !== undefined) {
+        // ponytail: keep only recent fingerprints; exact attribution beyond this bound needs Pi delivery IDs.
+        this.pendingSteers.set(id, steerFingerprint(message));
+        if (this.pendingSteers.size > PENDING_STEER_MAX_ITEMS) this.pendingSteers.delete(this.pendingSteers.keys().next().value!);
+      }
       this.writeSessionInput(
         child,
         `${JSON.stringify({ id, type: command, ...(message === undefined ? {} : { message }) })}\n`,
@@ -1078,12 +1116,18 @@ class RpcChildLifetime {
     if (!pending || pending.command !== response.command) return;
     pendingCommands.delete(response.id);
     if (pending.timer !== undefined) this.dependencies.clearTimer(pending.timer);
+    if (pending.command === "steer" && (!response.success || asRecord(response.data)?.disposition === "handled")) {
+      this.pendingSteers.delete(response.id);
+    }
     if (response.success) {
       if (pending.command === "prompt") {
         this.beginPrompt(pending.startsNewGeneration !== false);
       }
       pending.resolve();
-    } else pending.reject(new Error(`Child rejected ${pending.command} command`));
+    } else {
+      if (this.promptUser?.id === response.id) this.promptUser = undefined;
+      pending.reject(new Error(`Child rejected ${pending.command} command`));
+    }
   }
 }
 

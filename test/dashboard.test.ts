@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { visibleWidth } from "@earendil-works/pi-tui";
+import { TUI, type OverlayOptions, visibleWidth } from "@earendil-works/pi-tui";
 import { createSimpleSubagentsExtension } from "../src/index.js";
 import { registerSubagentsUi, SubagentsDashboard } from "../src/dashboard.ts";
 import { SubagentManager, type SubagentGenerationSnapshot, type SubagentSessionSnapshot } from "../src/subagent-manager.js";
@@ -113,7 +113,10 @@ class FakeUi {
     }
   }
   notify(message: string, level?: "info" | "warning" | "error"): void { this.notifications.push([message, level]); }
-  custom(factory: (tui: { requestRender(): void; terminal: { readonly rows: number } }, theme: unknown, keybindings: unknown, done: () => void) => SubagentsDashboard): Promise<void> {
+  customOptions?: { overlay?: boolean; overlayOptions?: OverlayOptions };
+  onDone?: () => void;
+  custom(factory: (tui: { requestRender(): void; terminal: { readonly rows: number } }, theme: unknown, keybindings: unknown, done: () => void) => SubagentsDashboard, options?: FakeUi["customOptions"]): Promise<void> {
+    this.customOptions = options;
     return new Promise((resolve) => {
       const thisOwner = this;
       this.component = factory({
@@ -122,6 +125,7 @@ class FakeUi {
       }, theme, {}, () => {
         this.lifecycleEvents?.push("done");
         this.doneCalls += 1;
+        this.onDone?.();
         resolve();
       });
     });
@@ -191,6 +195,48 @@ test("opens transcript follows output and returns to the prior mode", () => {
   view.handleInput?.("\x1b");
   assert.match(render(view), /Session: open/u);
   view.dispose();
+});
+
+test("Pi's visible viewport keeps the transcript title and navigation above host chrome", async () => {
+  const pi = new FakePi();
+  pi.ui.rows = 6;
+  const manager = new FakeManager([session("job-1", "open", "running")]);
+  const transcript = new LiveTranscript();
+  manager.transcripts.set("job-1", transcript);
+  transcript.answer(1, 1, Array.from({ length: 20 }, (_, i) => `row-${i}`).join("\n"), 1);
+  const cleanup = registerSubagentsUi(pi as never, manager as never);
+  const opening = pi.commands.get("subagents")!("", context(pi));
+  const view = pi.ui.component!;
+  const tui = new TUI({ hideCursor() {} } as never);
+  tui.requestRender = () => {};
+  const editor = { render: () => ["Pi editor"], invalidate() {} };
+  tui.addChild(editor);
+  tui.setFocus(editor);
+  // Pi mounts inline custom components in the editor slot; its footer is a later sibling.
+  if (!pi.ui.customOptions?.overlay) tui.addChild(view);
+  tui.addChild({ render: () => ["Pi widget", "Pi footer", "Pi extension status"], invalidate() {} });
+  const overlay = pi.ui.customOptions?.overlay ? tui.showOverlay(view, pi.ui.customOptions.overlayOptions) : undefined;
+  pi.ui.onDone = () => overlay?.hide();
+  const screen = (width: number): string[] => {
+    const rows = pi.ui.rows;
+    const compositor = tui as unknown as { compositeOverlays(lines: string[], width: number, rows: number): string[] };
+    return compositor.compositeOverlays(tui.render(width), width, rows).slice(-rows).map((line) => plain(line).replaceAll("\x1b]8;;\x07", "").trimEnd());
+  };
+  try {
+    view.handleInput("t");
+    assert.equal(screen(60)[0], "Following live · job-1 · Transcript");
+    assert.equal(screen(60)[1], "row-16");
+    assert.match(screen(60).at(-1)!, /End live · Esc back/u);
+    pi.ui.rows = 4;
+    const narrow = screen(18);
+    assert.match(narrow[0]!, /^Following live/u);
+    assert.equal(narrow[1], "row-18");
+    assert.equal(narrow.at(-1), "End Esc");
+  } finally {
+    cleanup();
+    await opening;
+  }
+  assert.deepEqual(screen(60), ["Pi editor", "Pi widget", "Pi footer", "Pi extension status"]);
 });
 
 test("keeps a paused entry anchored through streaming and resize", () => {

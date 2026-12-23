@@ -808,12 +808,8 @@ export class SubagentManager {
     }
     if (!entry.running) throw new ManagerCommandRejection({ kind: "redirect_no_child" }, `Session ${id} has no running child`);
     const selection = this.trackSend(entry);
-    const transcriptId = entry.transcript.reserve();
-    let timestamp = entry.work.current().startedAt ?? entry.work.current().createdAt;
-    try { timestamp = this.now(); } catch { /* Transcript timing must not block delivery. */ }
     try {
       await entry.running.steer(message);
-      entry.transcript.put({ type: "parent", id: transcriptId, generation: selection.generation, timestamp, text: message, label: "Redirect" });
       return { disposition: "redirected", session: this.sendSnapshot(entry, selection) };
     } catch (error) {
       if (error instanceof SessionChannelFailureError) this.retainFatalChannelFailure(entry, error);
@@ -999,6 +995,13 @@ export class SubagentManager {
     const { state } = work.current();
     if (entry.channelFailed || session.state !== "open" || (state !== "running" && state !== "cancelling")) return;
 
+    if (event.type === "transcript_redirect") {
+      const { number: generation, startedAt, createdAt } = work.current();
+      let timestamp = startedAt ?? createdAt;
+      try { timestamp = this.now(); } catch { /* Keep confirmed deliveries when the clock fails. */ }
+      entry.transcript.put({ type: "parent", id: entry.transcript.reserve(), generation, timestamp, text: event.text, label: "Redirect" });
+      return;
+    }
     if (event.type === "transcript_answer") {
       entry.transcript.answer(work.current().number, event.message, event.text, event.timestamp);
       return;
