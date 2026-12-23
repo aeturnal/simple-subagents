@@ -809,7 +809,8 @@ export class SubagentManager {
     if (!entry.running) throw new ManagerCommandRejection({ kind: "redirect_no_child" }, `Session ${id} has no running child`);
     const selection = this.trackSend(entry);
     const transcriptId = entry.transcript.reserve();
-    const timestamp = this.now();
+    let timestamp = entry.work.current().startedAt ?? entry.work.current().createdAt;
+    try { timestamp = this.now(); } catch { /* Transcript timing must not block delivery. */ }
     try {
       await entry.running.steer(message);
       entry.transcript.put({ type: "parent", id: transcriptId, generation: selection.generation, timestamp, text: message, label: "Redirect" });
@@ -946,8 +947,9 @@ export class SubagentManager {
     const selection = resumingHelp ? entry.helpSelection : entry.generationSelection;
     if (selection) selection.selected = true;
     try { this.notify(); } catch { /* Snapshot failure must not strand the reserved slot. */ }
+    let timestamp = startedAt;
+    try { timestamp = this.now(); } catch { /* Transcript timing must not block delivery. */ }
     try {
-      const timestamp = this.now();
       await running.prompt(attempt.message, !resumingHelp);
       entry.transcript.put({ type: "parent", id: transcriptId, generation, timestamp, text: attempt.message, label });
       if (!entry.channelFailed && entry.work.acceptPrompt(attempt)) {
@@ -1030,10 +1032,10 @@ export class SubagentManager {
     const transcriptAttempt = entry.transcriptAttempt;
     entry.transcriptAttempt = undefined;
     const helpReport = work.settle(event.result, () => this.now());
+    if (!helpReport) this.captureCancelledSettlement(entry);
     if (work.current().state === "cancelled") entry.transcript.interrupt(work.current().number, "cancelled", transcriptAttempt);
     else if (event.result.stopReason === "error") entry.transcript.interrupt(work.current().number, "failed", transcriptAttempt);
     if (helpReport) this.emitEvent({ type: "help_waiting", report: helpReport });
-    else this.captureCancelledSettlement(entry);
     this.pump();
     this.notify();
   }

@@ -628,6 +628,26 @@ test("streams bounded transcript snapshots by assistant message", async (t) => {
   assert.ok(events.every((event) => event.timestamp === 123));
 });
 
+test("transcript cutoff latches until message boundary but accepts authoritative final text", async (t) => {
+  const child = new FakeChildProcess();
+  const session = await openReadySession(child);
+  t.after(() => child.close());
+  const answers: Array<{ message: number; text: string }> = [];
+  session.subscribe((event) => { if (event.type === "transcript_answer") answers.push(event); });
+  const emit = (value: unknown) => child.stdout.emit("data", Buffer.from(`${JSON.stringify(value)}\n`));
+  const delta = (text: string) => emit({ type: "message_update", assistantMessageEvent: { type: "text_delta", delta: text } });
+  const prefix = "a".repeat(50 * 1024 - 1);
+  delta(prefix + "😀");
+  delta("z");
+  assert.equal(answers[0]!.text, prefix);
+  assert.equal(answers[1]!.text, prefix);
+  emit({ type: "message_end", message: { role: "assistant", content: [{ type: "text", text: "authoritative" }] } });
+  assert.equal(answers.at(-1)!.text, "authoritative");
+  delta("next");
+  assert.equal(answers.at(-1)!.text, "next");
+  assert.ok(answers.at(-1)!.message > answers[0]!.message);
+});
+
 test("assistant starts recover an unfinished message without double-advancing completed messages", async (t) => {
   const child = new FakeChildProcess();
   const session = await openReadySession(child, { now: () => 123 });

@@ -483,6 +483,61 @@ test("help reply timestamp reflects dispatch rather than generation start", asyn
   assert.equal(manager.getTranscript("job-1")!.entries.find((e) => e.type === "parent" && e.label === "Help reply")!.timestamp, 250);
 });
 
+test("cancel preserves settled outcome before transcript listener promotes follow-up", async () => {
+  const runner = new ControlledSessionRunner();
+  const manager = new SubagentManager({ runner });
+  await manager.enqueue(requests(1), profiles, defaults);
+  const child = runner.sessions[0]!;
+  let acknowledge!: () => void;
+  child.abort = () => new Promise<void>((resolve) => { acknowledge = resolve; });
+  await manager.send("job-1", "follow-up");
+  child.emit({ type: "transcript_answer", message: 1, text: "partial", timestamp: 1 });
+  const cancelling = manager.cancel("job-1");
+  let promoted = false;
+  const unsubscribe = manager.subscribeTranscript("job-1", () => {
+    const entries = manager.getTranscript("job-1")?.entries ?? [];
+    if (!promoted && entries.some((e) => e.type === "answer" && e.interruption === "cancelled")) {
+      promoted = true;
+      manager.discard("job-1");
+    }
+  });
+  child.emit({ type: "settled", result: sendResult });
+  acknowledge();
+  const outcome = await cancelling;
+  unsubscribe();
+  assert.equal(promoted, true);
+  assert.deepEqual([outcome.generation.number, outcome.generation.state, outcome.generation.resultState], [1, "cancelled", "ready"]);
+  assert.equal(manager.get("job-1")!.generation.number, 2);
+});
+
+test("transcript timestamp clock failure does not prevent help dispatch", async () => {
+  let failClock = false;
+  const runner = new ControlledSessionRunner();
+  const manager = new SubagentManager({ runner, now: () => {
+    if (failClock) { failClock = false; throw new Error("transcript clock failed"); }
+    return 100;
+  } });
+  await manager.enqueue(requests(1), profiles, defaults);
+  const child = runner.sessions[0]!;
+  child.emit({ type: "report", reportId: "help", kind: "help_request", message: "question", timestamp: 1 });
+  child.emit({ type: "settled", result: sendResult });
+  let armed = false;
+  const unsubscribe = manager.subscribe((sessions) => {
+    if (!armed && sessions[0]?.generation.state === "running") { armed = true; failClock = true; }
+  });
+  const outcome = await manager.send("job-1", "reply");
+  await flush(); unsubscribe();
+  assert.equal(outcome.disposition, "help_reply_sent");
+  assert.deepEqual(child.prompts, ["Task 1", "reply"]);
+  assert.equal(manager.get("job-1")!.generation.state, "running");
+  assert.equal(manager.getTranscript("job-1")!.entries.find((e) => e.type === "parent" && e.label === "Help reply")!.timestamp, 100);
+  failClock = true;
+  const redirect = await manager.send("job-1", "redirect", "redirect");
+  assert.equal(redirect.disposition, "redirected");
+  assert.deepEqual(child.steers, ["redirect"]);
+  assert.equal(manager.getTranscript("job-1")!.entries.find((e) => e.type === "parent" && e.label === "Redirect")!.timestamp, 100);
+});
+
 test("bounds and isolates transcript content", async () => {
   const runner = new ControlledSessionRunner();
   const manager = new SubagentManager({ runner });

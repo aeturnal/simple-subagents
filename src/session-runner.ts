@@ -391,6 +391,7 @@ class RpcChildLifetime {
   private assistantMessage = 0;
   private assistantMessageOpen = false;
   private transcriptText = "";
+  private transcriptExhausted = false;
   private telemetryCapture?: AssistantTelemetryCapture;
   private generationCapture?: GenerationCapture;
   private activeReasoning = false;
@@ -789,6 +790,7 @@ class RpcChildLifetime {
         if (this.assistantMessageOpen) {
           this.assistantMessage += 1;
           this.transcriptText = "";
+          this.transcriptExhausted = false;
           Object.assign(capture, { text: "", originalBytes: 0, exhausted: false, previewPublished: false });
         }
         this.assistantMessageOpen = true;
@@ -826,7 +828,11 @@ class RpcChildLifetime {
         capture.exhausted = captured.truncation !== undefined;
       }
       capture.previewPublished = true;
-      this.transcriptText = truncateUtf8(this.transcriptText + deltaEvent.delta, CAPTURED_TEXT_MAX_BYTES).text;
+      if (!this.transcriptExhausted) {
+        const transcript = truncateUtf8(this.transcriptText + deltaEvent.delta, CAPTURED_TEXT_MAX_BYTES);
+        this.transcriptText = transcript.text;
+        this.transcriptExhausted = transcript.truncation !== undefined;
+      }
       this.emitOutput(capture.text, capture.originalBytes);
       if (this.transcriptText) this.emit({ type: "transcript_answer", message: this.assistantMessage, text: this.transcriptText, timestamp: this.dependencies.now() });
       return;
@@ -884,6 +890,7 @@ class RpcChildLifetime {
       this.assistantMessage += 1;
       this.assistantMessageOpen = false;
       this.transcriptText = "";
+      this.transcriptExhausted = false;
       Object.assign(capture, { text: "", originalBytes: 0, exhausted: false, previewPublished: false });
       return;
     }
@@ -907,6 +914,7 @@ class RpcChildLifetime {
     this.assistantMessage += 1;
     this.assistantMessageOpen = false;
     this.transcriptText = "";
+    this.transcriptExhausted = false;
     capture.text = "";
     capture.originalBytes = 0;
     capture.exhausted = false;
