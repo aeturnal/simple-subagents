@@ -1,4 +1,5 @@
 import { Buffer } from "node:buffer";
+import { LiveTranscript, type TranscriptSnapshot } from "./live-transcript.js";
 import { resolveLaunchOptions, type LaunchDefaults, type LaunchOptions } from "./launch-options.js";
 import { CAPTURED_TEXT_MAX_BYTES, formatCollectedResult, truncateUtf8 } from "./output.js";
 import { prepareJobDetailFacts, type JobDetailFacts } from "./job-detail-facts.js";
@@ -171,6 +172,7 @@ interface InternalSession {
   helpSelection?: SendSelection;
   sendSelections?: Set<SendSelection>;
   work: GenerationWork;
+  transcript: LiveTranscript;
   cancellation?: CancellationAttempt;
   closePromise?: Promise<SubagentSessionSnapshot>;
   resolveClose?: (session: SubagentSessionSnapshot) => void;
@@ -345,6 +347,7 @@ export class SubagentManager {
         launchOptions: structuredClone(launchOptions),
         childPotentiallyLive: true,
         work: new GenerationWork(createdAt),
+        transcript: new LiveTranscript(),
         sessionFailureEmitted: false,
       };
       this.sessions.set(session.id, entry);
@@ -371,6 +374,14 @@ export class SubagentManager {
   get(id: string): SubagentSessionSnapshot | undefined {
     const entry = this.sessions.get(id);
     return entry ? this.snapshot(entry) : undefined;
+  }
+
+  getTranscript(id: string): TranscriptSnapshot | undefined {
+    return this.sessions.get(id)?.transcript.snapshot();
+  }
+
+  subscribeTranscript(id: string, listener: () => void): () => void {
+    return this.sessions.get(id)?.transcript.subscribe(listener) ?? (() => {});
   }
 
   readInbox(id?: string, limits?: ReadInboxLimits): SubagentReport[] {
@@ -796,8 +807,11 @@ export class SubagentManager {
     }
     if (!entry.running) throw new ManagerCommandRejection({ kind: "redirect_no_child" }, `Session ${id} has no running child`);
     const selection = this.trackSend(entry);
+    const transcriptId = entry.transcript.reserve();
+    const timestamp = this.now();
     try {
       await entry.running.steer(message);
+      entry.transcript.put({ type: "parent", id: transcriptId, generation: selection.generation, timestamp, text: message, label: "Redirect" });
       return { disposition: "redirected", session: this.sendSnapshot(entry, selection) };
     } catch (error) {
       if (error instanceof SessionChannelFailureError) this.retainFatalChannelFailure(entry, error);
@@ -852,6 +866,7 @@ export class SubagentManager {
         void error.processExit.then(
           () => {
             entry.childPotentiallyLive = false;
+            entry.transcript.close();
             this.notify();
             this.requestTombstonePrune();
           },
@@ -861,6 +876,7 @@ export class SubagentManager {
         );
       } else if (!entry.running) {
         entry.childPotentiallyLive = false;
+        entry.transcript.close();
       }
       const failure = this.normalizeFailure(error, entry.launchProfile);
       entry.session.state = "failed";
@@ -922,11 +938,15 @@ export class SubagentManager {
 
     const attempt = entry.work.beginPrompt(session.request.task, startedAt);
     const { resumingHelp } = attempt;
+    const generation = entry.work.current().number;
+    const transcriptId = entry.transcript.reserve();
+    const label = resumingHelp ? "Help reply" : generation === 1 ? "Task" : "Follow-up";
     const selection = resumingHelp ? entry.helpSelection : entry.generationSelection;
     if (selection) selection.selected = true;
     try { this.notify(); } catch { /* Snapshot failure must not strand the reserved slot. */ }
     try {
       await running.prompt(attempt.message, !resumingHelp);
+      entry.transcript.put({ type: "parent", id: transcriptId, generation, timestamp: startedAt, text: attempt.message, label });
       if (!entry.channelFailed && entry.work.acceptPrompt(attempt)) {
         session.errorMessage = undefined;
         this.notify();
@@ -958,6 +978,7 @@ export class SubagentManager {
     if (state !== "running" && !(state === "cancelling" && this.acknowledgedAborts.has(attempt))) return false;
     if (!this.releaseActiveSlot(entry)) return false;
 
+    entry.transcript.interrupt(work.current().number, "failed");
     if (entry.work.rejectPrompt(attempt) === "help_restored") {
       session.errorMessage = undefined;
     } else {
@@ -971,6 +992,14 @@ export class SubagentManager {
     const { state } = work.current();
     if (entry.channelFailed || session.state !== "open" || (state !== "running" && state !== "cancelling")) return;
 
+    if (event.type === "transcript_answer") {
+      entry.transcript.answer(work.current().number, event.message, event.text, event.timestamp);
+      return;
+    }
+    if (event.type === "transcript_tool") {
+      entry.transcript.put({ type: "tool", id: entry.transcript.reserve(), generation: work.current().number, timestamp: event.timestamp, text: event.name, state: event.state });
+      return;
+    }
     if (event.type === "report") {
       this.addReport(entry, event);
       return;
@@ -994,6 +1023,7 @@ export class SubagentManager {
     if (work.settledAnsweredHelp() && state === "running") session.errorMessage = undefined;
 
     const helpReport = work.settle(event.result, () => this.now());
+    if (work.current().state === "cancelled") entry.transcript.interrupt(work.current().number, "cancelled");
     if (helpReport) this.emitEvent({ type: "help_waiting", report: helpReport });
     else this.captureCancelledSettlement(entry);
     this.pump();
@@ -1002,6 +1032,7 @@ export class SubagentManager {
 
   private handleClosed(entry: InternalSession, exit: SessionExit): void {
     entry.childPotentiallyLive = false;
+    entry.transcript.close();
     if (entry.session.state === "failed" && !exit.expected) {
       this.releaseActiveSlot(entry);
       this.pump();
@@ -1129,6 +1160,7 @@ export class SubagentManager {
 
     entry.work.finishClose(() => this.now());
     entry.session.state = "closed";
+    entry.transcript.close();
     this.releaseActiveSlot(entry);
     this.captureCancelledSettlement(entry);
     const closed = this.snapshot(entry);
@@ -1371,6 +1403,7 @@ export class SubagentManager {
     }
     entry.session.reports.push(report);
     entry.session.reportBytes += recordBytes;
+    entry.transcript.put({ type: "report", id: entry.transcript.reserve(), generation: report.generation, timestamp: report.timestamp, text: report.message, label: report.kind === "progress" ? "Progress" : "Help request" });
     this.emitEvent({ type: "report_added", report });
     this.notify();
   }

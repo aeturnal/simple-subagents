@@ -319,6 +319,105 @@ const flush = (): Promise<void> => new Promise((resolve) => setImmediate(resolve
 
 const sendResult = { output: "done", stderr: "", usage: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, cost: 0, turns: 1 }, malformedEventCount: 0 };
 
+test("records acknowledged parent inputs before early child output", async () => {
+  const child = new ControlledSession();
+  let accept!: () => void;
+  child.prompt = () => new Promise<void>((resolve) => { accept = resolve; });
+  const manager = new SubagentManager({ runner: { open: async () => child } });
+  await manager.enqueue(requests(1), profiles, defaults);
+  child.emit({ type: "transcript_answer", message: 1, text: "early", timestamp: 2 });
+  assert.deepEqual(manager.getTranscript("job-1")!.entries.map((e) => e.text), ["early"]);
+  accept(); await flush();
+  assert.deepEqual(manager.getTranscript("job-1")!.entries.map((e) => e.text), ["Task 1", "early"]);
+  let reject!: (error: Error) => void;
+  child.steer = () => new Promise<void>((_resolve, rejectPromise) => { reject = rejectPromise; });
+  const redirect = manager.send("job-1", "rejected", "redirect");
+  child.emit({ type: "transcript_answer", message: 1, text: "early updated", timestamp: 3 });
+  reject(new Error("no")); await assert.rejects(redirect);
+  assert.deepEqual(manager.getTranscript("job-1")!.entries.map((e) => e.text), ["Task 1", "early updated"]);
+  let acceptSteer!: () => void;
+  child.steer = () => new Promise<void>((resolve) => { acceptSteer = resolve; });
+  const accepted = manager.send("job-1", "accepted redirect", "redirect");
+  child.emit({ type: "transcript_tool", name: "read", state: "started", timestamp: 4 });
+  child.emit({ type: "settled", result: sendResult });
+  acceptSteer(); await accepted;
+  const entries = manager.getTranscript("job-1")!.entries;
+  assert.deepEqual(entries.map((e) => e.text), ["Task 1", "early updated", "accepted redirect", "read"]);
+  assert.equal(entries[2]!.generation, 1);
+});
+
+test("retains transcript across generations and help runs", async () => {
+  const runner = new ControlledSessionRunner();
+  const manager = new SubagentManager({ runner });
+  await manager.enqueue(requests(1), profiles, defaults);
+  const child = runner.sessions[0]!;
+  await manager.send("job-1", "next task");
+  assert.ok(!manager.getTranscript("job-1")!.entries.some((e) => e.text === "next task"));
+  child.emit({ type: "report", reportId: "h", kind: "help_request", message: "question", timestamp: 1 });
+  child.emit({ type: "settled", result: sendResult });
+  manager.readInbox("job-1");
+  await manager.send("job-1", "help answer"); await flush();
+  child.emit({ type: "settled", result: sendResult });
+  manager.collect("job-1"); await flush();
+  const entries = manager.getTranscript("job-1")!.entries;
+  assert.ok(entries.some((e) => e.type === "report" && e.text === "question"));
+  assert.ok(entries.some((e) => e.type === "parent" && e.label === "Help reply" && e.generation === 1));
+  assert.ok(entries.some((e) => e.type === "parent" && e.text === "next task" && e.generation === 2));
+  child.emit({ type: "settled", result: sendResult }); manager.discard("job-1");
+  assert.ok(manager.getTranscript("job-1")!.entries.some((e) => e.text === "question"));
+});
+
+test("marks interrupted answers and clears on close", async () => {
+  const runner = new ControlledSessionRunner();
+  const manager = new SubagentManager({ runner });
+  await manager.enqueue(requests(1), profiles, defaults);
+  const child = runner.sessions[0]!;
+  let changes = 0; manager.subscribeTranscript("job-1", () => { changes++; });
+  child.emit({ type: "transcript_answer", message: 1, text: "partial", timestamp: 1 });
+  await manager.cancel("job-1");
+  child.emit({ type: "settled", result: sendResult });
+  assert.ok(manager.getTranscript("job-1")!.entries.some((e) => e.type === "answer" && e.interruption === "cancelled"));
+  manager.discard("job-1");
+  child.prompt = async () => { throw new Error("rejected"); };
+  await manager.send("job-1", "next");
+  child.emit({ type: "transcript_answer", message: 2, text: "failed partial", timestamp: 2 });
+  await flush();
+  assert.ok(manager.getTranscript("job-1")!.entries.some((e) => e.type === "answer" && e.interruption === "failed"));
+  let acceptLate!: () => void;
+  child.prompt = () => new Promise<void>((resolve) => { acceptLate = resolve; });
+  await manager.send("job-1", "late acknowledgement");
+  await manager.close("job-1");
+  acceptLate(); await flush();
+  assert.equal(manager.getTranscript("job-1"), undefined);
+  child.emit({ type: "transcript_answer", message: 3, text: "late", timestamp: 3 });
+  assert.equal(manager.getTranscript("job-1"), undefined);
+  assert.ok(changes >= 4);
+});
+
+test("bounds and isolates transcript content", async () => {
+  const runner = new ControlledSessionRunner();
+  const manager = new SubagentManager({ runner });
+  await manager.enqueue(requests(1), profiles, defaults);
+  const child = runner.sessions[0]!;
+  let ordinary = 0; manager.subscribe(() => { ordinary++; });
+  const before = ordinary;
+  child.emit({ type: "transcript_answer", message: -1, text: "😀".repeat(5000), timestamp: 0 });
+  assert.ok(Buffer.byteLength(manager.getTranscript("job-1")!.entries.at(-1)!.text) <= 16 * 1024);
+  const detached = manager.getTranscript("job-1")!;
+  detached.entries.at(-1)!.text = "mutated";
+  assert.notEqual(manager.getTranscript("job-1")!.entries.at(-1)!.text, "mutated");
+  for (let i = 0; i < 140; i++) child.emit({ type: "transcript_answer", message: i, text: `ONLY_TRANSCRIPT\u001b[2J${"😀".repeat(300)}`, timestamp: i });
+  const transcript = manager.getTranscript("job-1")!;
+  assert.equal(ordinary, before);
+  assert.ok(transcript.omitted && transcript.entries.length <= 128);
+  assert.ok(transcript.entries.reduce((n, e) => n + Buffer.byteLength(e.text), 0) <= 50 * 1024);
+  for (const e of transcript.entries) {
+    assert.equal(Buffer.from(e.text).toString(), e.text);
+    assert.doesNotMatch(e.text, /[\u0000-\u0008\u000b-\u001f\u007f-\u009f]/u);
+  }
+  assert.doesNotMatch(JSON.stringify(manager.list()), /ONLY_TRANSCRIPT/u);
+});
+
 test("send outcomes distinguish follow-up barriers, allocation and selection", async () => {
   const runner = new ControlledSessionRunner();
   const manager = new SubagentManager({ runner });
