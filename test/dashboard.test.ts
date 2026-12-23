@@ -6,6 +6,7 @@ import { registerSubagentsUi, SubagentsDashboard } from "../src/dashboard.ts";
 import { SubagentManager, type SubagentGenerationSnapshot, type SubagentSessionSnapshot } from "../src/subagent-manager.js";
 import type { AgentProfile, SessionState, WorkState } from "../src/types.js";
 import { ControlledSessionRunner } from "./helpers/controlled-session.ts";
+import { LiveTranscript } from "../src/live-transcript.ts";
 
 const theme = {
   fg: (color: string, value: string) => `\u001B[${color === "error" ? 31 : 36}m${value}\u001B[0m`,
@@ -58,6 +59,9 @@ class FakeManager {
   readonly listeners = new Set<(sessions: readonly SubagentSessionSnapshot[]) => void>();
   readonly capturedListeners: Array<(sessions: readonly SubagentSessionSnapshot[]) => void> = [];
   readonly calls: string[] = [];
+  readonly transcripts = new Map<string, LiveTranscript>();
+  getTranscript(id: string) { return this.transcripts.get(id)?.snapshot(); }
+  subscribeTranscript(id: string, listener: () => void) { return this.transcripts.get(id)?.subscribe(listener) ?? (() => {}); }
   lifecycleEvents: string[] | undefined;
   listCalls = 0;
   unsubscribeCalls = 0;
@@ -168,6 +172,101 @@ const assertBounded = (view: SubagentsDashboard, rows: number, widths = [24, 60,
     for (const line of lines) assert.ok(visibleWidth(line) <= width, `${visibleWidth(line)} > ${width}: ${line}`);
   }
 };
+
+test("opens transcript follows output and returns to the prior mode", () => {
+  const manager = new FakeManager([session("job-1", "open", "running")]);
+  const transcript = new LiveTranscript();
+  manager.transcripts.set("job-1", transcript);
+  const view = dashboard(manager);
+  view.handleInput?.("\r");
+  view.handleInput?.("t");
+  assert.match(render(view), /Following live/u);
+  assert.match(render(view), /No transcript entries yet/u);
+  transcript.put({ type: "parent", id: transcript.reserve(), generation: 2, timestamp: 0, text: "A task", label: "Follow-up" });
+  transcript.answer(2, 1, "Live answer", 1);
+  assert.match(render(view), /Generation 2/u);
+  assert.match(render(view), /Live answer/u);
+  transcript.interrupt(2, "failed", 0);
+  assert.match(render(view), /Interrupted — failed/u);
+  view.handleInput?.("\x1b");
+  assert.match(render(view), /Session: open/u);
+  view.dispose();
+});
+
+test("keeps a paused entry anchored through streaming and resize", () => {
+  const pi = new FakePi(); pi.ui.rows = 6;
+  const manager = new FakeManager([session("job-1", "open", "running")]);
+  const transcript = new LiveTranscript(); manager.transcripts.set("job-1", transcript);
+  for (let i = 0; i < 10; i++) transcript.put({ type: "report", id: transcript.reserve(), generation: 1, timestamp: i, text: `entry-${i} ${"界".repeat(18)}`, label: "Progress" });
+  const view = dashboard(manager, pi);
+  view.handleInput?.("t"); view.handleInput?.("\x1b[H");
+  assert.match(render(view, 24), /Paused/u);
+  assert.match(render(view, 24), /entry-0/u);
+  transcript.answer(1, 1, "new answer", 11);
+  assert.match(render(view, 30), /entry-0/u);
+  assertBounded(view, pi.ui.rows, [12, 24, 30]);
+  view.handleInput?.("\x1b[F");
+  assert.match(render(view, 30), /Following live/u);
+  assert.match(render(view, 30), /new answer/u);
+  view.dispose();
+});
+
+test("transcript close reconciles selection and unsubscribes", () => {
+  const pi = new FakePi();
+  const manager = new FakeManager([session("job-1", "open", "running"), session("job-2", "open", "running")]);
+  const transcript = new LiveTranscript(); manager.transcripts.set("job-1", transcript);
+  const view = dashboard(manager, pi);
+  view.handleInput?.("t");
+  transcript.close();
+  assert.deepEqual(pi.ui.notifications, [["Subagent transcript is no longer available.", "error"]]);
+  assert.match(render(view), /> job-1/u);
+  view.handleInput?.("\x1b[B");
+  assert.match(render(view), /> job-2/u);
+  const requests = pi.ui.renderRequests;
+  transcript.notifyRemoval();
+  assert.equal(pi.ui.renderRequests, requests);
+  view.dispose();
+});
+
+test("real manager streams transcript updates and closes the selected view", async () => {
+  const runner = new ControlledSessionRunner();
+  const manager = new SubagentManager({ runner, now: () => 10_000 });
+  const profile: AgentProfile = { name: "reviewer", description: "Reviews", systemPrompt: "Private", source: "user" };
+  await manager.enqueue([{ task: "Visible task", agent: "reviewer", writeAccess: false }], new Map([["reviewer", profile]]), { cwd: "/workspace", parentModel: undefined, thinkingLevel: undefined });
+  const pi = new FakePi();
+  const cleanup = registerSubagentsUi(pi as never, manager);
+  const opening = pi.commands.get("subagents")!("", context(pi));
+  const view = pi.ui.component!;
+  view.handleInput?.("t");
+  runner.sessions[0]!.emit({ type: "transcript_answer", message: 1, text: "Visible stream", timestamp: 10_001 });
+  assert.match(render(view), /Visible stream/u);
+  await manager.close("job-1");
+  assert.deepEqual(pi.ui.notifications, [["Subagent transcript is no longer available.", "error"]]);
+  assert.doesNotMatch(render(view), /t transcript/u);
+  view.handleInput?.("\x1b");
+  await opening;
+  cleanup(); await manager.shutdown();
+});
+
+test("transcript shows eviction and ignores updates after exit or disposal", () => {
+  const pi = new FakePi(); pi.ui.rows = 12;
+  const manager = new FakeManager([session("job-1", "open", "running"), session("job-2", "closed", "cancelled")]);
+  const transcript = new LiveTranscript(); manager.transcripts.set("job-1", transcript);
+  for (let i = 0; i < 130; i++) transcript.put({ type: "report", id: transcript.reserve(), generation: 1, timestamp: i, text: `message ${i}`, label: "Progress" });
+  const view = dashboard(manager, pi);
+  view.handleInput?.("t"); view.handleInput?.("\x1b[H");
+  assert.match(render(view), /Earlier transcript entries omitted/u);
+  view.handleInput?.("\x1b");
+  const requests = pi.ui.renderRequests;
+  transcript.answer(1, 1, "late", 1);
+  assert.equal(pi.ui.renderRequests, requests);
+  view.handleInput?.("\x1b[B");
+  assert.doesNotMatch(render(view), /t transcript/u);
+  view.handleInput?.("t");
+  assert.match(render(view), /> job-2/u);
+  view.dispose(); transcript.close();
+  assert.equal(pi.ui.renderRequests, requests + 1);
+});
 
 test("lists active, waiting, attention, and idle open sessions with persistent state facts", (t) => {
   const pi = new FakePi();

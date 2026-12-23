@@ -10,8 +10,8 @@ type DashboardTheme = {
   bold(text: string): string;
 };
 
-type DashboardMode = "list" | "compact" | "full";
-type ReturnMode = Exclude<DashboardMode, "full">;
+type DashboardMode = "list" | "compact" | "full" | "transcript";
+type ReturnMode = "list" | "compact";
 type SessionRecord = {
   kind: "session";
   id: string;
@@ -65,6 +65,13 @@ export class SubagentsDashboard implements Component {
   private listOffset = 0;
   private fullReturnMode: ReturnMode = "list";
   private fullOffset = 0;
+  private transcriptId: string | undefined;
+  private transcriptReturnMode: ReturnMode = "list";
+  private unsubscribeTranscript: (() => void) | undefined;
+  private following = true;
+  private transcriptOffset = 0;
+  private anchor: { id: number; line: number } | undefined;
+  private transcriptLines: Array<{ id: number; line: number; text: string }> = [];
   private cachedWidth: number | undefined;
   private cachedRows: number | undefined;
   private cachedLines: string[] | undefined;
@@ -91,6 +98,9 @@ export class SubagentsDashboard implements Component {
     const visible = this.visibleSessions();
     const preservedIndex = selectedId === undefined ? -1 : visible.findIndex((session) => session.id === selectedId);
     this.selected = preservedIndex >= 0 ? preservedIndex : Math.min(priorIndex, Math.max(0, visible.length - 1));
+    if (this.mode === "transcript" && (preservedIndex < 0 || !this.options.manager.getTranscript(this.transcriptId!))) {
+      this.closeTranscript(true);
+    }
     if (this.mode === "full" && preservedIndex < 0) {
       this.mode = "list";
       this.fullOffset = 0;
@@ -100,6 +110,10 @@ export class SubagentsDashboard implements Component {
 
   handleInput(data: string): void {
     if (this.disposed) return;
+    if (this.mode === "transcript") {
+      this.handleTranscriptInput(data);
+      return;
+    }
     if (this.mode === "full") {
       this.handleFullInput(data);
       return;
@@ -114,6 +128,18 @@ export class SubagentsDashboard implements Component {
     if (matchesKey(data, Key.up) && this.selected > 0) this.selected -= 1;
     else if (matchesKey(data, Key.down) && this.selected < sessions.length - 1) this.selected += 1;
     else if (matchesKey(data, Key.enter) && sessions[this.selected]) this.mode = this.mode === "list" ? "compact" : "list";
+    else if (matchesKey(data, "t") && sessions[this.selected] && this.options.manager.getTranscript(sessions[this.selected]!.id)) {
+      this.transcriptId = sessions[this.selected]!.id;
+      this.transcriptReturnMode = this.mode;
+      this.mode = "transcript";
+      this.following = true;
+      const id = this.transcriptId;
+      this.unsubscribeTranscript = this.options.manager.subscribeTranscript(id, () => {
+        if (this.disposed || this.mode !== "transcript" || this.transcriptId !== id) return;
+        if (!this.options.manager.getTranscript(id)) this.closeTranscript(true);
+        this.changed();
+      });
+    }
     else if (matchesKey(data, "v") && sessions[this.selected]) {
       this.fullReturnMode = this.mode;
       this.mode = "full";
@@ -140,6 +166,11 @@ export class SubagentsDashboard implements Component {
     const records = this.records();
     const sessions = records.filter((record): record is SessionRecord => record.kind === "session");
     this.selected = Math.min(this.selected, Math.max(0, sessions.length - 1));
+    if (this.mode === "transcript") {
+      const snapshot = this.options.manager.getTranscript(this.transcriptId!);
+      if (snapshot) return this.cache(safeWidth, rows, this.transcriptFrame(snapshot, safeWidth, rows));
+      this.closeTranscript(true);
+    }
     if (this.mode === "full") {
       const selected = sessions[this.selected];
       if (selected) return this.cache(safeWidth, rows, this.fullFrame(selected, safeWidth, rows));
@@ -155,7 +186,7 @@ export class SubagentsDashboard implements Component {
     const body = this.mode === "compact"
       ? this.compactBody(selected, safeWidth, bodyRows)
       : this.listBody(records, selected?.id, safeWidth, bodyRows);
-    const actions = ["↑↓ select", "enter inspect", "v full", selected && canCancel(selected.session) ? "c cancel" : undefined, "esc close"]
+    const actions = ["↑↓ select", "enter inspect", "v full", selected && this.options.manager.getTranscript(selected.id) ? "t transcript" : undefined, selected && canCancel(selected.session) ? "c cancel" : undefined, "esc close"]
       .filter((action): action is string => action !== undefined)
       .join(" · ");
     return this.cache(safeWidth, rows, [title, ...body.map(line), line(actions)]);
@@ -171,6 +202,79 @@ export class SubagentsDashboard implements Component {
   dispose(): void {
     if (this.disposed) return;
     this.disposed = true;
+    this.unsubscribeTranscript?.();
+    this.unsubscribeTranscript = undefined;
+  }
+
+  private closeTranscript(notify: boolean): void {
+    this.unsubscribeTranscript?.();
+    this.unsubscribeTranscript = undefined;
+    this.transcriptId = undefined;
+    this.anchor = undefined;
+    this.transcriptLines = [];
+    this.mode = this.transcriptReturnMode;
+    if (notify && !this.disposed) this.options.notify("Subagent transcript is no longer available.");
+  }
+
+  private handleTranscriptInput(data: string): void {
+    if (matchesKey(data, Key.escape)) {
+      this.closeTranscript(false);
+    } else if (matchesKey(data, Key.end)) {
+      this.following = true;
+      this.anchor = undefined;
+    } else {
+      const page = Math.max(1, this.options.terminalRows() - 2);
+      let offset = this.transcriptOffset;
+      if (matchesKey(data, Key.up)) offset -= 1;
+      else if (matchesKey(data, Key.down)) offset += 1;
+      else if (matchesKey(data, Key.pageUp)) offset -= page;
+      else if (matchesKey(data, Key.pageDown)) offset += page;
+      else if (matchesKey(data, Key.home)) offset = 0;
+      else return;
+      this.following = false;
+      this.transcriptOffset = Math.max(0, Math.min(offset, Math.max(0, this.transcriptLines.length - 1)));
+      const line = this.transcriptLines[this.transcriptOffset];
+      this.anchor = line ? { id: line.id, line: line.line } : undefined;
+    }
+    this.changed();
+  }
+
+  private transcriptFrame(snapshot: NonNullable<ReturnType<SubagentManager["getTranscript"]>>, width: number, rows: number): string[] {
+    if (rows === 0) return [];
+    const title = truncateToWidth(this.options.theme.bold(`${this.following ? "Following live" : "Paused"} · ${this.transcriptId} · Transcript`), width);
+    if (rows === 1) return [title];
+    const lines: Array<{ id: number; line: number; text: string }> = [];
+    const add = (id: number, text: string): void => {
+      const wrapped = text.split("\n").flatMap((part) => wrapTextWithAnsi(part, Math.max(1, width)));
+      let line = lines.at(-1)?.id === id ? lines.at(-1)!.line + 1 : 0;
+      for (const text of wrapped) lines.push({ id, line: line++, text });
+    };
+    if (snapshot.omitted) add(-1, "Earlier transcript entries omitted");
+    if (!snapshot.entries.length) add(-2, "No transcript entries yet");
+    let generation: number | undefined;
+    for (const entry of snapshot.entries) {
+      if (generation !== entry.generation) { generation = entry.generation; add(entry.id, `Generation ${generation}`); }
+      const label = entry.type === "parent" ? `Parent · ${entry.label}` : entry.type === "report" ? `Subagent · ${entry.label}` : entry.type === "tool" ? `Tool · ${entry.text} · ${entry.state}` : "Subagent · Answer";
+      add(entry.id, label);
+      if (entry.type !== "tool") add(entry.id, entry.text);
+      if (entry.type === "answer" && entry.interruption) add(entry.id, `Interrupted — ${entry.interruption}`);
+    }
+    const bodyRows = Math.max(0, rows - 2);
+    const maxOffset = Math.max(0, lines.length - bodyRows);
+    if (this.following) this.transcriptOffset = maxOffset;
+    else if (this.anchor) {
+      const index = lines.findIndex((line) => line.id === this.anchor!.id && line.line === this.anchor!.line);
+      const same = lines.findIndex((line) => line.id === this.anchor!.id);
+      this.transcriptOffset = index >= 0 ? index : same >= 0 ? same : 0;
+    }
+    this.transcriptOffset = Math.min(this.transcriptOffset, maxOffset);
+    if (!this.following) {
+      const line = lines[this.transcriptOffset];
+      this.anchor = line ? { id: line.id, line: line.line } : undefined;
+    }
+    this.transcriptLines = lines;
+    const footer = width < 45 ? "End live · Esc back" : "End live · Esc back · ↑↓ scroll · PgUp/PgDn page · Home start";
+    return [title, ...lines.slice(this.transcriptOffset, this.transcriptOffset + bodyRows).map((line) => truncateToWidth(line.text, width)), truncateToWidth(footer, width)];
   }
 
   private cache(width: number, rows: number, lines: string[]): string[] {
