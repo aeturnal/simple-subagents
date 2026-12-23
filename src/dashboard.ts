@@ -1,5 +1,5 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
-import { Key, matchesKey, truncateToWidth, type Component, visibleWidth, wrapTextWithAnsi } from "@earendil-works/pi-tui";
+import { Key, matchesKey, truncateToWidth, type Component, type OverlayHandle, visibleWidth, wrapTextWithAnsi } from "@earendil-works/pi-tui";
 import { boundedPreview, projectJobStatus, type JobStatus } from "./job-status.js";
 import { LiveSubagentsWidget } from "./live-widget.js";
 import { SubagentManager, type SubagentSessionSnapshot } from "./subagent-manager.js";
@@ -472,40 +472,49 @@ export function registerSubagentsUi(pi: ExtensionAPI, manager: SubagentManager):
         return;
       }
       activeDashboard?.close();
+      const widgetKey = "simple-subagents-dashboard";
       let unsubscribe: (() => void) | undefined;
       let component: SubagentsDashboard | undefined;
-      let doneCustom: (() => void) | undefined;
-      let closed = false;
+      let overlay: OverlayHandle | undefined;
+      let done: (() => void) | undefined;
+      const isOpen = () => activeDashboard === opening;
+      const dispose = (): void => {
+        if (!isOpen()) return;
+        activeDashboard = undefined;
+        component?.dispose();
+        unsubscribe?.();
+        overlay?.hide();
+        done?.();
+      };
       const opening = {
         close: (): void => {
-          if (closed) return;
-          closed = true;
-          component?.dispose();
-          unsubscribe?.();
-          unsubscribe = undefined;
-          if (activeDashboard === opening) activeDashboard = undefined;
-          doneCustom?.();
+          if (!isOpen()) return;
+          dispose();
+          ctx.ui.setWidget(widgetKey, undefined);
         },
       };
       activeDashboard = opening;
       try {
-        // Inline custom components leave Pi's footer and widgets below the dashboard.
-        await ctx.ui.custom<void>((tui, theme, _keybindings, done) => {
-          doneCustom = done;
-          component = new SubagentsDashboard({
-            sessions: manager.list(),
-            manager,
-            theme,
-            terminalRows: () => tui.terminal.rows,
-            requestRender: () => { if (!closed) tui.requestRender(); },
-            notify: (message) => { if (!closed) ctx.ui.notify(message, "error"); },
-            close: opening.close,
-          });
-          unsubscribe = manager.subscribe((sessions) => {
-            if (!closed) component?.setSessions(sessions);
-          });
-          return component;
-        }, { overlay: true, overlayOptions: { anchor: "bottom-left", width: "100%", maxHeight: "100%" } });
+        await new Promise<void>((resolve) => {
+          done = resolve;
+          // Pi 0.82.1's custom overlay done() pops the stack. Mount via a zero-row widget and own the exact handle.
+          ctx.ui.setWidget(widgetKey, (tui, theme) => {
+            component = new SubagentsDashboard({
+              sessions: manager.list(),
+              manager,
+              theme,
+              terminalRows: () => tui.terminal.rows,
+              requestRender: () => { if (isOpen()) tui.requestRender(); },
+              notify: (message) => { if (isOpen()) ctx.ui.notify(message, "error"); },
+              close: opening.close,
+            });
+            unsubscribe = manager.subscribe((sessions) => {
+              if (isOpen()) component?.setSessions(sessions);
+            });
+            overlay = tui.showOverlay(component, { anchor: "bottom-left", width: "100%", maxHeight: "100%" });
+            return { render: () => [], invalidate() {}, dispose };
+          }, { placement: "belowEditor" });
+        });
       } finally {
         opening.close();
       }

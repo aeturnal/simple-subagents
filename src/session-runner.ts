@@ -815,8 +815,14 @@ class RpcChildLifetime {
       return;
     }
 
+    const message = asRecord(event.message);
+    // An assistant message proves Pi is past the explicit prompt, even if its expanded records exceeded the wire cap.
+    if (this.promptUser && message?.role === "assistant"
+      && (event.type === "message_start" || event.type === "message_update" || event.type === "message_end")) {
+      this.promptUser.started = true;
+    }
+
     if (event.type === "message_start") {
-      const message = asRecord(event.message);
       if (message?.role === "user") this.observeUserMessage(message);
       if (message?.role === "assistant") {
         if (this.assistantMessageOpen) {
@@ -899,11 +905,8 @@ class RpcChildLifetime {
       return;
     }
 
-    if (event.type !== "message_end") return;
-    const message = event.message;
-    if (message === null || typeof message !== "object" || Array.isArray(message)) return;
-    const assistant = message as Record<string, unknown>;
-    if (assistant.role !== "assistant") return;
+    if (event.type !== "message_end" || message?.role !== "assistant") return;
+    const assistant = message;
     this.activeReasoning = false;
     this.emitTelemetry(assistant);
     if (this.released) return;

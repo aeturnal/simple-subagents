@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { TUI, type OverlayOptions, visibleWidth } from "@earendil-works/pi-tui";
+import { initTheme, InteractiveMode, type ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { Container, TUI, visibleWidth } from "@earendil-works/pi-tui";
 import { createSimpleSubagentsExtension } from "../src/index.js";
 import { registerSubagentsUi, SubagentsDashboard } from "../src/dashboard.ts";
 import { SubagentManager, type SubagentGenerationSnapshot, type SubagentSessionSnapshot } from "../src/subagent-manager.js";
@@ -99,12 +100,30 @@ class FakeUi {
   readonly widgets: Array<unknown> = [];
   readonly notifications: Array<[string, string | undefined]> = [];
   rows = 24;
-  component: SubagentsDashboard | undefined;
   lifecycleEvents: string[] | undefined;
   doneCalls = 0;
   renderRequests = 0;
+  readonly tui: TUI;
   widgetFactory: ((tui: any, activeTheme: typeof theme) => { render(width: number): string[] }) | undefined;
-  setWidget(_key: string, content: unknown): void {
+  private dashboardMount?: { dispose(): void };
+
+  constructor() {
+    const ui = this;
+    this.tui = new TUI({ get rows() { return ui.rows; }, columns: 120, hideCursor() {} } as never);
+    this.tui.requestRender = () => { this.renderRequests += 1; };
+  }
+
+  get component(): SubagentsDashboard | undefined {
+    const { focusedComponent } = this.tui as unknown as { focusedComponent: unknown };
+    return focusedComponent instanceof SubagentsDashboard ? focusedComponent : undefined;
+  }
+
+  setWidget(key: string, content: unknown): void {
+    if (key !== "simple-subagents") {
+      this.dashboardMount?.dispose();
+      this.dashboardMount = typeof content === "function" ? content(this.tui, theme) : undefined;
+      return;
+    }
     this.widgets.push(content);
     if (typeof content === "function") this.widgetFactory = content as typeof this.widgetFactory;
     if (content === undefined) {
@@ -113,23 +132,6 @@ class FakeUi {
     }
   }
   notify(message: string, level?: "info" | "warning" | "error"): void { this.notifications.push([message, level]); }
-  customOptions?: { overlay?: boolean; overlayOptions?: OverlayOptions };
-  onDone?: () => void;
-  custom(factory: (tui: { requestRender(): void; terminal: { readonly rows: number } }, theme: unknown, keybindings: unknown, done: () => void) => SubagentsDashboard, options?: FakeUi["customOptions"]): Promise<void> {
-    this.customOptions = options;
-    return new Promise((resolve) => {
-      const thisOwner = this;
-      this.component = factory({
-        requestRender: () => { this.renderRequests += 1; },
-        terminal: { get rows() { return thisOwner.rows; } },
-      }, theme, {}, () => {
-        this.lifecycleEvents?.push("done");
-        this.doneCalls += 1;
-        this.onDone?.();
-        resolve();
-      });
-    });
-  }
 }
 
 class FakePi {
@@ -197,6 +199,57 @@ test("opens transcript follows output and returns to the prior mode", () => {
   view.dispose();
 });
 
+test("Escape removes only the dashboard underneath a noncapturing overlay and restores editor focus", async () => {
+  initTheme("dark");
+  const pi = new FakePi();
+  const manager = new FakeManager();
+  const tui = new TUI({ rows: 10, columns: 80, hideCursor() {} } as never);
+  tui.requestRender = () => {};
+  const editorInput: string[] = [];
+  const editor = {
+    render: () => ["Pi editor"], invalidate() {}, getText: () => "", setText() {},
+    handleInput: (data: string) => { editorInput.push(data); },
+  };
+  const editorContainer = new Container();
+  const widgetContainerAbove = new Container();
+  const widgetContainerBelow = new Container();
+  editorContainer.addChild(editor);
+  tui.addChild(widgetContainerAbove);
+  tui.addChild(editorContainer);
+  tui.addChild(widgetContainerBelow);
+  tui.setFocus(editor);
+  // Exercise Pi's real mounting methods without constructing a session or starting the terminal.
+  const host = Object.assign(Object.create(InteractiveMode.prototype), {
+    ui: tui, editor, editorContainer, widgetContainerAbove, widgetContainerBelow,
+    extensionWidgetsAbove: new Map(), extensionWidgetsBelow: new Map(), extensionOverlays: new Map(),
+  }) as { showExtensionCustom: ExtensionContext["ui"]["custom"]; setExtensionWidget: ExtensionContext["ui"]["setWidget"] };
+  const ui = { custom: host.showExtensionCustom.bind(host), setWidget: host.setExtensionWidget.bind(host) };
+  const cleanup = registerSubagentsUi(pi as never, manager as never);
+  const opening = pi.commands.get("subagents")!("", { ...context(pi), ui });
+  const driver = tui as unknown as {
+    compositeOverlays(lines: string[], width: number, rows: number): string[];
+    handleInput(data: string): void;
+  };
+  const screen = () => plain(driver.compositeOverlays(tui.render(80), 80, 10).join("\n"));
+  await Promise.resolve(); // Pi 0.82.1 mounts custom overlays in a microtask.
+  const banner = tui.showOverlay({ render: () => ["Unrelated banner"], invalidate() {} }, { nonCapturing: true, anchor: "top-right", width: 20 });
+  try {
+    assert.match(screen(), /Subagents/u);
+    assert.match(screen(), /Unrelated banner/u);
+    driver.handleInput("\x1b");
+    assert.deepEqual(editorInput, [], "Escape went to the dashboard");
+    assert.doesNotMatch(screen(), /Subagents/u);
+    assert.match(screen(), /Unrelated banner/u);
+    driver.handleInput("x");
+    assert.deepEqual(editorInput, ["x"], "editor regained keyboard focus");
+    assert.equal(manager.listeners.size, 0);
+  } finally {
+    cleanup();
+    banner.hide();
+    await opening;
+  }
+});
+
 test("Pi's visible viewport keeps the transcript title and navigation above host chrome", async () => {
   const pi = new FakePi();
   pi.ui.rows = 6;
@@ -204,19 +257,14 @@ test("Pi's visible viewport keeps the transcript title and navigation above host
   const transcript = new LiveTranscript();
   manager.transcripts.set("job-1", transcript);
   transcript.answer(1, 1, Array.from({ length: 20 }, (_, i) => `row-${i}`).join("\n"), 1);
-  const cleanup = registerSubagentsUi(pi as never, manager as never);
-  const opening = pi.commands.get("subagents")!("", context(pi));
-  const view = pi.ui.component!;
-  const tui = new TUI({ hideCursor() {} } as never);
-  tui.requestRender = () => {};
+  const { tui } = pi.ui;
   const editor = { render: () => ["Pi editor"], invalidate() {} };
   tui.addChild(editor);
   tui.setFocus(editor);
-  // Pi mounts inline custom components in the editor slot; its footer is a later sibling.
-  if (!pi.ui.customOptions?.overlay) tui.addChild(view);
   tui.addChild({ render: () => ["Pi widget", "Pi footer", "Pi extension status"], invalidate() {} });
-  const overlay = pi.ui.customOptions?.overlay ? tui.showOverlay(view, pi.ui.customOptions.overlayOptions) : undefined;
-  pi.ui.onDone = () => overlay?.hide();
+  const cleanup = registerSubagentsUi(pi as never, manager as never);
+  const opening = pi.commands.get("subagents")!("", context(pi));
+  const view = pi.ui.component!;
   const screen = (width: number): string[] => {
     const rows = pi.ui.rows;
     const compositor = tui as unknown as { compositeOverlays(lines: string[], width: number, rows: number): string[] };
@@ -786,7 +834,7 @@ test("registration cleanup closes active UI and clears subscriptions exactly onc
   cleanup();
   cleanup();
 
-  assert.equal(pi.ui.doneCalls, 1);
+  assert.equal(pi.ui.tui.hasOverlay(), false);
   await opening;
   assert.equal(manager.unsubscribeCalls, 2);
   assert.equal(manager.listeners.size, 0);

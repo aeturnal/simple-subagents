@@ -650,7 +650,8 @@ test("redirect delivery can precede its RPC response without projecting other us
   const user = (text: string) => ({ role: "user", content: [{ type: "text", text }], timestamp: 1 });
   const prompt = session.prompt("Initial task");
   const promptCommand = JSON.parse(child.stdin.writes[1]!);
-  emit({ type: "response", id: promptCommand.id, command: "prompt", success: true }, { type: "message_start", message: user("Initial task") });
+  emit({ type: "response", id: promptCommand.id, command: "prompt", success: true },
+    { type: "message_start", message: user("Initial task") }, { type: "message_start", message: { role: "assistant" } });
   await prompt;
   const steering = session.steer("Redirect");
   void steering.catch(() => {});
@@ -660,6 +661,38 @@ test("redirect delivery can precede its RPC response without projecting other us
   emit({ type: "response", id: steerCommand.id, command: "steer", success: true }, { type: "message_end", message: user("Redirect") });
   await steering;
   assert.equal(events.length, 1);
+});
+
+test("a redirect after an oversized expanded prompt and an assistant event appears in the transcript", async (t) => {
+  for (const type of ["message_start", "message_update", "message_end"]) {
+    await t.test(type, async (t) => {
+      const child = new FakeChildProcess();
+      t.after(() => child.close());
+      const session = await openReadySession(child);
+      const events: import("../src/session-runner.ts").SessionEvent[] = [];
+      session.subscribe((event) => events.push(event));
+      const emit = (...records: unknown[]) => child.stdout.emit("data", Buffer.from(records.map((record) => `${JSON.stringify(record)}\n`).join("")));
+      const ack = (index: number, command: string) => ({ type: "response", id: JSON.parse(child.stdin.writes[index]!).id, command, success: true });
+      const user = (text: string) => ({ role: "user", content: [{ type: "text", text }], timestamp: 1 });
+      const prompt = session.prompt("/template");
+      const expanded = user("expanded text\n".repeat(10_000));
+      const assistant = { role: "assistant", content: [] };
+      emit(ack(1, "prompt"), { type: "agent_start" }, { type: "turn_start" },
+        { type: "message_start", message: expanded }, { type: "message_end", message: expanded },
+        type === "message_update"
+          ? { type, message: assistant, assistantMessageEvent: { type: "text_start" } }
+          : { type, message: assistant });
+      await prompt;
+
+      const steer = session.steer("Focus here");
+      emit(ack(2, "steer"), { type: "turn_start" }, { type: "message_start", message: user("Focus here") },
+        { type: "message_end", message: user("Focus here") }, { type: "agent_settled" });
+      await steer;
+      const settled = events.find((event) => event.type === "settled");
+      assert.equal(settled?.result.malformedEventCount, 2, "both oversized records were dropped");
+      assert.deepEqual(events.filter((event) => event.type === "transcript_redirect"), [{ type: "transcript_redirect", text: "Focus here" }]);
+    });
+  }
 });
 
 test("streams bounded transcript snapshots by assistant message", async (t) => {
