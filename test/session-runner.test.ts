@@ -601,6 +601,58 @@ const openReadySession = async (
   return opening;
 };
 
+test("streams bounded transcript snapshots by assistant message", async (t) => {
+  const child = new FakeChildProcess();
+  const session = await openReadySession(child, { now: () => 123 });
+  t.after(() => child.close());
+  const events: Array<{ type: string; message: number; text: string; timestamp: number }> = [];
+  session.subscribe((event) => {
+    if (event.type as string === "transcript_answer") events.push(event as typeof events[number]);
+  });
+  const emit = (...records: unknown[]) => child.stdout.emit("data", Buffer.from(records.map((r) => `${JSON.stringify(r)}\n`).join("")));
+  const delta = (text: string) => ({ type: "message_update", assistantMessageEvent: { type: "text_delta", delta: text } });
+  const end = (content: unknown[]) => ({ type: "message_end", message: { role: "assistant", content } });
+
+  emit(delta("A"), delta("B"), end([{ type: "text", text: "AB" }]), delta("partial"), end([]));
+  assert.deepEqual(events.slice(0, 2).map((event) => event.text), ["A", "AB"]);
+  assert.equal(events[0]?.message, events[1]?.message);
+  const partial = events.find((event) => event.text === "partial");
+  assert.ok(partial);
+  assert.ok(partial.message > events[0]!.message);
+  assert.equal(events.filter((event) => event.message === partial.message).at(-1)?.text, "partial");
+  emit(delta("draft"), end([{ type: "text", text: "final" }]));
+  assert.equal(events.at(-1)?.text, "final");
+  assert.ok(events.at(-1)!.message > partial.message);
+  emit(delta("é".repeat(30_000)));
+  assert.equal(Buffer.byteLength(events.at(-1)!.text), 50 * 1024);
+  assert.ok(events.every((event) => event.timestamp === 123));
+});
+
+test("projects tool activity without tool payloads", async (t) => {
+  const child = new FakeChildProcess();
+  const session = await openReadySession(child, { now: () => 456 });
+  t.after(() => child.close());
+  const events: unknown[] = [];
+  session.subscribe((event) => { if (event.type.startsWith("transcript_")) events.push(event); });
+  const records = [
+    { type: "message_update", assistantMessageEvent: { type: "thinking_delta", delta: "SECRET_REASONING" } },
+    { type: "message_update", assistantMessageEvent: { type: "toolcall_delta", delta: "SECRET_ARGUMENT_DELTA" } },
+    { type: "tool_execution_start", toolName: "read", args: { path: "SECRET_ARGUMENT" } },
+    { type: "tool_execution_update", toolName: "read", partialResult: "SECRET_UPDATE" },
+    { type: "tool_execution_end", toolName: "read", isError: false, result: "SECRET_RESULT" },
+    { type: "tool_execution_start", toolName: "SECRET_UNKNOWN_TOOL", args: {} },
+    { type: "tool_execution_end", toolName: "SECRET_UNKNOWN_TOOL", isError: true, result: "SECRET_FAILURE" },
+  ];
+  child.stdout.emit("data", Buffer.from(records.map((r) => `${JSON.stringify(r)}\n`).join("")));
+  assert.deepEqual(events, [
+    { type: "transcript_tool", name: "read", state: "started", timestamp: 456 },
+    { type: "transcript_tool", name: "read", state: "finished", timestamp: 456 },
+    { type: "transcript_tool", name: "tool", state: "started", timestamp: 456 },
+    { type: "transcript_tool", name: "tool", state: "failed", timestamp: 456 },
+  ]);
+  assert.doesNotMatch(JSON.stringify(events), /SECRET_/u);
+});
+
 test("prompt sends the message and resolves after its successful response", async () => {
   const child = new FakeChildProcess();
   const session = await openReadySession(child);
@@ -2084,7 +2136,7 @@ test("activity labels use only safe tool names and redact reasoning, arguments, 
   })}\n`));
 
   assert.deepEqual(
-    events.map((event) => {
+    events.filter((event) => !(event as { type: string }).type.startsWith("transcript_")).map((event) => {
       const progress = event as { type: string; text: string; timestamp: number };
       assert.equal(typeof progress.timestamp, "number");
       return [progress.type, progress.text];
@@ -2283,7 +2335,7 @@ test("activity progress preserves chunk order and isolates throwing listeners an
   });
 
   assert.deepEqual(
-    firstEvents.map((event) => {
+    firstEvents.filter((event) => !(event as { type: string }).type.startsWith("transcript_")).map((event) => {
       const progress = event as { type: string; text: string };
       return [progress.type, progress.text];
     }),
@@ -2332,7 +2384,7 @@ test("assistant output text delta truncation preserves UTF-8 boundaries", async 
     assistantMessageEvent: { type: "text_delta", contentIndex: 0, delta: text },
   })}\n`));
 
-  assert.deepEqual(events, [{
+  assert.deepEqual(events.filter((event) => !(event as { type: string }).type.startsWith("transcript_")), [{
     type: "output",
     text: "x".repeat((50 * 1024) - 2),
     truncation: { originalBytes: (50 * 1024) + 2, keptBytes: (50 * 1024) - 2 },
@@ -2547,7 +2599,7 @@ test("readiness preserves a partial record across CRLF and blank lines", async (
   const { id } = JSON.parse(child.stdin.writes.at(-1) ?? "") as { id: string };
   child.stdout.emit("data", Buffer.from(`end","message":{"role":"assistant","content":[{"type":"text","text":"first"}]}}\r\n${JSON.stringify({ type: "response", id, command: "prompt", success: true })}\r\n`));
   await accepted;
-  assert.deepEqual(seen, ["telemetry", "output", "acknowledged"]);
+  assert.deepEqual(seen, ["telemetry", "output", "transcript_answer", "acknowledged"]);
   child.close();
 });
 
@@ -2667,7 +2719,7 @@ test("oversized UTF-8 message_end records are discarded identically whole or spl
 
   const run = async (chunks: Buffer[]) => {
     const child = new FakeChildProcess();
-    const session = await openReadySession(child);
+    const session = await openReadySession(child, { now: () => 123 });
     const events: unknown[] = [];
     session.subscribe((event) => events.push(event));
     const prompting = session.prompt("Review this change");

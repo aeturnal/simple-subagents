@@ -200,6 +200,8 @@ export interface SessionResult {
 export type SessionEvent =
   | { type: "output"; text: string; truncation?: TextTruncation }
   | { type: "progress"; text: string; timestamp: number }
+  | { type: "transcript_answer"; message: number; text: string; timestamp: number }
+  | { type: "transcript_tool"; name: string; state: "started" | "finished" | "failed"; timestamp: number }
   | { type: "telemetry"; usage: UsageStats; model?: string }
   | { type: "report"; reportId: string; kind: ReportKind; message: string; timestamp: number }
   | { type: "settled"; result: SessionResult };
@@ -386,6 +388,7 @@ class RpcChildLifetime {
   private readonly pendingCommands = new Map<string, PendingCommand>();
   private readonly subscribers = new Set<(event: SessionEvent) => void>();
   private outputCapture?: AssistantOutputCapture;
+  private assistantMessage = 0;
   private telemetryCapture?: AssistantTelemetryCapture;
   private generationCapture?: GenerationCapture;
   private activeReasoning = false;
@@ -807,6 +810,7 @@ class RpcChildLifetime {
       }
       capture.previewPublished = true;
       this.emitOutput(capture.text, capture.originalBytes);
+      if (capture.text) this.emit({ type: "transcript_answer", message: this.assistantMessage, text: capture.text, timestamp: this.dependencies.now() });
       return;
     }
 
@@ -832,6 +836,10 @@ class RpcChildLifetime {
         action = "Completed";
       }
       this.emitProgress(`${action} ${toolName}`);
+      if (event.type !== "tool_execution_update") {
+        const state = event.type === "tool_execution_start" ? "started" : event.isError === true ? "failed" : "finished";
+        this.emit({ type: "transcript_tool", name: toolName, state, timestamp: this.dependencies.now() });
+      }
       return;
     }
 
@@ -854,7 +862,10 @@ class RpcChildLifetime {
         generation.errorTruncation = error.truncation;
       }
     }
-    if (!Array.isArray(assistant.content)) return;
+    if (!Array.isArray(assistant.content)) {
+      this.assistantMessage += 1;
+      return;
+    }
 
     const textParts: string[] = [];
     for (const part of assistant.content) {
@@ -870,7 +881,9 @@ class RpcChildLifetime {
         generation.outputTruncation = captured.truncation;
       }
       this.emitOutput(captured.text, Buffer.byteLength(text, "utf8"));
+      if (captured.text) this.emit({ type: "transcript_answer", message: this.assistantMessage, text: captured.text, timestamp: this.dependencies.now() });
     }
+    this.assistantMessage += 1;
     capture.text = "";
     capture.originalBytes = 0;
     capture.exhausted = false;
