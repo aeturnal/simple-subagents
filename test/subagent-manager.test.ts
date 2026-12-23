@@ -407,6 +407,82 @@ test("retains failed partial when child exit is unconfirmed", async () => {
   assert.ok(manager.getTranscript("job-1")!.entries.some((e) => e.type === "answer" && e.interruption === "failed"));
 });
 
+test("transcript removal notifies after unexpected exit is classified", async () => {
+  const runner = new ControlledSessionRunner();
+  const manager = new SubagentManager({ runner });
+  await manager.enqueue(requests(1), profiles, defaults);
+  let calls = 0;
+  let observed = "";
+  manager.subscribeTranscript("job-1", () => {
+    if (manager.getTranscript("job-1")) return;
+    calls++;
+    observed = manager.get("job-1")!.state;
+    void manager.close("job-1").catch(() => {});
+  });
+  runner.sessions[0]!.exit({ exitCode: 7, expected: false, stderr: "" });
+  await flush();
+  assert.equal(observed, "failed");
+  assert.equal(calls, 1);
+  assert.equal(manager.get("job-1")!.state, "failed");
+});
+
+test("interruptions belong only to the current prompt attempt and error settlement", async () => {
+  const runner = new ControlledSessionRunner();
+  const manager = new SubagentManager({ runner });
+  await manager.enqueue(requests(1), profiles, defaults);
+  const child = runner.sessions[0]!;
+  child.emit({ type: "transcript_answer", message: 1, text: "prior answer", timestamp: 1 });
+  child.emit({ type: "report", reportId: "help", kind: "help_request", message: "question", timestamp: 2 });
+  child.emit({ type: "settled", result: sendResult });
+  child.prompt = async () => { throw new Error("rejected reply"); };
+  await manager.send("job-1", "rejected reply"); await flush();
+  let answers = manager.getTranscript("job-1")!.entries.filter((e) => e.type === "answer");
+  assert.equal(answers[0]!.interruption, undefined);
+  child.prompt = async () => {};
+  await manager.send("job-1", "accepted reply"); await flush();
+  child.emit({ type: "transcript_answer", message: 2, text: "error partial", timestamp: 3 });
+  child.emit({ type: "settled", result: { ...sendResult, stopReason: "error" } });
+  answers = manager.getTranscript("job-1")!.entries.filter((e) => e.type === "answer");
+  assert.equal(answers[0]!.interruption, undefined);
+  assert.equal(answers[1]!.interruption, "failed");
+  assert.equal(manager.get("job-1")!.generation.state, "completed");
+  assert.equal(manager.get("job-1")!.generation.resultState, "ready");
+});
+
+test("evicted streaming answer never moves past later redirects", async () => {
+  const runner = new ControlledSessionRunner();
+  const manager = new SubagentManager({ runner });
+  await manager.enqueue(requests(1), profiles, defaults);
+  const child = runner.sessions[0]!;
+  child.emit({ type: "transcript_answer", message: 42, text: "partial", timestamp: 10 });
+  const original = manager.getTranscript("job-1")!.entries.find((e) => e.type === "answer")!;
+  await manager.send("job-1", "redirect", "redirect");
+  for (let i = 0; i < 127; i++) child.emit({ type: "transcript_tool", name: "read", state: "started", timestamp: 20 + i });
+  assert.ok(!manager.getTranscript("job-1")!.entries.some((e) => e.id === original.id));
+  child.emit({ type: "transcript_answer", message: 42, text: "partial more", timestamp: 999 });
+  const entries = manager.getTranscript("job-1")!.entries;
+  const answer = entries.find((e) => e.type === "answer" && e.message === 42);
+  assert.ok(!answer || (answer.id === original.id && answer.timestamp === 10));
+  assert.ok(manager.getTranscript("job-1")!.omitted);
+});
+
+test("help reply timestamp reflects dispatch rather than generation start", async () => {
+  let clock = 10;
+  const runner = new ControlledSessionRunner();
+  const manager = new SubagentManager({ runner, now: () => clock });
+  await manager.enqueue(requests(1), profiles, defaults);
+  const child = runner.sessions[0]!;
+  child.emit({ type: "report", reportId: "help", kind: "help_request", message: "question", timestamp: 11 });
+  child.emit({ type: "settled", result: sendResult });
+  clock = 200;
+  const unsubscribe = manager.subscribe((sessions) => {
+    if (sessions[0]?.generation.state === "running" && clock === 200) clock = 250;
+  });
+  await manager.send("job-1", "reply"); await flush();
+  unsubscribe();
+  assert.equal(manager.getTranscript("job-1")!.entries.find((e) => e.type === "parent" && e.label === "Help reply")!.timestamp, 250);
+});
+
 test("bounds and isolates transcript content", async () => {
   const runner = new ControlledSessionRunner();
   const manager = new SubagentManager({ runner });

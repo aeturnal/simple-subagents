@@ -2638,6 +2638,25 @@ test("readiness preserves a partial record across CRLF and blank lines", async (
   child.close();
 });
 
+test("late prompt acknowledgement preserves early transcript delta without changing result capture", async (t) => {
+  const child = new FakeChildProcess();
+  const session = await openReadySession(child);
+  t.after(() => child.close());
+  const events: import("../src/session-runner.ts").SessionEvent[] = [];
+  session.subscribe((event) => events.push(event));
+  const prompt = session.prompt("task");
+  const { id } = JSON.parse(child.stdin.writes.at(-1)!) as { id: string };
+  const emit = (value: unknown) => child.stdout.emit("data", Buffer.from(`${JSON.stringify(value)}\n`));
+  emit({ type: "message_update", assistantMessageEvent: { type: "text_delta", delta: "prefix" } });
+  emit({ type: "response", id, command: "prompt", success: true });
+  await prompt;
+  emit({ type: "message_update", assistantMessageEvent: { type: "text_delta", delta: " suffix" } });
+  const answers = events.filter((event) => event.type === "transcript_answer");
+  assert.deepEqual(answers.map((event) => event.text), ["prefix", "prefix suffix"]);
+  assert.equal(answers[0]!.message, answers[1]!.message);
+  assert.deepEqual(events.filter((event) => event.type === "output").map((event) => event.text), ["prefix", " suffix"]);
+});
+
 test("late readiness write failure does not fail a ready child", async (t) => {
   const child = new FakeChildProcess();
   const { timers, dependencies } = closeTimers();

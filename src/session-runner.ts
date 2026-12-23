@@ -390,6 +390,7 @@ class RpcChildLifetime {
   private outputCapture?: AssistantOutputCapture;
   private assistantMessage = 0;
   private assistantMessageOpen = false;
+  private transcriptText = "";
   private telemetryCapture?: AssistantTelemetryCapture;
   private generationCapture?: GenerationCapture;
   private activeReasoning = false;
@@ -529,6 +530,7 @@ class RpcChildLifetime {
     this.stderrCapture = { text: "", originalBytes: 0 };
     this.processError = undefined;
     this.outputCapture = undefined;
+    this.transcriptText = "";
     this.telemetryCapture = undefined;
     this.generationCapture = undefined;
     this.activeReasoning = false;
@@ -786,6 +788,7 @@ class RpcChildLifetime {
       if (message?.role === "assistant") {
         if (this.assistantMessageOpen) {
           this.assistantMessage += 1;
+          this.transcriptText = "";
           Object.assign(capture, { text: "", originalBytes: 0, exhausted: false, previewPublished: false });
         }
         this.assistantMessageOpen = true;
@@ -823,8 +826,9 @@ class RpcChildLifetime {
         capture.exhausted = captured.truncation !== undefined;
       }
       capture.previewPublished = true;
+      this.transcriptText = truncateUtf8(this.transcriptText + deltaEvent.delta, CAPTURED_TEXT_MAX_BYTES).text;
       this.emitOutput(capture.text, capture.originalBytes);
-      if (capture.text) this.emit({ type: "transcript_answer", message: this.assistantMessage, text: capture.text, timestamp: this.dependencies.now() });
+      if (this.transcriptText) this.emit({ type: "transcript_answer", message: this.assistantMessage, text: this.transcriptText, timestamp: this.dependencies.now() });
       return;
     }
 
@@ -879,6 +883,7 @@ class RpcChildLifetime {
     if (!Array.isArray(assistant.content)) {
       this.assistantMessage += 1;
       this.assistantMessageOpen = false;
+      this.transcriptText = "";
       Object.assign(capture, { text: "", originalBytes: 0, exhausted: false, previewPublished: false });
       return;
     }
@@ -901,6 +906,7 @@ class RpcChildLifetime {
     }
     this.assistantMessage += 1;
     this.assistantMessageOpen = false;
+    this.transcriptText = "";
     capture.text = "";
     capture.originalBytes = 0;
     capture.exhausted = false;

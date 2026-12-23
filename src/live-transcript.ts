@@ -16,6 +16,8 @@ export class LiveTranscript {
   private omitted = false;
   private readonly listeners = new Set<() => void>();
   private closed = false;
+  private removalNotified = false;
+  private currentAnswer?: { generation: number; message: number; id: number; timestamp: number };
 
   reserve(): number { return this.nextId++; }
   snapshot(): TranscriptSnapshot | undefined {
@@ -44,17 +46,30 @@ export class LiveTranscript {
   }
   answer(generation: number, message: number, text: string, timestamp: number): void {
     if (!text || this.closed) return;
-    const previous = this.entries.find((entry) => entry.type === "answer" && entry.message === message && entry.generation === generation);
-    this.put({ type: "answer", id: previous?.id ?? this.reserve(), generation, message, text, timestamp: previous?.timestamp ?? timestamp });
+    let current = this.currentAnswer;
+    if (!current || current.generation !== generation || current.message !== message) {
+      current = this.currentAnswer = { generation, message, id: this.reserve(), timestamp };
+    } else if (!this.entries.some((entry) => entry.id === current!.id)) {
+      return;
+    }
+    this.put({ type: "answer", ...current, text });
   }
-  interrupt(generation: number, interruption: "cancelled" | "failed"): void {
-    const entry = [...this.entries].reverse().find((item) => item.type === "answer" && item.generation === generation);
+  interrupt(generation: number, interruption: "cancelled" | "failed", since: number | undefined): void {
+    if (since === undefined) return;
+    const entry = [...this.entries].reverse().find((item) => item.type === "answer" && item.generation === generation && item.id > since);
     if (entry?.type === "answer") this.put({ ...entry, interruption });
   }
-  close(): void {
-    if (this.closed) return;
-    this.closed = true;
-    this.entries = [];
+  close(notify = true): void {
+    if (!this.closed) {
+      this.closed = true;
+      this.entries = [];
+      this.currentAnswer = undefined;
+    }
+    if (notify) this.notifyRemoval();
+  }
+  notifyRemoval(): void {
+    if (!this.closed || this.removalNotified) return;
+    this.removalNotified = true;
     this.notify();
     this.listeners.clear();
   }

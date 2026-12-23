@@ -173,6 +173,7 @@ interface InternalSession {
   sendSelections?: Set<SendSelection>;
   work: GenerationWork;
   transcript: LiveTranscript;
+  transcriptAttempt?: number;
   cancellation?: CancellationAttempt;
   closePromise?: Promise<SubagentSessionSnapshot>;
   resolveClose?: (session: SubagentSessionSnapshot) => void;
@@ -876,13 +877,13 @@ export class SubagentManager {
         );
       } else if (!entry.running) {
         entry.childPotentiallyLive = false;
-        entry.transcript.close();
       }
       const failure = this.normalizeFailure(error, entry.launchProfile);
       entry.session.state = "failed";
       entry.session.failedAt = this.now();
       entry.work.failOpening();
       entry.session.errorMessage = failure.text;
+      if (!entry.childPotentiallyLive) entry.transcript.close();
       entry.rejectClose?.(new Error(failure.text));
     } finally {
       entry.launchProfile = undefined;
@@ -940,13 +941,15 @@ export class SubagentManager {
     const { resumingHelp } = attempt;
     const generation = entry.work.current().number;
     const transcriptId = entry.transcript.reserve();
+    entry.transcriptAttempt = transcriptId;
     const label = resumingHelp ? "Help reply" : generation === 1 ? "Task" : "Follow-up";
     const selection = resumingHelp ? entry.helpSelection : entry.generationSelection;
     if (selection) selection.selected = true;
     try { this.notify(); } catch { /* Snapshot failure must not strand the reserved slot. */ }
     try {
+      const timestamp = this.now();
       await running.prompt(attempt.message, !resumingHelp);
-      entry.transcript.put({ type: "parent", id: transcriptId, generation, timestamp: startedAt, text: attempt.message, label });
+      entry.transcript.put({ type: "parent", id: transcriptId, generation, timestamp, text: attempt.message, label });
       if (!entry.channelFailed && entry.work.acceptPrompt(attempt)) {
         session.errorMessage = undefined;
         this.notify();
@@ -978,12 +981,14 @@ export class SubagentManager {
     if (state !== "running" && !(state === "cancelling" && this.acknowledgedAborts.has(attempt))) return false;
     if (!this.releaseActiveSlot(entry)) return false;
 
-    entry.transcript.interrupt(work.current().number, "failed");
+    const transcriptAttempt = entry.transcriptAttempt;
+    entry.transcriptAttempt = undefined;
     if (entry.work.rejectPrompt(attempt) === "help_restored") {
       session.errorMessage = undefined;
     } else {
       session.errorMessage = attempt.rejection;
     }
+    entry.transcript.interrupt(work.current().number, "failed", transcriptAttempt);
     return true;
   }
 
@@ -1022,8 +1027,11 @@ export class SubagentManager {
     // Settlement before acknowledgement makes the resumed run's old abort diagnostic obsolete.
     if (work.settledAnsweredHelp() && state === "running") session.errorMessage = undefined;
 
+    const transcriptAttempt = entry.transcriptAttempt;
+    entry.transcriptAttempt = undefined;
     const helpReport = work.settle(event.result, () => this.now());
-    if (work.current().state === "cancelled") entry.transcript.interrupt(work.current().number, "cancelled");
+    if (work.current().state === "cancelled") entry.transcript.interrupt(work.current().number, "cancelled", transcriptAttempt);
+    else if (event.result.stopReason === "error") entry.transcript.interrupt(work.current().number, "failed", transcriptAttempt);
     if (helpReport) this.emitEvent({ type: "help_waiting", report: helpReport });
     else this.captureCancelledSettlement(entry);
     this.pump();
@@ -1032,25 +1040,25 @@ export class SubagentManager {
 
   private handleClosed(entry: InternalSession, exit: SessionExit): void {
     entry.childPotentiallyLive = false;
-    entry.transcript.close();
-    if (entry.session.state === "failed" && !exit.expected) {
-      this.releaseActiveSlot(entry);
-      this.pump();
-      this.notify();
-      this.requestTombstonePrune();
-      return;
+    entry.transcript.close(false);
+    try {
+      if (entry.session.state === "failed" && !exit.expected) {
+        this.releaseActiveSlot(entry);
+        this.pump();
+        this.notify();
+        this.requestTombstonePrune();
+      } else if (entry.session.state === "closing") {
+        this.finishClose(entry);
+      } else if (exit.expected) {
+        entry.session.state = "closing";
+        this.clearQueuedWorkForClose(entry);
+        this.finishClose(entry);
+      } else {
+        this.failUnexpectedChild(entry, this.exitFailure(exit), exit);
+      }
+    } finally {
+      entry.transcript.notifyRemoval();
     }
-    if (entry.session.state === "closing") {
-      this.finishClose(entry);
-      return;
-    }
-    if (exit.expected) {
-      entry.session.state = "closing";
-      this.clearQueuedWorkForClose(entry);
-      this.finishClose(entry);
-      return;
-    }
-    this.failUnexpectedChild(entry, this.exitFailure(exit), exit);
   }
 
   private handleClosedRejection(entry: InternalSession, error: unknown): void {
@@ -1099,8 +1107,10 @@ export class SubagentManager {
     entry.session.errorMessage = failure.text;
     this.followUpQueue.delete(entry.session.id);
     this.readyQueue.delete(entry.session.id);
+    const transcriptAttempt = entry.transcriptAttempt;
+    entry.transcriptAttempt = undefined;
     entry.work.failUnexpectedExit(failure, exit, () => this.now());
-    if (entry.work.current().state === "failed") entry.transcript.interrupt(entry.work.current().number, "failed");
+    if (entry.work.current().state === "failed") entry.transcript.interrupt(entry.work.current().number, "failed", transcriptAttempt);
 
     this.emitSessionFailed(entry);
     this.releaseActiveSlot(entry);
@@ -1161,13 +1171,14 @@ export class SubagentManager {
 
     entry.work.finishClose(() => this.now());
     entry.session.state = "closed";
-    entry.transcript.close();
+    entry.transcript.close(false);
     this.releaseActiveSlot(entry);
     this.captureCancelledSettlement(entry);
     const closed = this.snapshot(entry);
     this.pump();
     this.notify();
     this.requestTombstonePrune();
+    entry.transcript.notifyRemoval();
     entry.resolveClose?.(closed);
   }
 
