@@ -628,6 +628,41 @@ test("streams bounded transcript snapshots by assistant message", async (t) => {
   assert.ok(events.every((event) => event.timestamp === 123));
 });
 
+test("assistant starts recover an unfinished message without double-advancing completed messages", async (t) => {
+  const child = new FakeChildProcess();
+  const session = await openReadySession(child, { now: () => 123 });
+  t.after(() => child.close());
+  const events: import("../src/session-runner.ts").SessionEvent[] = [];
+  session.subscribe((event) => events.push(event));
+  const emit = (...records: unknown[]) => child.stdout.emit("data", Buffer.from(records.map((r) => `${JSON.stringify(r)}\n`).join("")));
+  const start = (role: string) => ({ type: "message_start", message: { role } });
+  const delta = (text: string) => ({ type: "message_update", assistantMessageEvent: { type: "text_delta", delta: text } });
+  const end = (text: string) => ({ type: "message_end", message: { role: "assistant", content: [{ type: "text", text }] } });
+
+  emit(start("assistant"), delta("one"), start("toolResult"), end("one"), start("assistant"), delta("partial"), start("assistant"), delta("next"));
+  const answers = events.filter((event) => event.type === "transcript_answer");
+  assert.deepEqual(answers.map((event) => event.text), ["one", "one", "partial", "next"]);
+  assert.equal(answers[1]!.message, answers[0]!.message);
+  assert.equal(answers[2]!.message, answers[1]!.message + 1);
+  assert.equal(answers[3]!.message, answers[2]!.message + 1);
+});
+
+test("content-less assistant end keeps the partial transcript and clears the next capture", async (t) => {
+  const child = new FakeChildProcess();
+  const session = await openReadySession(child, { now: () => 123 });
+  t.after(() => child.close());
+  const events: import("../src/session-runner.ts").SessionEvent[] = [];
+  session.subscribe((event) => events.push(event));
+  const emit = (...records: unknown[]) => child.stdout.emit("data", Buffer.from(records.map((r) => `${JSON.stringify(r)}\n`).join("")));
+  const delta = (text: string) => ({ type: "message_update", assistantMessageEvent: { type: "text_delta", delta: text } });
+
+  emit(delta("partial"), { type: "message_end", message: { role: "assistant" } }, delta("next"));
+  const answers = events.filter((event) => event.type === "transcript_answer");
+  assert.deepEqual(answers.map((event) => event.text), ["partial", "next"]);
+  assert.ok(answers[1]!.message > answers[0]!.message);
+  assert.deepEqual(events.filter((event) => event.type === "output").map((event) => event.text), ["partial", "next"]);
+});
+
 test("projects tool activity without tool payloads", async (t) => {
   const child = new FakeChildProcess();
   const session = await openReadySession(child, { now: () => 456 });
@@ -2726,12 +2761,12 @@ test("oversized UTF-8 message_end records are discarded identically whole or spl
     const prompt = JSON.parse(child.stdin.writes[1] ?? "") as { id: string };
     child.stdout.emit("data", Buffer.from(`${JSON.stringify({ id: prompt.id, type: "response", command: "prompt", success: true })}\n`));
     await prompting;
-    child.stdout.emit("data", Buffer.from(`${JSON.stringify({
+    child.stdout.emit("data", Buffer.from(`${JSON.stringify({ type: "message_start", message: { role: "assistant" } })}\n${JSON.stringify({
       type: "message_update",
       assistantMessageEvent: { type: "text_delta", contentIndex: 0, delta: "delta preview" },
     })}\n`));
     for (const chunk of chunks) child.stdout.emit("data", chunk);
-    child.stdout.emit("data", Buffer.from(`${JSON.stringify({
+    child.stdout.emit("data", Buffer.from(`${JSON.stringify({ type: "message_start", message: { role: "assistant" } })}\n${JSON.stringify({
       type: "message_end",
       message: { role: "assistant", content: [{ type: "text", text: "recovered" }] },
     })}\n${JSON.stringify({ type: "agent_settled" })}\n`));
@@ -2743,6 +2778,10 @@ test("oversized UTF-8 message_end records are discarded identically whole or spl
     { type: "output", text: "delta preview" },
     { type: "output", text: "recovered" },
   ]);
+  const answers = whole.filter((event): event is { type: "transcript_answer"; message: number; text: string } =>
+    (event as { type?: unknown }).type === "transcript_answer");
+  assert.deepEqual(answers.map((event) => event.text), ["delta preview", "recovered"]);
+  assert.ok(answers[1]!.message > answers[0]!.message);
   const settled = whole.find((event): event is { type: "settled"; result: Record<string, unknown> } =>
     event !== null && typeof event === "object" && (event as { type?: unknown }).type === "settled",
   );

@@ -389,6 +389,7 @@ class RpcChildLifetime {
   private readonly subscribers = new Set<(event: SessionEvent) => void>();
   private outputCapture?: AssistantOutputCapture;
   private assistantMessage = 0;
+  private assistantMessageOpen = false;
   private telemetryCapture?: AssistantTelemetryCapture;
   private generationCapture?: GenerationCapture;
   private activeReasoning = false;
@@ -780,10 +781,23 @@ class RpcChildLifetime {
       return;
     }
 
+    if (event.type === "message_start") {
+      const message = asRecord(event.message);
+      if (message?.role === "assistant") {
+        if (this.assistantMessageOpen) {
+          this.assistantMessage += 1;
+          Object.assign(capture, { text: "", originalBytes: 0, exhausted: false, previewPublished: false });
+        }
+        this.assistantMessageOpen = true;
+      }
+      return;
+    }
+
     if (event.type === "message_update") {
       const assistantEvent = event.assistantMessageEvent;
       if (assistantEvent === null || typeof assistantEvent !== "object" || Array.isArray(assistantEvent)) return;
       const deltaEvent = assistantEvent as Record<string, unknown>;
+      this.assistantMessageOpen = true;
       if (deltaEvent.type === "thinking_start") {
         this.activeReasoning = true;
         this.emitProgress("Model reasoning");
@@ -864,6 +878,8 @@ class RpcChildLifetime {
     }
     if (!Array.isArray(assistant.content)) {
       this.assistantMessage += 1;
+      this.assistantMessageOpen = false;
+      Object.assign(capture, { text: "", originalBytes: 0, exhausted: false, previewPublished: false });
       return;
     }
 
@@ -884,6 +900,7 @@ class RpcChildLifetime {
       if (captured.text) this.emit({ type: "transcript_answer", message: this.assistantMessage, text: captured.text, timestamp: this.dependencies.now() });
     }
     this.assistantMessage += 1;
+    this.assistantMessageOpen = false;
     capture.text = "";
     capture.originalBytes = 0;
     capture.exhausted = false;
