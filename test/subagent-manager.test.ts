@@ -394,6 +394,19 @@ test("marks interrupted answers and clears on close", async () => {
   assert.ok(changes >= 4);
 });
 
+test("retains failed partial when child exit is unconfirmed", async () => {
+  const runner = new ControlledSessionRunner();
+  const manager = new SubagentManager({ runner });
+  await manager.enqueue(requests(1), profiles, defaults);
+  const child = runner.sessions[0]!;
+  child.emit({ type: "transcript_answer", message: 1, text: "partial before failure", timestamp: 1 });
+  child.failClosed(new Error("exit observation failed"));
+  await flush();
+  assert.equal(manager.hasOpenChildren(), true);
+  assert.equal(manager.get("job-1")!.generation.state, "failed");
+  assert.ok(manager.getTranscript("job-1")!.entries.some((e) => e.type === "answer" && e.interruption === "failed"));
+});
+
 test("bounds and isolates transcript content", async () => {
   const runner = new ControlledSessionRunner();
   const manager = new SubagentManager({ runner });

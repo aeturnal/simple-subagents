@@ -1100,6 +1100,7 @@ export class SubagentManager {
     this.followUpQueue.delete(entry.session.id);
     this.readyQueue.delete(entry.session.id);
     entry.work.failUnexpectedExit(failure, exit, () => this.now());
+    if (entry.work.current().state === "failed") entry.transcript.interrupt(entry.work.current().number, "failed");
 
     this.emitSessionFailed(entry);
     this.releaseActiveSlot(entry);
