@@ -19,6 +19,7 @@ type SessionRecord = {
   status: JobStatus;
 };
 type ListRecord = { kind: "heading"; label: string } | SessionRecord;
+type TranscriptLine = { id: number; part: string; offset: number; text: string };
 
 const renderFingerprint = (sessions: readonly SubagentSessionSnapshot[]): string =>
   JSON.stringify(sessions.map((session) => [projectJobStatus(session, 0), session.cancellable]));
@@ -70,8 +71,8 @@ export class SubagentsDashboard implements Component {
   private unsubscribeTranscript: (() => void) | undefined;
   private following = true;
   private transcriptOffset = 0;
-  private anchor: { id: number; line: number } | undefined;
-  private transcriptLines: Array<{ id: number; line: number; text: string }> = [];
+  private anchor: Pick<TranscriptLine, "id" | "part" | "offset"> | undefined;
+  private transcriptLines: TranscriptLine[] = [];
   private cachedWidth: number | undefined;
   private cachedRows: number | undefined;
   private cachedLines: string[] | undefined;
@@ -234,7 +235,7 @@ export class SubagentsDashboard implements Component {
       this.following = false;
       this.transcriptOffset = Math.max(0, Math.min(offset, Math.max(0, this.transcriptLines.length - 1)));
       const line = this.transcriptLines[this.transcriptOffset];
-      this.anchor = line ? { id: line.id, line: line.line } : undefined;
+      this.anchor = line ? { id: line.id, part: line.part, offset: line.offset } : undefined;
     }
     this.changed();
   }
@@ -243,37 +244,51 @@ export class SubagentsDashboard implements Component {
     if (rows === 0) return [];
     const title = truncateToWidth(this.options.theme.bold(`${this.following ? "Following live" : "Paused"} · ${this.transcriptId} · Transcript`), width);
     if (rows === 1) return [title];
-    const lines: Array<{ id: number; line: number; text: string }> = [];
-    const add = (id: number, text: string): void => {
-      const wrapped = text.split("\n").flatMap((part) => wrapTextWithAnsi(part, Math.max(1, width)));
-      let line = lines.at(-1)?.id === id ? lines.at(-1)!.line + 1 : 0;
-      for (const text of wrapped) lines.push({ id, line: line++, text });
+    const lines: TranscriptLine[] = [];
+    const add = (id: number, part: string, text: string): void => {
+      let base = 0;
+      for (const sourceLine of text.split("\n")) {
+        let cursor = 0;
+        for (const wrapped of wrapTextWithAnsi(sourceLine, Math.max(1, width))) {
+          const found = wrapped ? sourceLine.indexOf(wrapped, cursor) : cursor;
+          const start = found < 0 ? cursor : found;
+          lines.push({ id, part, offset: base + start, text: wrapped });
+          cursor = start + wrapped.length;
+        }
+        base += sourceLine.length + 1;
+      }
     };
-    if (snapshot.omitted) add(-1, "Earlier transcript entries omitted");
-    if (!snapshot.entries.length) add(-2, "No transcript entries yet");
+    if (snapshot.omitted) add(-1, "notice", "Earlier transcript entries omitted");
+    if (!snapshot.entries.length) add(-2, "notice", "No transcript entries yet");
     let generation: number | undefined;
     for (const entry of snapshot.entries) {
-      if (generation !== entry.generation) { generation = entry.generation; add(entry.id, `Generation ${generation}`); }
+      if (generation !== entry.generation) { generation = entry.generation; add(entry.id, "generation", `Generation ${generation}`); }
       const label = entry.type === "parent" ? `Parent · ${entry.label}` : entry.type === "report" ? `Subagent · ${entry.label}` : entry.type === "tool" ? `Tool · ${entry.text} · ${entry.state}` : "Subagent · Answer";
-      add(entry.id, label);
-      if (entry.type !== "tool") add(entry.id, entry.text);
-      if (entry.type === "answer" && entry.interruption) add(entry.id, `Interrupted — ${entry.interruption}`);
+      add(entry.id, "label", label);
+      if (entry.type !== "tool") add(entry.id, "body", entry.text);
+      if (entry.type === "answer" && entry.interruption) add(entry.id, "interruption", `Interrupted — ${entry.interruption}`);
     }
     const bodyRows = Math.max(0, rows - 2);
     const maxOffset = Math.max(0, lines.length - bodyRows);
     if (this.following) this.transcriptOffset = maxOffset;
     else if (this.anchor) {
-      const index = lines.findIndex((line) => line.id === this.anchor!.id && line.line === this.anchor!.line);
-      const same = lines.findIndex((line) => line.id === this.anchor!.id);
+      const anchor = this.anchor;
+      let index = -1;
+      for (let i = 0; i < lines.length; i++) {
+        const line = lines[i]!;
+        if (line.id === anchor.id && line.part === anchor.part && line.offset <= anchor.offset) index = i;
+      }
+      const same = lines.findIndex((line) => line.id === anchor.id);
       this.transcriptOffset = index >= 0 ? index : same >= 0 ? same : 0;
+      if (same < 0) this.anchor = undefined;
     }
     this.transcriptOffset = Math.min(this.transcriptOffset, maxOffset);
-    if (!this.following) {
+    if (!this.following && !this.anchor) {
       const line = lines[this.transcriptOffset];
-      this.anchor = line ? { id: line.id, line: line.line } : undefined;
+      this.anchor = line ? { id: line.id, part: line.part, offset: line.offset } : undefined;
     }
     this.transcriptLines = lines;
-    const footer = width < 45 ? "End live · Esc back" : "End live · Esc back · ↑↓ scroll · PgUp/PgDn page · Home start";
+    const footer = width < 19 ? "End Esc" : width < 45 ? "End live · Esc back" : "End live · Esc back · ↑↓ scroll · PgUp/PgDn page · Home start";
     return [title, ...lines.slice(this.transcriptOffset, this.transcriptOffset + bodyRows).map((line) => truncateToWidth(line.text, width)), truncateToWidth(footer, width)];
   }
 

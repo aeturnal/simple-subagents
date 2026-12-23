@@ -211,6 +211,38 @@ test("keeps a paused entry anchored through streaming and resize", () => {
   view.dispose();
 });
 
+test("deep single-entry position survives reflow and preserves blank lines", () => {
+  const pi = new FakePi(); pi.ui.rows = 8;
+  const manager = new FakeManager([session("job-1", "open", "running")]);
+  const transcript = new LiveTranscript(); manager.transcripts.set("job-1", transcript);
+  const text = Array.from({ length: 80 }, (_, i) => `part${String(i).padStart(3, "0")} ${"界".repeat(20)} text`).join("\n\n");
+  transcript.answer(1, 1, text, 1);
+  const view = dashboard(manager, pi);
+  view.handleInput?.("t"); view.render(32);
+  view.handleInput?.("\x1b[H"); view.render(32);
+  for (let i = 0; i < 75; i++) { view.handleInput?.("\x1b[B"); view.render(32); }
+  const before = plain(view.render(32).slice(1, -1).join("\n"));
+  const marker = before.match(/part\d{3}/u)?.[0];
+  assert.ok(marker, before);
+  assert.match(before, /\n\n/u);
+  const narrow = plain(view.render(20).slice(1, -1).join("\n"));
+  assert.ok(narrow.includes(marker), `lost ${marker}: ${narrow}`);
+  const wide = plain(view.render(48).slice(1, -1).join("\n"));
+  assert.ok(wide.includes(marker), `lost ${marker}: ${wide}`);
+  view.dispose();
+});
+
+test("transcript footer keeps End and Esc visible at 12 columns", () => {
+  const manager = new FakeManager([session("job-1", "open", "running")]);
+  manager.transcripts.set("job-1", new LiveTranscript());
+  const view = dashboard(manager);
+  view.handleInput?.("t");
+  const footer = plain(view.render(12).at(-1) ?? "");
+  assert.match(footer, /End/u);
+  assert.match(footer, /Esc/u);
+  view.dispose();
+});
+
 test("transcript close reconciles selection and unsubscribes", () => {
   const pi = new FakePi();
   const manager = new FakeManager([session("job-1", "open", "running"), session("job-2", "open", "running")]);
