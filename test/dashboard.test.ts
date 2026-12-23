@@ -232,6 +232,22 @@ test("deep single-entry position survives reflow and preserves blank lines", () 
   view.dispose();
 });
 
+test("paused transcript keeps its clamped top row after height grows and output arrives", () => {
+  const pi = new FakePi(); pi.ui.rows = 6;
+  const manager = new FakeManager([session("job-1", "open", "running")]);
+  const transcript = new LiveTranscript(); manager.transcripts.set("job-1", transcript);
+  transcript.answer(1, 1, Array.from({ length: 20 }, (_, i) => `row-${String(i).padStart(2, "0")}`).join("\n"), 1);
+  const view = dashboard(manager, pi);
+  view.handleInput?.("t"); view.render(40);
+  view.handleInput?.("\x1b[A"); view.render(40);
+  pi.ui.rows = 12;
+  const before = plain(view.render(40)[1] ?? "");
+  assert.match(before, /row-/u);
+  transcript.answer(1, 1, `${Array.from({ length: 20 }, (_, i) => `row-${String(i).padStart(2, "0")}`).join("\n")}\nnew output`, 2);
+  assert.equal(plain(view.render(40)[1] ?? ""), before);
+  view.dispose();
+});
+
 test("transcript footer keeps End and Esc visible at 12 columns", () => {
   const manager = new FakeManager([session("job-1", "open", "running")]);
   manager.transcripts.set("job-1", new LiveTranscript());

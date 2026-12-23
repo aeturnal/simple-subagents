@@ -282,8 +282,9 @@ export class SubagentsDashboard implements Component {
       this.transcriptOffset = index >= 0 ? index : same >= 0 ? same : 0;
       if (same < 0) this.anchor = undefined;
     }
+    const clamped = this.transcriptOffset > maxOffset;
     this.transcriptOffset = Math.min(this.transcriptOffset, maxOffset);
-    if (!this.following && !this.anchor) {
+    if (!this.following && (!this.anchor || clamped)) {
       const line = lines[this.transcriptOffset];
       this.anchor = line ? { id: line.id, part: line.part, offset: line.offset } : undefined;
     }
